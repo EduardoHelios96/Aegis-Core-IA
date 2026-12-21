@@ -1,0 +1,6 @@
+{
+  "name": "Aegis Core",
+  "description": "Agente de IA personal offline-first con base de conocimiento enciclopédica comprimida, conectores con permisos granulares y motor de seguridad local.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

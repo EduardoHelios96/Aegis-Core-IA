@@ -1,0 +1,847 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Compress
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.model.KnowledgeArticleUi
+import com.example.data.model.KnowledgeCategory
+import com.example.data.model.KnowledgeLearnUiState
+import com.example.data.model.KnowledgeStats
+import com.example.domain.knowledge.CompressionUtil
+import com.example.domain.knowledge.KnowledgeHarvester
+import kotlinx.coroutines.launch
+import com.example.ui.components.AegisCard
+import com.example.ui.components.StatusPill
+import com.example.ui.theme.AegisCyan
+import com.example.ui.theme.GraphiteElevated
+import com.example.ui.theme.GuardAmber
+import com.example.ui.theme.NeuralEmerald
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.StructuralBorder
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.ThreatCrimson
+import com.example.ui.theme.VoidBlack
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun KnowledgeScreen(
+    stats: KnowledgeStats,
+    articles: List<KnowledgeArticleUi>,
+    searchQuery: String,
+    selectedCategory: KnowledgeCategory?,
+    learnState: KnowledgeLearnUiState,
+    airGappedMode: Boolean,
+    isNetworkConnected: Boolean,
+    autoCacheOnline: Boolean,
+    onToggleAutoCache: (Boolean) -> Unit,
+    onSearchChange: (String) -> Unit,
+    onCategoryChange: (KnowledgeCategory?) -> Unit,
+    onLearnFromSource: (String, KnowledgeCategory?) -> Unit,
+    onResetLearnState: () -> Unit,
+    onDeleteArticle: (Long) -> Unit,
+    onExportJson: suspend () -> String,
+    onImportJson: (String) -> Unit,
+    onNotify: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showLearnSheet by remember { mutableStateOf(false) }
+    var selectedArticle by remember { mutableStateOf<KnowledgeArticleUi?>(null) }
+
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching {
+                    val json = onExportJson()
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("No se pudo abrir el destino.")
+                }.onSuccess {
+                    onNotify("Respaldo .json guardado correctamente.")
+                }.onFailure { err ->
+                    onNotify("Error al guardar respaldo: ${err.localizedMessage ?: "desconocido"}")
+                }
+            }
+        }
+    }
+
+    val importJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: error("No se pudo leer el archivo.")
+            }.onSuccess { raw ->
+                onImportJson(raw)
+            }.onFailure { err ->
+                onNotify("Error al abrir archivo: ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(NeuralEmerald.copy(alpha = 0.06f), VoidBlack),
+                    endY = 420f
+                )
+            )
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 92.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Cerebro Offline",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "Enciclopedia comprimida con Deflater e índice local BM25",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+            }
+
+            // Telemetry card
+            item {
+                AegisCard(borderColor = NeuralEmerald.copy(alpha = 0.4f)) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Storage,
+                                    contentDescription = null,
+                                    tint = NeuralEmerald,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "ESTADO DE MEMORIA LOCAL",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NeuralEmerald
+                                )
+                            }
+                            StatusPill(
+                                label = if (airGappedMode) "AIR-GAPPED" else "RAG ACTIVO",
+                                accent = if (airGappedMode) GuardAmber else NeuralEmerald
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MetricTile(
+                                label = "COMPRIMIDO",
+                                value = CompressionUtil.formatBytes(stats.totalCompressedBytes),
+                                sub = "de ${CompressionUtil.formatBytes(stats.totalOriginalBytes)}",
+                                accent = AegisCyan,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricTile(
+                                label = "AHORRO",
+                                value = "${stats.averageRatioPercent}%",
+                                sub = "Deflater zlib",
+                                accent = NeuralEmerald,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricTile(
+                                label = "FICHAS",
+                                value = "${stats.articleCount}",
+                                sub = "${stats.learnedCount} online",
+                                accent = TextPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        // Honest 25 MB compressed storage quota bar
+                        val quotaBytes = KnowledgeHarvester.MAX_COMPRESSED_QUOTA_BYTES
+                        val quotaFraction = (stats.totalCompressedBytes.toFloat() / quotaBytes.toFloat()).coerceIn(0f, 1f)
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "CUOTA COMPRIMIDA",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
+                                Text(
+                                    text = "${CompressionUtil.formatBytes(stats.totalCompressedBytes)} / ${CompressionUtil.formatBytes(quotaBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AegisCyan
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { quotaFraction.coerceAtLeast(0.01f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = if (quotaFraction > 0.85f) GuardAmber else NeuralEmerald,
+                                trackColor = GraphiteElevated
+                            )
+                        }
+
+                        // Export / Import JSON backup via Android SAF
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { exportJsonLauncher.launch("aegis_core_cerebro.json") },
+                                modifier = Modifier.testTag("knowledge_export_json_button"),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.55f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FileDownload,
+                                    contentDescription = "Exportar respaldo JSON",
+                                    tint = AegisCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Exportar .json", color = AegisCyan, maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = { importJsonLauncher.launch(arrayOf("application/json", "text/*")) },
+                                modifier = Modifier.testTag("knowledge_import_json_button"),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                border = BorderStroke(1.dp, NeuralEmerald.copy(alpha = 0.55f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FileUpload,
+                                    contentDescription = "Importar respaldo JSON",
+                                    tint = NeuralEmerald,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Importar .json", color = NeuralEmerald, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Silent Auto-Cache Online -> Offline toggle card
+            item {
+                AegisCard(
+                    borderColor = if (autoCacheOnline) AegisCyan.copy(alpha = 0.55f) else StructuralBorder,
+                    containerColor = if (autoCacheOnline) AegisCyan.copy(alpha = 0.06f) else ObsidianSurface
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = "Auto-caché Online",
+                                tint = if (autoCacheOnline) AegisCyan else TextSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Auto-guardar respuestas Online en Cerebro Offline",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = if (autoCacheOnline) "ACTIVO · Sanitiza, comprime y deduplica automáticamente."
+                                    else "Opcional · Guarda en silencio las respuestas de Gemini.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = autoCacheOnline,
+                            onCheckedChange = onToggleAutoCache,
+                            modifier = Modifier.testTag("auto_cache_online_switch_knowledge"),
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = VoidBlack,
+                                checkedTrackColor = AegisCyan,
+                                uncheckedThumbColor = TextSecondary,
+                                uncheckedTrackColor = GraphiteElevated
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Search bar
+            item {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("knowledge_search_input"),
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "Buscar",
+                            tint = AegisCyan
+                        )
+                    },
+                    placeholder = {
+                        Text(
+                            text = "Buscar offline (ej. Newton, RGPD, BM25, PAS...)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AegisCyan,
+                        unfocusedBorderColor = StructuralBorder,
+                        focusedContainerColor = ObsidianSurface,
+                        unfocusedContainerColor = ObsidianSurface,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+            }
+
+            // Category chips
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedCategory == null,
+                        onClick = { onCategoryChange(null) },
+                        label = { Text("Todas (${stats.articleCount})") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AegisCyan.copy(alpha = 0.2f),
+                            selectedLabelColor = AegisCyan,
+                            containerColor = ObsidianSurface,
+                            labelColor = TextSecondary
+                        )
+                    )
+                    KnowledgeCategory.entries.forEach { cat ->
+                        FilterChip(
+                            selected = selectedCategory == cat,
+                            onClick = { onCategoryChange(if (selectedCategory == cat) null else cat) },
+                            label = { Text(cat.displayName) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = NeuralEmerald.copy(alpha = 0.18f),
+                                selectedLabelColor = NeuralEmerald,
+                                containerColor = ObsidianSurface,
+                                labelColor = TextSecondary
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Empty search state
+            if (articles.isEmpty()) {
+                item {
+                    AegisCard {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MenuBook,
+                                contentDescription = null,
+                                tint = TextSecondary,
+                                modifier = Modifier.size(36.dp)
+                            )
+                            Text(
+                                text = "Sin resultados en el índice offline",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Prueba otro término o pulsa «Aprender» para indexar este tema desde una fuente online con Gemini.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+
+            items(articles, key = { it.id }) { article ->
+                ArticleCard(
+                    article = article,
+                    onClick = { selectedArticle = article },
+                    onDelete = if (!article.isSeed) ({ onDeleteArticle(article.id) }) else null
+                )
+            }
+        }
+
+        // Floating CTA: Aprender de Fuente (Online)
+        FloatingActionButton(
+            onClick = {
+                onResetLearnState()
+                showLearnSheet = true
+            },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(16.dp)
+                .testTag("open_learn_source_fab"),
+            containerColor = AegisCyan,
+            contentColor = VoidBlack
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.CloudDownload, contentDescription = "Aprender de fuente online")
+                Text(
+                    text = "Aprender",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+
+    if (showLearnSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var sourceInput by remember { mutableStateOf("") }
+        var chosenCategory by remember { mutableStateOf<KnowledgeCategory?>(null) }
+
+        ModalBottomSheet(
+            onDismissRequest = { showLearnSheet = false },
+            sheetState = sheetState,
+            containerColor = ObsidianSurface,
+            contentColor = TextPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.CloudDownload, contentDescription = null, tint = AegisCyan)
+                    Text(
+                        text = "Aprender de Fuente (Online)",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = TextPrimary
+                    )
+                }
+
+                Text(
+                    text = "Indica un tema, paquete enciclopédico o URL de referencia. Aegis Core valida seguridad, sintetiza con Gemini, comprime con Deflater e indexa para uso offline.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+
+                if (airGappedMode || !isNetworkConnected) {
+                    StatusPill(
+                        label = if (airGappedMode) "Air-Gapped activo · desactívalo en Seguridad"
+                        else "Sin red disponible ahora",
+                        accent = GuardAmber
+                    )
+                }
+
+                OutlinedTextField(
+                    value = sourceInput,
+                    onValueChange = { sourceInput = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("learn_source_input"),
+                    label = { Text("Tema o URL de fuente") },
+                    placeholder = { Text("Ej. Protocolo Matter IoT o https://es.wikipedia.org/...") },
+                    shape = RoundedCornerShape(12.dp),
+                    maxLines = 2,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AegisCyan,
+                        unfocusedBorderColor = StructuralBorder,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    )
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    KnowledgeCategory.entries.forEach { cat ->
+                        FilterChip(
+                            selected = chosenCategory == cat,
+                            onClick = { chosenCategory = if (chosenCategory == cat) null else cat },
+                            label = { Text(cat.displayName, style = MaterialTheme.typography.bodySmall) }
+                        )
+                    }
+                }
+
+                when (val st = learnState) {
+                    is KnowledgeLearnUiState.Processing -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = AegisCyan)
+                            Text(st.stage, style = MaterialTheme.typography.bodySmall, color = AegisCyan)
+                        }
+                    }
+                    is KnowledgeLearnUiState.Success -> {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = NeuralEmerald.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, NeuralEmerald.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Rounded.Verified, contentDescription = null, tint = NeuralEmerald)
+                                Column {
+                                    Text(
+                                        text = "Indexado: ${st.articleTitle}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = NeuralEmerald
+                                    )
+                                    Text(
+                                        text = "Compresión lograda: ${st.ratioPercent}% · ${st.engineUsed}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    is KnowledgeLearnUiState.Error -> {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = ThreatCrimson.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, ThreatCrimson.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = st.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ThreatCrimson,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                    KnowledgeLearnUiState.Idle -> Unit
+                }
+
+                Button(
+                    onClick = { onLearnFromSource(sourceInput, chosenCategory) },
+                    enabled = sourceInput.isNotBlank() && learnState !is KnowledgeLearnUiState.Processing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("learn_source_submit_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AegisCyan,
+                        contentColor = VoidBlack
+                    )
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Validar, Comprimir e Indexar")
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    selectedArticle?.let { art ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { selectedArticle = null },
+            sheetState = sheetState,
+            containerColor = ObsidianSurface,
+            contentColor = TextPrimary
+        ) {
+            val dateStr = remember(art.createdAtMs) {
+                SimpleDateFormat("dd MMM yyyy · HH:mm", Locale("es", "ES")).format(Date(art.createdAtMs))
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusPill(label = art.category.displayName, accent = AegisCyan, showDot = false)
+                    StatusPill(label = "Compresión ${art.compressionRatioPercent}%", accent = NeuralEmerald, showDot = false)
+                }
+                Text(
+                    text = art.title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = TextPrimary
+                )
+                Text(
+                    text = "${art.sourceLabel} · $dateStr",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = GraphiteElevated,
+                    border = BorderStroke(1.dp, StructuralBorder)
+                ) {
+                    Text(
+                        text = art.fullText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+                Text(
+                    text = "Tamaño original: ${art.originalBytes} B → Comprimido Deflater: ${art.compressedBytes} B",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricTile(
+    label: String,
+    value: String,
+    sub: String,
+    accent: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = GraphiteElevated,
+        border = BorderStroke(1.dp, StructuralBorder)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1)
+            Text(text = value, style = MaterialTheme.typography.titleLarge, color = accent, maxLines = 1)
+            Text(text = sub, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun ArticleCard(
+    article: KnowledgeArticleUi,
+    onClick: () -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    AegisCard(
+        modifier = Modifier.clickable(onClick = onClick),
+        borderColor = if (!article.isSeed) AegisCyan.copy(alpha = 0.45f) else StructuralBorder
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusPill(
+                        label = article.category.displayName,
+                        accent = if (article.isSeed) NeuralEmerald else AegisCyan,
+                        showDot = false
+                    )
+                    if (!article.isSeed) {
+                        StatusPill(label = "ONLINE", accent = AegisCyan, showDot = false)
+                    }
+                    AnimatedVisibility(visible = article.relevanceScore > 0.0) {
+                        StatusPill(
+                            label = "Score ${String.format("%.1f", article.relevanceScore)}",
+                            accent = GuardAmber,
+                            showDot = false
+                        )
+                    }
+                }
+                if (onDelete != null) {
+                    IconButton(onClick = onDelete) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Eliminar ficha",
+                            tint = ThreatCrimson,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = article.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = TextPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = article.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Compress,
+                        contentDescription = null,
+                        tint = NeuralEmerald,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "${article.compressedBytes} B (${article.compressionRatioPercent}% ahorro)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NeuralEmerald
+                    )
+                }
+                Text(
+                    text = article.tags.take(2).joinToString(" · ") { "#$it" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}

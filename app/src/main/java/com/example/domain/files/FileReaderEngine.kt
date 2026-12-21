@@ -1,0 +1,246 @@
+package com.example.domain.files
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.example.data.model.AttachedFileSummary
+import com.example.domain.security.SafetyEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+import java.util.zip.ZipInputStream
+
+/**
+ * 100% Offline Universal File Reader Engine.
+ * Supports .txt, .md, .csv, .json, .html, .pdf, .docx, .xlsx and images
+ * using zero-permission Android SAF URIs + pure Kotlin/Android APIs.
+ * Every extracted text payload passes through SafetyEngine to catch hidden prompt injections.
+ */
+class FileReaderEngine(
+    private val context: Context,
+    private val safetyEngine: SafetyEngine
+) {
+
+    suspend fun readUriOffline(uri: Uri, strictShield: Boolean = true): Result<AttachedFileSummary> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (fileName, reportedSize) = queryMeta(uri)
+                val ext = fileName.substringAfterLast('.', "").lowercase()
+                val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+
+                val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    readBytesCapped(stream, maxBytes = 8 * 1024 * 1024)
+                } ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado.")
+
+                val actualSize = if (reportedSize > 0L) reportedSize else bytes.size.toLong()
+
+                val (rawText, details) = when {
+                    ext in listOf("txt", "md", "log") -> {
+                        val txt = String(bytes, StandardCharsets.UTF_8)
+                        val lines = txt.lines().size
+                        val words = txt.split(Regex("\\s+")).count { it.isNotBlank() }
+                        txt to "$lines líneas · $words palabras"
+                    }
+                    ext == "csv" -> {
+                        val txt = String(bytes, StandardCharsets.UTF_8)
+                        val rows = txt.lines().filter { it.isNotBlank() }
+                        val cols = rows.firstOrNull()?.split(',', ';')?.size ?: 0
+                        val preview = rows.take(18).joinToString("\n")
+                        preview to "${rows.size} filas · $cols columnas"
+                    }
+                    ext == "json" -> {
+                        val txt = String(bytes, StandardCharsets.UTF_8)
+                        val info = summarizeJson(txt)
+                        txt.take(6000) to info
+                    }
+                    ext in listOf("html", "htm") -> {
+                        val html = String(bytes, StandardCharsets.UTF_8)
+                        val stripped = stripHtml(html)
+                        stripped to "HTML limpio (${stripped.length} caracteres)"
+                    }
+                    ext == "docx" -> {
+                        val docText = extractZipXmlText(bytes, targetEntryPrefix = "word/document.xml")
+                        val words = docText.split(Regex("\\s+")).count { it.isNotBlank() }
+                        docText.ifBlank { "Documento DOCX vacío o protegido." } to "DOCX extraído · $words palabras"
+                    }
+                    ext == "xlsx" -> {
+                        val xlsxText = extractXlsxStrings(bytes)
+                        val lines = xlsxText.lines().count { it.isNotBlank() }
+                        xlsxText.ifBlank { "Hoja XLSX sin texto compartido." } to "XLSX extraído · $lines celdas/entradas"
+                    }
+                    ext == "pdf" -> {
+                        val pageCount = countPdfPages(uri)
+                        val extracted = extractPdfTextBestEffort(bytes)
+                        val info = "PDF · $pageCount página(s)" + if (extracted.length > 40) " · texto detectado" else " · vista estructural"
+                        (extracted.ifBlank {
+                            "Documento PDF de $pageCount página(s) leído offline. Si es un PDF escaneado como imagen, utiliza la pestaña Online o Cámara OCR."
+                        }) to info
+                    }
+                    mime.startsWith("image/") || ext in listOf("png", "jpg", "jpeg", "webp") -> {
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        val dims = "${opts.outWidth}×${opts.outHeight} px"
+                        val text = "Imagen offline analizada localmente ($dims, formato ${ext.uppercase().ifBlank { "IMG" }}). " +
+                            "Lista para vista previa y análisis multimodal si activas el modo Online o adjuntas una descripción."
+                        text to "Imagen · $dims"
+                    }
+                    else -> {
+                        // Safe UTF-8 fallback for unknown text files
+                        val fallback = String(bytes, StandardCharsets.UTF_8)
+                            .filter { it == '\n' || it == '\r' || it == '\t' || it.code in 32..126 || it.code >= 160 }
+                        if (fallback.isNotBlank()) {
+                            fallback.take(4000) to "Lectura genérica UTF-8 (${ext.ifBlank { "bin" }})"
+                        } else {
+                            "Archivo '$fileName' (${bytes.size} bytes) leído en contenedor local. Formato no textual." to "Binario · ${ext.uppercase()}"
+                        }
+                    }
+                }
+
+                // Security guardrail scan against prompt injections inside documents
+                val safety = safetyEngine.evaluateInput(
+                    rawText = rawText.take(6000),
+                    strictShield = strictShield,
+                    redactPii = true
+                )
+                val safeText = if (safety.sanitizedText.isNotBlank()) safety.sanitizedText else rawText.take(4000)
+                val summary = buildCompactSummary(safeText, fileName, details)
+
+                AttachedFileSummary(
+                    fileName = fileName,
+                    extension = ext.uppercase().ifBlank { "FILE" },
+                    sizeBytes = actualSize,
+                    summary = summary,
+                    extractedText = safeText.take(4500),
+                    statusLabel = if (safety.promptInjectionDetected) "SANITIZADO OFFLINE" else "LEÍDO OFFLINE",
+                    detailsLine = details,
+                    piiRedactedCount = safety.piiCount,
+                    injectionBlocked = safety.promptInjectionDetected
+                )
+            }
+        }
+
+    private fun queryMeta(uri: Uri): Pair<String, Long> {
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "archivo"
+        var size = -1L
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) name = cursor.getString(nameIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+                }
+            }
+        return name to size
+    }
+
+    private fun readBytesCapped(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val read = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (read <= 0) break
+            out.write(buf, 0, read)
+            total += read
+        }
+        return out.toByteArray()
+    }
+
+    private fun summarizeJson(raw: String): String {
+        val t = raw.trim()
+        return runCatching {
+            when {
+                t.startsWith("{") -> {
+                    val obj = JSONObject(t)
+                    "JSON Objeto · ${obj.length()} clave(s)"
+                }
+                t.startsWith("[") -> {
+                    val arr = JSONArray(t)
+                    "JSON Lista · ${arr.length()} elemento(s)"
+                }
+                else -> "JSON · ${raw.length} caracteres"
+            }
+        }.getOrDefault("JSON (texto plano)")
+    }
+
+    private fun stripHtml(html: String): String {
+        return html
+            .replace(Regex("(?is)<script.*?</script>"), " ")
+            .replace(Regex("(?is)<style.*?</style>"), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun extractZipXmlText(zipBytes: ByteArray, targetEntryPrefix: String): String {
+        val sb = StringBuilder()
+        runCatching {
+            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (entry.name.startsWith(targetEntryPrefix, ignoreCase = true) && entry.name.endsWith(".xml")) {
+                        val xmlBytes = readBytesCapped(zis, 1024 * 1024)
+                        val xml = String(xmlBytes, StandardCharsets.UTF_8)
+                        val text = xml
+                            .replace(Regex("</w:p>"), "\n")
+                            .replace(Regex("<[^>]+>"), " ")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                        if (text.isNotBlank()) sb.appendLine(text)
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        return sb.toString().trim().take(6000)
+    }
+
+    private fun extractXlsxStrings(zipBytes: ByteArray): String {
+        val shared = extractZipXmlText(zipBytes, "xl/sharedStrings.xml")
+        return if (shared.isNotBlank()) {
+            shared.split(" ").filter { it.isNotBlank() }.take(300).joinToString(" · ")
+        } else {
+            extractZipXmlText(zipBytes, "xl/worksheets/sheet1.xml")
+        }
+    }
+
+    private fun countPdfPages(uri: Uri): Int {
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    renderer.pageCount
+                }
+            } ?: 0
+        }.getOrDefault(0)
+    }
+
+    private fun extractPdfTextBestEffort(bytes: ByteArray): String {
+        val rawLatin = String(bytes, StandardCharsets.ISO_8859_1)
+        val matches = Regex("\\(([^()]{3,160})\\)\\s*Tj").findAll(rawLatin)
+            .map { it.groupValues[1].replace("\\(", "(").replace("\\)", ")").trim() }
+            .filter { it.any { c -> c.isLetterOrDigit() } }
+            .take(120)
+            .toList()
+        return matches.joinToString(" ").take(4000)
+    }
+
+    private fun buildCompactSummary(text: String, fileName: String, details: String): String {
+        val clean = text.replace(Regex("\\s+"), " ").trim()
+        return if (clean.length <= 220) {
+            clean.ifBlank { "Archivo $fileName listo ($details)." }
+        } else {
+            clean.take(217) + "..."
+        }
+    }
+}

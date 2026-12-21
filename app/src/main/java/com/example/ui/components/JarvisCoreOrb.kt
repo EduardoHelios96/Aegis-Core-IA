@@ -1,0 +1,288 @@
+package com.example.ui.components
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.example.ui.theme.AegisCyan
+import com.example.ui.theme.DeepTeal
+import com.example.ui.theme.GuardAmber
+import com.example.ui.theme.NeuralEmerald
+import com.example.ui.theme.ThreatCrimson
+import kotlin.math.cos
+import kotlin.math.sin
+
+enum class OrbState(val label: String) {
+    IDLE("EN ESPERA"),
+    LISTENING("ESCUCHANDO"),
+    THINKING("PROCESANDO"),
+    SPEAKING("HABLANDO"),
+    EXECUTING("EJECUTANDO"),
+    ERROR("BLOQUEADO")
+}
+
+/**
+ * Futuristic J.A.R.V.I.S.-inspired holographic turquoise core orb.
+ * Multiple counter-rotating arc rings, telemetry tick marks, pulsing core,
+ * and reactive visual dynamics tied to OrbState.
+ */
+@Composable
+fun JarvisCoreOrb(
+    size: Dp = 44.dp,
+    state: OrbState = OrbState.IDLE,
+    modifier: Modifier = Modifier
+) {
+    val targetPrimary = when (state) {
+        OrbState.IDLE -> AegisCyan
+        OrbState.LISTENING -> Color(0xFF00FFE1)
+        OrbState.THINKING -> NeuralEmerald
+        OrbState.SPEAKING -> Color(0xFF28FFE8)
+        OrbState.EXECUTING -> GuardAmber
+        OrbState.ERROR -> ThreatCrimson
+    }
+    val primary by animateColorAsState(
+        targetValue = targetPrimary,
+        animationSpec = tween(320),
+        label = "orb_primary"
+    )
+
+    val transition = rememberInfiniteTransition(label = "jarvis_orb_anim")
+    val outerAngle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = when (state) {
+                    OrbState.THINKING, OrbState.EXECUTING -> 4200
+                    OrbState.LISTENING, OrbState.SPEAKING -> 6400
+                    OrbState.ERROR -> 12000
+                    OrbState.IDLE -> 11000
+                },
+                easing = LinearEasing
+            ),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "outer_ring_angle"
+    )
+    val innerAngle by transition.animateFloat(
+        initialValue = 360f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = when (state) {
+                    OrbState.THINKING, OrbState.EXECUTING -> 3000
+                    OrbState.LISTENING, OrbState.SPEAKING -> 4600
+                    else -> 8800
+                },
+                easing = LinearEasing
+            ),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "inner_ring_angle"
+    )
+    val pulse by transition.animateFloat(
+        initialValue = when (state) {
+            OrbState.LISTENING, OrbState.SPEAKING -> 0.78f
+            OrbState.THINKING -> 0.72f
+            else -> 0.86f
+        },
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = when (state) {
+                    OrbState.LISTENING, OrbState.SPEAKING -> 650
+                    OrbState.THINKING, OrbState.EXECUTING -> 900
+                    OrbState.ERROR -> 520
+                    OrbState.IDLE -> 2100
+                },
+                easing = FastOutSlowInEasing
+            ),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "core_pulse"
+    )
+
+    Canvas(
+        modifier = modifier
+            .size(size)
+            .semantics { contentDescription = "Orbe holográfico Aegis Core: ${state.label}" }
+    ) {
+        val cx = this.size.width / 2f
+        val cy = this.size.height / 2f
+        val minDim = this.size.minDimension
+        val rOuter = minDim * 0.46f
+        val rMid = minDim * 0.37f
+        val rInner = minDim * 0.25f
+
+        // 1) Ambient holographic glow halo
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    primary.copy(alpha = 0.30f * pulse),
+                    DeepTeal.copy(alpha = 0.14f * pulse),
+                    Color.Transparent
+                ),
+                center = Offset(cx, cy),
+                radius = minDim * 0.50f
+            ),
+            radius = minDim * 0.50f,
+            center = Offset(cx, cy)
+        )
+
+        // 2) Radial telemetry ticks
+        val tickCount = if (minDim >= 120f) 36 else 18
+        for (i in 0 until tickCount) {
+            val deg = (360f / tickCount) * i
+            val rad = Math.toRadians(deg.toDouble())
+            val isMajor = i % 3 == 0
+            val len = if (isMajor) rOuter * 0.11f else rOuter * 0.055f
+            val sx = cx + ((rOuter - len) * cos(rad)).toFloat()
+            val sy = cy + ((rOuter - len) * sin(rad)).toFloat()
+            val ex = cx + (rOuter * cos(rad)).toFloat()
+            val ey = cy + (rOuter * sin(rad)).toFloat()
+            drawLine(
+                color = primary.copy(alpha = if (isMajor) 0.65f else 0.25f),
+                start = Offset(sx, sy),
+                end = Offset(ex, ey),
+                strokeWidth = (minDim * (if (isMajor) 0.016f else 0.010f)).coerceAtLeast(1f),
+                cap = StrokeCap.Round
+            )
+        }
+
+        // 3) Outer counter-rotating HUD arc segments
+        rotate(degrees = outerAngle, pivot = Offset(cx, cy)) {
+            val arcRect = Size(rOuter * 1.88f, rOuter * 1.88f)
+            val topLeft = Offset(cx - rOuter * 0.94f, cy - rOuter * 0.94f)
+            val strokeW = (minDim * 0.030f).coerceAtLeast(1.4f)
+            listOf(0f to 68f, 118f to 76f, 240f to 62f).forEach { (start, sweep) ->
+                drawArc(
+                    color = primary.copy(alpha = 0.85f),
+                    startAngle = start,
+                    sweepAngle = sweep,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcRect,
+                    style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                )
+            }
+        }
+
+        // 4) Middle solid thin telemetry ring
+        drawCircle(
+            color = DeepTeal.copy(alpha = 0.5f),
+            radius = rMid,
+            center = Offset(cx, cy),
+            style = Stroke(width = (minDim * 0.012f).coerceAtLeast(0.9f))
+        )
+
+        // 5) Inner counter-rotating precision arcs
+        rotate(degrees = innerAngle, pivot = Offset(cx, cy)) {
+            val arcRect = Size(rMid * 1.76f, rMid * 1.76f)
+            val topLeft = Offset(cx - rMid * 0.88f, cy - rMid * 0.88f)
+            val strokeW = (minDim * 0.026f).coerceAtLeast(1.3f)
+            listOf(25f to 85f, 160f to 60f, 265f to 55f).forEach { (start, sweep) ->
+                drawArc(
+                    color = NeuralEmerald.copy(alpha = 0.9f),
+                    startAngle = start,
+                    sweepAngle = sweep,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcRect,
+                    style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                )
+            }
+        }
+
+        // 6) Core energy sphere
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.88f * pulse),
+                    primary.copy(alpha = 0.92f * pulse),
+                    DeepTeal.copy(alpha = 0.55f),
+                    Color.Transparent
+                ),
+                center = Offset(cx, cy),
+                radius = rInner * pulse
+            ),
+            radius = rInner * pulse,
+            center = Offset(cx, cy)
+        )
+
+        // 7) Subtle hexagonal shield imprint inside core
+        val hexR = rInner * 0.62f * pulse
+        val hexPath = Path().apply {
+            for (i in 0 until 6) {
+                val a = Math.toRadians((60.0 * i) - 90.0)
+                val x = cx + (hexR * cos(a)).toFloat()
+                val y = cy + (hexR * sin(a)).toFloat()
+                if (i == 0) moveTo(x, y) else lineTo(x, y)
+            }
+            close()
+        }
+        drawPath(
+            path = hexPath,
+            color = Color(0xFF03090C).copy(alpha = 0.45f),
+            style = Stroke(width = (minDim * 0.015f).coerceAtLeast(0.8f))
+        )
+
+        // 8) Extra bright pulse ring when active (listening / speaking / executing)
+        if (state == OrbState.LISTENING || state == OrbState.SPEAKING || state == OrbState.EXECUTING) {
+            drawCircle(
+                color = primary.copy(alpha = 0.35f * (1.05f - pulse).coerceIn(0.15f, 0.55f)),
+                radius = rMid * (0.95f + (1f - pulse) * 0.45f),
+                center = Offset(cx, cy),
+                style = Stroke(width = (minDim * 0.018f).coerceAtLeast(1f))
+            )
+        }
+    }
+}
+
+/**
+ * Draws delicate J.A.R.V.I.S. corner HUD brackets around cards or overlays.
+ */
+fun Modifier.hudCornerBrackets(
+    color: Color = AegisCyan.copy(alpha = 0.48f),
+    cornerLength: Dp = 10.dp,
+    strokeWidth: Dp = 1.4.dp
+): Modifier = this.drawBehind {
+    val len = cornerLength.toPx()
+    val sw = strokeWidth.toPx()
+    val w = size.width
+    val h = size.height
+    // Top-left
+    drawLine(color, Offset(0f, 0f), Offset(len, 0f), sw, StrokeCap.Round)
+    drawLine(color, Offset(0f, 0f), Offset(0f, len), sw, StrokeCap.Round)
+    // Top-right
+    drawLine(color, Offset(w, 0f), Offset(w - len, 0f), sw, StrokeCap.Round)
+    drawLine(color, Offset(w, 0f), Offset(w, len), sw, StrokeCap.Round)
+    // Bottom-left
+    drawLine(color, Offset(0f, h), Offset(len, h), sw, StrokeCap.Round)
+    drawLine(color, Offset(0f, h), Offset(0f, h - len), sw, StrokeCap.Round)
+    // Bottom-right
+    drawLine(color, Offset(w, h), Offset(w - len, h), sw, StrokeCap.Round)
+    drawLine(color, Offset(w, h), Offset(w, h - len), sw, StrokeCap.Round)
+}
