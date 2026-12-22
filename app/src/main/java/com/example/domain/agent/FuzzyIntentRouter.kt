@@ -128,6 +128,9 @@ object FuzzyIntentRouter {
         "offlin" to "offline",
         "aprede" to "aprende",
         "aprener" to "aprender",
+        "evolusiona" to "evoluciona",
+        "evolucina" to "evoluciona",
+        "mejorat" to "mejorate",
         "indeca" to "indexa",
         "indxa" to "indexa"
     )
@@ -252,7 +255,8 @@ object FuzzyIntentRouter {
         // Avoid hijacking specific connector/tool/learn/ToolForge questions
         val specificToolTerms = listOf(
             "nota", "notas", "tarea", "tareas", "permiso", "permisos", "bm25", "aprende", "indexa",
-            "toolforge", "crea", "crear", "inventa", "inventar", "activa", "activar", "desactiva", "desactivar", "habilita", "apaga"
+            "toolforge", "crea", "crear", "inventa", "inventar", "activa", "activar", "desactiva", "desactivar", "habilita", "apaga",
+            "recuerda", "recuerdame", "recuerdo", "recuerdos", "recuerdas", "olvida", "memoriza"
         )
         if ((tokens.any { it in specificToolTerms } ||
                 normalizedText.contains("auto-generar") ||

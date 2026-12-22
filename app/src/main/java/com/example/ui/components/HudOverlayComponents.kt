@@ -1,0 +1,369 @@
+package com.example.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.model.RagTelemetry
+import com.example.ui.theme.AegisCyan
+import com.example.ui.theme.DeepTeal
+import com.example.ui.theme.GraphiteElevated
+import com.example.ui.theme.GuardAmber
+import com.example.ui.theme.NeuralEmerald
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.StructuralBorder
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.VoidBlack
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Top-center translucent turquoise HUD toast pill.
+ * Replaces solid white Material Snackbar so it never covers the chat input or mic button.
+ */
+@Composable
+fun HudToastPill(
+    message: String?,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(
+        visible = !message.isNullOrBlank(),
+        enter = fadeIn() + slideInVertically { -it },
+        exit = fadeOut() + slideOutVertically { -it },
+        modifier = modifier
+    ) {
+        val text = message.orEmpty()
+        Surface(
+            modifier = Modifier
+                .widthIn(max = 360.dp)
+                .shadow(
+                    elevation = 12.dp,
+                    shape = RoundedCornerShape(50),
+                    ambientColor = AegisCyan.copy(alpha = 0.35f),
+                    spotColor = AegisCyan.copy(alpha = 0.35f)
+                )
+                .clip(RoundedCornerShape(50))
+                .clickable(onClick = onDismiss)
+                .testTag("hud_toast_pill"),
+            shape = RoundedCornerShape(50),
+            color = Color.Transparent,
+            border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.35f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                ObsidianSurface.copy(alpha = 0.90f),
+                                DeepTeal.copy(alpha = 0.62f),
+                                ObsidianSurface.copy(alpha = 0.90f)
+                            )
+                        )
+                    )
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(AegisCyan)
+                )
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Differential Sync Queue (Delta Sync) banner displayed in AgentScreen when ONLINE_GEMINI
+ * is active and offline queued tasks are waiting.
+ */
+@Composable
+fun DeltaSyncBanner(
+    pendingCount: Int,
+    isSyncing: Boolean,
+    onProcessNow: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("delta_sync_banner"),
+        color = DeepTeal.copy(alpha = 0.24f),
+        border = BorderStroke(0.8.dp, AegisCyan.copy(alpha = 0.45f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (isSyncing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = AegisCyan
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.CloudSync,
+                    contentDescription = "Cola Delta Sync",
+                    tint = AegisCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                text = if (isSyncing) {
+                    "Procesando cola diferencial..."
+                } else {
+                    val word = if (pendingCount == 1) "tarea pendiente" else "tareas pendientes"
+                    "Tienes $pendingCount $word"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (!isSyncing) {
+                Button(
+                    onClick = onProcessNow,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AegisCyan,
+                        contentColor = VoidBlack
+                    ),
+                    modifier = Modifier.testTag("delta_sync_process_button")
+                ) {
+                    Text(
+                        text = "Procesar ahora",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("delta_sync_dismiss_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Ocultar aviso de sincronización",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Discrete expandable footer telemetry chip showing Hybrid RAG confidence %, source, engine, and latency.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun RagCitationTelemetryBar(
+    telemetry: RagTelemetry,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val isOnline = telemetry.engineTag.contains("ONLINE", ignoreCase = true) ||
+        telemetry.engineTag.contains("GEMINI", ignoreCase = true)
+    val accent = when {
+        telemetry.confidencePercent >= 78 -> if (isOnline) AegisCyan else NeuralEmerald
+        telemetry.confidencePercent >= 50 -> GuardAmber
+        else -> TextSecondary
+    }
+    val dateLabel = remember(telemetry.indexedAtMs) {
+        if (telemetry.indexedAtMs > 0L) {
+            SimpleDateFormat("dd MMM yyyy · HH:mm", Locale("es", "ES")).format(Date(telemetry.indexedAtMs))
+        } else "Tiempo real"
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { expanded = !expanded }
+                .testTag("rag_telemetry_bar"),
+            shape = RoundedCornerShape(10.dp),
+            color = GraphiteElevated.copy(alpha = 0.72f),
+            border = BorderStroke(0.7.dp, accent.copy(alpha = 0.35f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = if (isOnline) Icons.Rounded.AutoAwesome else Icons.Rounded.Speed,
+                    contentDescription = "Telemetría RAG",
+                    tint = accent,
+                    modifier = Modifier.size(13.dp)
+                )
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "${telemetry.confidencePercent}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "· ${telemetry.sourceLabel.take(24)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "· ${telemetry.engineTag}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "· ${telemetry.latencyMs} ms",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AegisCyan,
+                        maxLines = 1
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Ocultar cita" else "Ver fragmento citado",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = ObsidianSurface.copy(alpha = 0.94f),
+                border = BorderStroke(0.7.dp, StructuralBorder)
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "FUENTE CITADA · $dateLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (telemetry.snippet.isNotBlank()) {
+                        Text(
+                            text = "«${telemetry.snippet.trim().take(280)}»",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary
+                        )
+                    } else {
+                        Text(
+                            text = "Respuesta sintetizada en vivo sin fragmento estático previo.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

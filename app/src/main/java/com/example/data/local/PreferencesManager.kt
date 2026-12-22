@@ -2,6 +2,7 @@ package com.example.data.local
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.data.model.QueryEngineMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,6 +16,17 @@ class PreferencesManager(context: Context) {
 
     private val _preferOnlineGemini = MutableStateFlow(prefs.getBoolean(KEY_PREFER_ONLINE, false))
     val preferOnlineGemini: StateFlow<Boolean> = _preferOnlineGemini.asStateFlow()
+
+    private val _queryEngineMode = MutableStateFlow(
+        if (_airGappedMode.value) {
+            QueryEngineMode.OFFLINE
+        } else {
+            QueryEngineMode.fromString(
+                prefs.getString(KEY_QUERY_ENGINE_MODE, QueryEngineMode.AUTO.name) ?: QueryEngineMode.AUTO.name
+            )
+        }
+    )
+    val queryEngineMode: StateFlow<QueryEngineMode> = _queryEngineMode.asStateFlow()
 
     private val _strictPromptShield = MutableStateFlow(prefs.getBoolean(KEY_STRICT_SHIELD, true))
     val strictPromptShield: StateFlow<Boolean> = _strictPromptShield.asStateFlow()
@@ -45,11 +57,16 @@ class PreferencesManager(context: Context) {
     private val _toolForgeEnabled = MutableStateFlow(prefs.getBoolean(KEY_TOOL_FORGE, false))
     val toolForgeEnabled: StateFlow<Boolean> = _toolForgeEnabled.asStateFlow()
 
+    private val _seedKnowledgeVersion = MutableStateFlow(prefs.getInt(KEY_SEED_VERSION, 0))
+    val seedKnowledgeVersion: StateFlow<Int> = _seedKnowledgeVersion.asStateFlow()
+
     fun setAirGappedMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AIR_GAPPED, enabled).apply()
         _airGappedMode.value = enabled
         if (enabled) {
             setPreferOnlineGemini(false)
+            prefs.edit().putString(KEY_QUERY_ENGINE_MODE, QueryEngineMode.OFFLINE.name).apply()
+            _queryEngineMode.value = QueryEngineMode.OFFLINE
         }
     }
 
@@ -57,6 +74,17 @@ class PreferencesManager(context: Context) {
         val effective = if (_airGappedMode.value) false else enabled
         prefs.edit().putBoolean(KEY_PREFER_ONLINE, effective).apply()
         _preferOnlineGemini.value = effective
+    }
+
+    fun setQueryEngineMode(mode: QueryEngineMode) {
+        val effective = if (_airGappedMode.value) QueryEngineMode.OFFLINE else mode
+        prefs.edit().putString(KEY_QUERY_ENGINE_MODE, effective.name).apply()
+        _queryEngineMode.value = effective
+        when (effective) {
+            QueryEngineMode.OFFLINE -> setPreferOnlineGemini(false)
+            QueryEngineMode.GEMINI, QueryEngineMode.AUTO -> setPreferOnlineGemini(!_airGappedMode.value)
+            QueryEngineMode.WIKIPEDIA, QueryEngineMode.DUCKDUCKGO, QueryEngineMode.ARXIV -> setPreferOnlineGemini(false)
+        }
     }
 
     fun setStrictPromptShield(enabled: Boolean) {
@@ -105,6 +133,11 @@ class PreferencesManager(context: Context) {
         _toolForgeEnabled.value = enabled
     }
 
+    fun setSeedKnowledgeVersion(version: Int) {
+        prefs.edit().putInt(KEY_SEED_VERSION, version).apply()
+        _seedKnowledgeVersion.value = version
+    }
+
     companion object {
         private const val KEY_AIR_GAPPED = "air_gapped_mode"
         private const val KEY_PREFER_ONLINE = "prefer_online_gemini"
@@ -117,5 +150,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_WAKE_WORD = "custom_wake_word"
         private const val KEY_AUTO_CACHE_ONLINE = "auto_cache_online_answers"
         private const val KEY_TOOL_FORGE = "perm_tool_forge_enabled"
+        private const val KEY_SEED_VERSION = "seed_knowledge_version"
+        private const val KEY_QUERY_ENGINE_MODE = "query_engine_mode"
     }
 }

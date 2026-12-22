@@ -39,9 +39,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AirplanemodeActive
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.StopScreenShare
 import androidx.compose.material3.Icon
@@ -104,14 +106,17 @@ fun LiveModeOverlay(
     spokenSequence: Pair<Long, String>,
     isCameraHudActive: Boolean,
     isScreenHudActive: Boolean,
+    isInPipMode: Boolean = false,
+    onEnterPip: () -> Unit = {},
     onSetOrbState: (OrbState) -> Unit,
     onSubmitVoiceOrder: (String) -> Unit,
     onToggleCamera: () -> Unit,
     onToggleScreenRead: () -> Unit,
+    onActivateAirGapTotal: () -> Unit,
     onClose: () -> Unit,
     onNotify: (String) -> Unit
 ) {
-    BackHandler(onBack = onClose)
+    BackHandler(enabled = !isInPipMode, onBack = onClose)
 
     val context = LocalContext.current
     var isMuted by remember { mutableStateOf(false) }
@@ -196,6 +201,70 @@ fun LiveModeOverlay(
         else onNotify("Permiso de micrófono denegado.")
     }
 
+    // Minimalist floating Picture-in-Picture HUD: strictly animated orb + compact network/Air-Gap badge
+    if (isInPipMode) {
+        val pipBadgeColor = when (executionMode) {
+            ExecutionMode.AIR_GAPPED -> ThreatCrimson
+            ExecutionMode.ONLINE_GEMINI -> NeuralEmerald
+            ExecutionMode.ONLINE_NO_NETWORK -> GuardAmber
+            ExecutionMode.OFFLINE_LOCAL -> AegisCyan
+        }
+        val pipBadgeLabel = when (executionMode) {
+            ExecutionMode.AIR_GAPPED -> "AIR-GAP"
+            ExecutionMode.ONLINE_GEMINI -> "ONLINE"
+            ExecutionMode.ONLINE_NO_NETWORK -> "SIN RED"
+            ExecutionMode.OFFLINE_LOCAL -> "OFFLINE"
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(DeepTeal.copy(alpha = 0.36f), VoidBlack),
+                        radius = 420f
+                    )
+                )
+                .padding(8.dp)
+                .testTag("live_pip_minimal_hud"),
+            contentAlignment = Alignment.Center
+        ) {
+            JarvisCoreOrb(
+                size = 112.dp,
+                state = orbState,
+                modifier = Modifier.testTag("live_pip_orb")
+            )
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 4.dp),
+                shape = RoundedCornerShape(50),
+                color = ObsidianSurface.copy(alpha = 0.88f),
+                border = BorderStroke(0.8.dp, pipBadgeColor.copy(alpha = 0.65f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(pipBadgeColor)
+                    )
+                    Text(
+                        text = "$pipBadgeLabel · ${orbState.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        return
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -222,32 +291,95 @@ fun LiveModeOverlay(
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             // Top HUD telemetry bar
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "AEGIS LIVE HUD",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = AegisCyan,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Wake word: «${permissions.wakeWord}» · ${executionMode.badgeLabel}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondary
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "AEGIS LIVE HUD",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = AegisCyan,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Wake word: «${permissions.wakeWord}» · ${executionMode.badgeLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            maxLines = 1
+                        )
+                    }
+                    IconButton(
+                        onClick = onEnterPip,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(GraphiteElevated)
+                            .testTag("live_pip_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PictureInPictureAlt,
+                            contentDescription = "Minimizar Modo Live en Picture-in-Picture",
+                            tint = AegisCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                ttsHolder.value?.stop()
+                                onActivateAirGapTotal()
+                            }
+                            .testTag("live_air_gap_button"),
+                        shape = RoundedCornerShape(50),
+                        color = ThreatCrimson.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, ThreatCrimson.copy(alpha = 0.6f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AirplanemodeActive,
+                                contentDescription = "Activar AIR-GAP TOTAL",
+                                tint = ThreatCrimson,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "AIR-GAP",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ThreatCrimson,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    StatusPill(
+                        label = orbState.label,
+                        accent = when (orbState) {
+                            OrbState.ERROR -> ThreatCrimson
+                            OrbState.EXECUTING -> GuardAmber
+                            else -> AegisCyan
+                        }
                     )
                 }
-                StatusPill(
-                    label = orbState.label,
-                    accent = when (orbState) {
-                        OrbState.ERROR -> ThreatCrimson
-                        OrbState.EXECUTING -> GuardAmber
-                        else -> AegisCyan
-                    }
-                )
             }
 
             // Active hardware sensor HUD strips

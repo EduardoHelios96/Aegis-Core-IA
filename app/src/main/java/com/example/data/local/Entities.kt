@@ -18,7 +18,12 @@ data class KnowledgeArticleEntity(
     val compressedBytes: Int,
     val compressionRatioPercent: Int,
     val createdAtMs: Long,
-    val isSeed: Boolean
+    val isSeed: Boolean,
+    val sourceType: String = if (isSeed) "SEED" else "GEMINI_ONLINE",
+    val confidenceScore: Float = if (isSeed) 0.92f else 0.85f,
+    val accessCount: Int = 0,
+    val version: Int = 1,
+    val updatedAtMs: Long = createdAtMs
 )
 
 @Entity(tableName = "connector_configs")
@@ -77,3 +82,97 @@ data class CustomToolEntity(
     val usageCount: Int = 0,
     val createdAtMs: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "episodic_memories")
+data class EpisodicMemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val keyLabel: String,
+    val factText: String,
+    val category: String = "PREFERENCIA",
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "pending_sync_queue")
+data class PendingSyncTaskEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val prompt: String,
+    val kind: String, // QUERY, LEARN, FILE
+    val contextText: String = "",
+    val status: String = "PENDING", // PENDING, PROCESSING, DONE, ERROR
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val resultSummary: String = ""
+)
+
+@Entity(tableName = "macros")
+data class MacroEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val description: String,
+    val iconKey: String = "BOLT",
+    val stepsJson: String,
+    val isBuiltIn: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "evolution_state")
+data class EvolutionStateEntity(
+    @PrimaryKey val id: Int = 1,
+    val xpTotal: Int = 0,
+    val level: Int = 1,
+    val stageName: String = "Nv. 1 Núcleo",
+    val knowledgeCreated: Int = 0,
+    val knowledgeMerged: Int = 0,
+    val offlineHits: Int = 0,
+    val onlineAssists: Int = 0,
+    val positiveFeedbackCount: Int = 0,
+    val negativeFeedbackCount: Int = 0,
+    val reflectionsCompleted: Int = 0,
+    val evolutionLogJson: String = "[]",
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "user_twin_profile")
+data class UserTwinProfileEntity(
+    @PrimaryKey val id: Int = 1,
+    val stylePreference: String = "BALANCEADO",
+    val tonePreference: String = "TECNICO",
+    val preferredLanguage: String = "Español",
+    val interestsCsv: String = "",
+    val activeProjectsCsv: String = "",
+    val preferredCodeBlocks: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "aegis_constitution")
+data class AegisConstitutionRuleEntity(
+    @PrimaryKey val id: String,
+    val ruleText: String,
+    val isCore: Boolean = false,
+    val isEnabled: Boolean = true,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "knowledge_synapses")
+data class KnowledgeSynapseEntity(
+    @PrimaryKey val id: String,
+    val sourceArticleId: Long,
+    val targetArticleId: Long,
+    val strength: Float,
+    val reasonLabel: String,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "evolution_proposals")
+data class EvolutionProposalEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val rationale: String,
+    val kind: String,
+    val payloadJson: String,
+    val previousSnapshotJson: String = "",
+    val status: String = "PENDING",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val resolvedAtMs: Long = 0L
+)
+
+

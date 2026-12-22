@@ -26,6 +26,12 @@ interface KnowledgeDao {
     @androidx.room.Update
     suspend fun update(item: KnowledgeArticleEntity)
 
+    @Query("SELECT * FROM knowledge_articles WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): KnowledgeArticleEntity?
+
+    @Query("UPDATE knowledge_articles SET accessCount = accessCount + 1 WHERE id = :id")
+    suspend fun incrementAccessCount(id: Long)
+
     @Query("DELETE FROM knowledge_articles WHERE id = :id")
     suspend fun deleteById(id: Long)
 
@@ -70,6 +76,9 @@ interface AuditLogDao {
 interface ChatDao {
     @Query("SELECT * FROM chat_messages ORDER BY timestampMs ASC, id ASC")
     fun observeMessages(): Flow<List<ChatMessageEntity>>
+
+    @Query("SELECT * FROM chat_messages ORDER BY timestampMs DESC, id DESC LIMIT :limit")
+    suspend fun getRecentMessagesOnce(limit: Int = 40): List<ChatMessageEntity>
 
     @Query("SELECT COUNT(*) FROM chat_messages")
     suspend fun count(): Int
@@ -131,3 +140,167 @@ interface CustomToolDao {
     @Query("DELETE FROM custom_tools")
     suspend fun clearAll()
 }
+
+@Dao
+interface EpisodicMemoryDao {
+    @Query("SELECT * FROM episodic_memories ORDER BY updatedAtMs DESC, id DESC")
+    fun observeAll(): Flow<List<EpisodicMemoryEntity>>
+
+    @Query("SELECT * FROM episodic_memories ORDER BY updatedAtMs DESC, id DESC")
+    suspend fun getAllOnce(): List<EpisodicMemoryEntity>
+
+    @Query("SELECT COUNT(*) FROM episodic_memories")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: EpisodicMemoryEntity): Long
+
+    @androidx.room.Update
+    suspend fun update(entity: EpisodicMemoryEntity)
+
+    @Query("DELETE FROM episodic_memories WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM episodic_memories")
+    suspend fun clearAll()
+}
+
+@Dao
+interface PendingSyncDao {
+    @Query("SELECT * FROM pending_sync_queue ORDER BY createdAtMs ASC, id ASC")
+    fun observeAll(): Flow<List<PendingSyncTaskEntity>>
+
+    @Query("SELECT * FROM pending_sync_queue WHERE status = 'PENDING' ORDER BY createdAtMs ASC, id ASC")
+    suspend fun getPendingOnce(): List<PendingSyncTaskEntity>
+
+    @Query("SELECT * FROM pending_sync_queue ORDER BY createdAtMs ASC, id ASC")
+    suspend fun getAllOnce(): List<PendingSyncTaskEntity>
+
+    @Insert
+    suspend fun insert(entity: PendingSyncTaskEntity): Long
+
+    @Query("UPDATE pending_sync_queue SET status = :status, resultSummary = :resultSummary WHERE id = :id")
+    suspend fun updateStatus(id: Long, status: String, resultSummary: String)
+
+    @Query("DELETE FROM pending_sync_queue WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM pending_sync_queue WHERE status = 'DONE'")
+    suspend fun clearDone()
+
+    @Query("DELETE FROM pending_sync_queue")
+    suspend fun clearAll()
+}
+
+@Dao
+interface MacroDao {
+    @Query("SELECT * FROM macros ORDER BY isBuiltIn DESC, updatedAtMs DESC")
+    fun observeAll(): Flow<List<MacroEntity>>
+
+    @Query("SELECT * FROM macros ORDER BY isBuiltIn DESC, updatedAtMs DESC")
+    suspend fun getAllOnce(): List<MacroEntity>
+
+    @Query("SELECT COUNT(*) FROM macros")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<MacroEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: MacroEntity)
+
+    @Query("DELETE FROM macros WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM macros")
+    suspend fun clearAll()
+}
+
+@Dao
+interface EvolutionDao {
+    @Query("SELECT * FROM evolution_state WHERE id = 1 LIMIT 1")
+    fun observeState(): Flow<EvolutionStateEntity?>
+
+    @Query("SELECT * FROM evolution_state WHERE id = 1 LIMIT 1")
+    suspend fun getStateOnce(): EvolutionStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: EvolutionStateEntity)
+}
+
+@Dao
+interface UserTwinDao {
+    @Query("SELECT * FROM user_twin_profile WHERE id = 1 LIMIT 1")
+    fun observeProfile(): Flow<UserTwinProfileEntity?>
+
+    @Query("SELECT * FROM user_twin_profile WHERE id = 1 LIMIT 1")
+    suspend fun getProfileOnce(): UserTwinProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: UserTwinProfileEntity)
+}
+
+@Dao
+interface ConstitutionDao {
+    @Query("SELECT * FROM aegis_constitution ORDER BY isCore DESC, createdAtMs ASC")
+    fun observeRules(): Flow<List<AegisConstitutionRuleEntity>>
+
+    @Query("SELECT * FROM aegis_constitution ORDER BY isCore DESC, createdAtMs ASC")
+    suspend fun getRulesOnce(): List<AegisConstitutionRuleEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<AegisConstitutionRuleEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: AegisConstitutionRuleEntity)
+
+    @Query("DELETE FROM aegis_constitution WHERE id = :id AND isCore = 0")
+    suspend fun deleteCustomById(id: String)
+
+    @Query("SELECT COUNT(*) FROM aegis_constitution")
+    suspend fun count(): Int
+}
+
+@Dao
+interface SynapseDao {
+    @Query("SELECT * FROM knowledge_synapses ORDER BY strength DESC, updatedAtMs DESC")
+    fun observeAll(): Flow<List<KnowledgeSynapseEntity>>
+
+    @Query("SELECT * FROM knowledge_synapses ORDER BY strength DESC, updatedAtMs DESC")
+    suspend fun getAllOnce(): List<KnowledgeSynapseEntity>
+
+    @Query("SELECT * FROM knowledge_synapses WHERE sourceArticleId = :articleId OR targetArticleId = :articleId ORDER BY strength DESC")
+    suspend fun getForArticle(articleId: Long): List<KnowledgeSynapseEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<KnowledgeSynapseEntity>)
+
+    @Query("DELETE FROM knowledge_synapses WHERE sourceArticleId = :articleId OR targetArticleId = :articleId")
+    suspend fun deleteForArticle(articleId: Long)
+
+    @Query("DELETE FROM knowledge_synapses")
+    suspend fun clearAll()
+}
+
+@Dao
+interface EvolutionProposalDao {
+    @Query("SELECT * FROM evolution_proposals ORDER BY CASE status WHEN 'PENDING' THEN 0 WHEN 'APPROVED' THEN 1 ELSE 2 END, createdAtMs DESC")
+    fun observeAll(): Flow<List<EvolutionProposalEntity>>
+
+    @Query("SELECT * FROM evolution_proposals ORDER BY createdAtMs DESC")
+    suspend fun getAllOnce(): List<EvolutionProposalEntity>
+
+    @Query("SELECT * FROM evolution_proposals WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): EvolutionProposalEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: EvolutionProposalEntity)
+
+    @Query("DELETE FROM evolution_proposals WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM evolution_proposals")
+    suspend fun clearAll()
+}
+
+

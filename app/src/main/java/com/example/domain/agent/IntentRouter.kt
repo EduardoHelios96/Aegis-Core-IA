@@ -5,6 +5,8 @@ import com.example.data.model.IntentType
 import com.example.domain.device.DeviceActionKind
 import com.example.domain.device.DeviceActionRequest
 import com.example.domain.knowledge.CompressionUtil
+import com.example.domain.memory.EpisodicCommandRequest
+import com.example.domain.memory.EpisodicMemoryEngine
 import com.example.domain.tools.LocalToolRequest
 import com.example.domain.tools.LocalToolsEngine
 
@@ -31,8 +33,11 @@ data class RoutedIntent(
     val connectorOp: ConnectorOpType? = null,
     val deviceAction: DeviceActionRequest? = null,
     val localTool: LocalToolRequest? = null,
+    val episodicCommand: EpisodicCommandRequest? = null,
     val cleanQuery: String = "",
-    val asksForRelated: Boolean = false
+    val asksForRelated: Boolean = false,
+    val isUrl: Boolean = false,
+    val sourceUrl: String? = null
 )
 
 /**
@@ -72,6 +77,9 @@ object IntentRouter {
         "\\b(activa|activar|pasa\\s+a|cambia\\s+a|pon|usa|usar|vuelve\\s+a|desactiva|desconecta)\\b.{0,24}\\b(offline|sin\\s+conexion|local|internet|online)\\b"
     )
 
+    private val autonomousEvolveRegex = Regex(
+        "^(?:aprende|aprende\\s+solo|aprende\\s+por\\s+tu\\s+cuenta|evoluciona|evolucionar|auto[\\s-]?evoluciona|mejorate|mejora\\s+tu\\s+cerebro|ponte\\s+a\\s+aprender|busca\\s+lo\\s+que\\s+necesites(?:\\s+para\\s+aprender)?|busca\\s+que\\s+aprender|aprende\\s+lo\\s+que\\s+necesites|actualizate\\s+solo)\\s*$"
+    )
     private val learnVerbsRegex = Regex(
         "\\b(aprende|aprender|aprendete|indexa|indexar|investiga|investigar|extrae|extraer|absorbe|asimila|descarga\\s+info|guarda\\s+en\\s+(tu\\s+)?(memoria|cerebro|indice)|agrega\\s+a\\s+(tu\\s+)?(memoria|cerebro))\\b"
     )
@@ -144,6 +152,15 @@ object IntentRouter {
         if (FuzzyIntentRouter.isCapabilitiesQuery(norm) || identityPatterns.any { it.containsMatchIn(norm) }) {
             return RoutedIntent(
                 type = IntentType.HELP_CAPABILITIES,
+                cleanQuery = trimmed
+            )
+        }
+
+        // 1.7) Two-Tier Episodic Memory (remember / recall / forget)
+        EpisodicMemoryEngine.detectCommand(trimmed, norm)?.let { episodicReq ->
+            return RoutedIntent(
+                type = IntentType.EPISODIC_MEMORY,
+                episodicCommand = episodicReq,
                 cleanQuery = trimmed
             )
         }
@@ -234,9 +251,18 @@ object IntentRouter {
             enableOfflineRegex.containsMatchIn(norm)
 
         val hasCreateToolVerb = createToolRegex.containsMatchIn(norm)
+        val hasAutonomousEvolve = autonomousEvolveRegex.containsMatchIn(norm)
         val hasHarvestVerb = harvestVerbsRegex.containsMatchIn(norm)
         val hasLearnVerb = learnVerbsRegex.containsMatchIn(norm)
         val foundUrl = urlRegex.find(trimmed)?.value
+
+        if (hasAutonomousEvolve && foundUrl == null) {
+            return RoutedIntent(
+                type = IntentType.AUTONOMOUS_EVOLVE,
+                autoSwitchOnlineBeforeLearn = wantsOnline,
+                cleanQuery = trimmed
+            )
+        }
 
         if (hasCreateToolVerb) {
             return RoutedIntent(
@@ -253,7 +279,9 @@ object IntentRouter {
                 type = IntentType.HARVEST_KNOWLEDGE,
                 autoSwitchOnlineBeforeLearn = wantsOnline,
                 learnTopic = extractedTopic.ifBlank { trimmed },
-                cleanQuery = extractedTopic
+                cleanQuery = extractedTopic,
+                isUrl = foundUrl != null,
+                sourceUrl = foundUrl
             )
         }
 
@@ -263,7 +291,9 @@ object IntentRouter {
                 type = IntentType.LEARN_KNOWLEDGE,
                 autoSwitchOnlineBeforeLearn = wantsOnline,
                 learnTopic = extractedTopic.ifBlank { trimmed },
-                cleanQuery = extractedTopic
+                cleanQuery = extractedTopic,
+                isUrl = foundUrl != null,
+                sourceUrl = foundUrl
             )
         }
 

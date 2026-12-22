@@ -14,9 +14,17 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AuditLogEntity::class,
         ChatMessageEntity::class,
         LocalNoteEntity::class,
-        CustomToolEntity::class
+        CustomToolEntity::class,
+        EpisodicMemoryEntity::class,
+        PendingSyncTaskEntity::class,
+        MacroEntity::class,
+        EvolutionStateEntity::class,
+        UserTwinProfileEntity::class,
+        AegisConstitutionRuleEntity::class,
+        KnowledgeSynapseEntity::class,
+        EvolutionProposalEntity::class
     ],
-    version = 4,
+    version = 7,
     exportSchema = false
 )
 abstract class AegisDatabase : RoomDatabase() {
@@ -26,6 +34,14 @@ abstract class AegisDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
     abstract fun localNoteDao(): LocalNoteDao
     abstract fun customToolDao(): CustomToolDao
+    abstract fun episodicMemoryDao(): EpisodicMemoryDao
+    abstract fun pendingSyncDao(): PendingSyncDao
+    abstract fun macroDao(): MacroDao
+    abstract fun evolutionDao(): EvolutionDao
+    abstract fun userTwinDao(): UserTwinDao
+    abstract fun constitutionDao(): ConstitutionDao
+    abstract fun synapseDao(): SynapseDao
+    abstract fun evolutionProposalDao(): EvolutionProposalDao
 
     companion object {
         @Volatile
@@ -66,13 +82,142 @@ abstract class AegisDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS episodic_memories (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        keyLabel TEXT NOT NULL,
+                        factText TEXT NOT NULL,
+                        category TEXT NOT NULL DEFAULT 'PREFERENCIA',
+                        updatedAtMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS pending_sync_queue (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        prompt TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        contextText TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        createdAtMs INTEGER NOT NULL,
+                        resultSummary TEXT NOT NULL DEFAULT ''
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS macros (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        iconKey TEXT NOT NULL DEFAULT 'BOLT',
+                        stepsJson TEXT NOT NULL,
+                        isBuiltIn INTEGER NOT NULL DEFAULT 0,
+                        updatedAtMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN sourceType TEXT NOT NULL DEFAULT 'SEED'")
+                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN confidenceScore REAL NOT NULL DEFAULT 0.9")
+                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN accessCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN updatedAtMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE knowledge_articles SET sourceType = CASE WHEN isSeed = 1 THEN 'SEED' ELSE 'GEMINI_ONLINE' END, updatedAtMs = createdAtMs WHERE updatedAtMs = 0")
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS evolution_state (
+                        id INTEGER PRIMARY KEY NOT NULL,
+                        xpTotal INTEGER NOT NULL DEFAULT 0,
+                        level INTEGER NOT NULL DEFAULT 1,
+                        stageName TEXT NOT NULL DEFAULT 'Nv. 1 Núcleo',
+                        knowledgeCreated INTEGER NOT NULL DEFAULT 0,
+                        knowledgeMerged INTEGER NOT NULL DEFAULT 0,
+                        offlineHits INTEGER NOT NULL DEFAULT 0,
+                        onlineAssists INTEGER NOT NULL DEFAULT 0,
+                        positiveFeedbackCount INTEGER NOT NULL DEFAULT 0,
+                        negativeFeedbackCount INTEGER NOT NULL DEFAULT 0,
+                        reflectionsCompleted INTEGER NOT NULL DEFAULT 0,
+                        evolutionLogJson TEXT NOT NULL DEFAULT '[]',
+                        updatedAtMs INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_twin_profile (
+                        id INTEGER PRIMARY KEY NOT NULL,
+                        stylePreference TEXT NOT NULL DEFAULT 'BALANCEADO',
+                        tonePreference TEXT NOT NULL DEFAULT 'TECNICO',
+                        preferredLanguage TEXT NOT NULL DEFAULT 'Español',
+                        interestsCsv TEXT NOT NULL DEFAULT '',
+                        activeProjectsCsv TEXT NOT NULL DEFAULT '',
+                        preferredCodeBlocks INTEGER NOT NULL DEFAULT 0,
+                        updatedAtMs INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS aegis_constitution (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        ruleText TEXT NOT NULL,
+                        isCore INTEGER NOT NULL DEFAULT 0,
+                        isEnabled INTEGER NOT NULL DEFAULT 1,
+                        createdAtMs INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS knowledge_synapses (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        sourceArticleId INTEGER NOT NULL,
+                        targetArticleId INTEGER NOT NULL,
+                        strength REAL NOT NULL,
+                        reasonLabel TEXT NOT NULL,
+                        updatedAtMs INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS evolution_proposals (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        title TEXT NOT NULL,
+                        rationale TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        payloadJson TEXT NOT NULL,
+                        previousSnapshotJson TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        createdAtMs INTEGER NOT NULL DEFAULT 0,
+                        resolvedAtMs INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): AegisDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AegisDatabase::class.java,
                     "aegis_core_offline.db"
-                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
@@ -80,3 +225,5 @@ abstract class AegisDatabase : RoomDatabase() {
         }
     }
 }
+
+

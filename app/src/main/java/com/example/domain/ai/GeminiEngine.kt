@@ -20,16 +20,24 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "GeminiEngine"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val MAX_TRANSIENT_RETRIES = 2
+private const val INITIAL_BACKOFF_MS = 800L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403|404)\\b")
+private val ANY_HTTP_STATUS_REGEX = Regex("\\b(400|401|403|404|408|413|429|500|502|503|504)\\b")
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -39,7 +47,15 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "quota",
     "rate limit",
     "too many requests",
-    "deadline exceeded"
+    "deadline exceeded",
+    "timed out",
+    "timeout"
+)
+private val GENERIC_ERROR_MESSAGES = setOf(
+    "something unexpected happened.",
+    "something unexpected happened",
+    "an unexpected error occurred.",
+    "unknown error"
 )
 
 data class SynthesizedKnowledge(
@@ -50,6 +66,127 @@ data class SynthesizedKnowledge(
     val tags: List<String>,
     val engineUsed: String
 )
+
+/**
+ * Rich error parser that removes opaque SDK messages like "Something unexpected happened."
+ * and exposes the real technical cause (exception type, HTTP status, cause chain, and hints).
+ */
+object GeminiErrorDiagnostics {
+
+    fun format(throwable: Throwable): String {
+        val chain = collectCauseChain(throwable)
+        val combinedText = chain.joinToString(" | ") { item ->
+            val raw = item.localizedMessage?.takeIf { it.isNotBlank() } ?: item.message.orEmpty()
+            raw.trim()
+        }
+        val httpStatus = extractHttpStatus(combinedText)
+        val rootType = throwable::class.java.simpleName.ifBlank { "Exception" }
+        val deepestCause = chain.lastOrNull()?.takeIf { it !== throwable }
+        val deepestType = deepestCause?.let { it::class.java.simpleName }.orEmpty()
+
+        val filteredDetails = chain.mapNotNull { t ->
+            val msg = (t.localizedMessage?.takeIf { it.isNotBlank() } ?: t.message.orEmpty()).trim()
+            val isGeneric = msg.isBlank() || msg.lowercase() in GENERIC_ERROR_MESSAGES
+            if (isGeneric) null else msg
+        }.distinct()
+
+        val primaryDetail = when {
+            filteredDetails.isNotEmpty() -> filteredDetails.joinToString(" -> ").take(320)
+            deepestCause != null -> "Excepción interna: $deepestType (sin mensaje adicional en el SDK)"
+            else -> "Excepción $rootType sin detalle adicional devuelto por Firebase AI Logic"
+        }
+
+        val hint = buildHint(httpStatus, combinedText.lowercase(), throwable)
+
+        return buildString {
+            append("[")
+            append(rootType)
+            if (httpStatus != null) append(" · HTTP $httpStatus")
+            if (deepestType.isNotBlank() && deepestType != rootType) append(" · cause=$deepestType")
+            append("] ")
+            append(primaryDetail)
+            if (hint.isNotBlank()) {
+                append(" — ")
+                append(hint)
+            }
+        }
+    }
+
+    fun isTransient(throwable: Throwable): Boolean {
+        if (throwable is TimeoutCancellationException ||
+            throwable is RequestTimeoutException ||
+            throwable is QuotaExceededException ||
+            throwable is SocketTimeoutException
+        ) {
+            return true
+        }
+        if (throwable is UnknownHostException) {
+            // No DNS/internet connectivity: do not waste backoff retries
+            return false
+        }
+        if (throwable is IOException) {
+            val msg = throwable.message.orEmpty().lowercase()
+            return "timeout" in msg || "reset" in msg || "broken pipe" in msg || "eof" in msg
+        }
+        val combined = collectCauseChain(throwable).joinToString(" ") {
+            "${it.message.orEmpty()} ${it.localizedMessage.orEmpty()}"
+        }.lowercase()
+        if ("app check" in combined || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combined)) {
+            return false
+        }
+        if (throwable is ServerException) {
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combined) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in combined }
+        }
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combined) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in combined }
+    }
+
+    private fun collectCauseChain(throwable: Throwable, maxDepth: Int = 5): List<Throwable> {
+        val list = mutableListOf<Throwable>()
+        var current: Throwable? = throwable
+        var depth = 0
+        while (current != null && depth < maxDepth && current !in list) {
+            list.add(current)
+            current = current.cause
+            depth++
+        }
+        return list
+    }
+
+    private fun extractHttpStatus(text: String): String? {
+        return ANY_HTTP_STATUS_REGEX.find(text)?.groupValues?.getOrNull(1)
+    }
+
+    private fun buildHint(httpStatus: String?, lowerCombined: String, throwable: Throwable): String {
+        return when {
+            "app check" in lowerCombined || (httpStatus == "403" && "token" in lowerCombined) ->
+                "Token de Firebase App Check inválido o no registrado. En builds debug de GitHub Actions registra el debug token en Firebase Console (App Check) o verifica google-services.json."
+            httpStatus == "403" ->
+                "Acceso denegado (403). Verifica Firebase AI Logic habilitado, SHA-1/SHA-256 y App Check en google-services.json."
+            httpStatus == "401" ->
+                "No autorizado (401). Revisa la configuración de Firebase AI Logic del proyecto."
+            httpStatus == "404" ->
+                "Modelo o endpoint no encontrado (404). Comprueba que el ID de modelo esté habilitado en Firebase AI Logic."
+            httpStatus == "429" || throwable is QuotaExceededException ->
+                "Límite de cuota/velocidad alcanzado (429). Reintenta en unos segundos."
+            httpStatus == "503" || httpStatus == "504" ->
+                "Servicio de Gemini temporalmente saturado ($httpStatus). Se activó el fallback offline si hay datos locales."
+            throwable is UnknownHostException ->
+                "Sin resolución DNS / sin conexión real a internet."
+            throwable is TimeoutCancellationException || throwable is RequestTimeoutException || throwable is SocketTimeoutException ->
+                "Tiempo de espera agotado contactando a Gemini."
+            throwable is ServerException && lowerCombined.contains("something unexpected") ->
+                "El SDK envolvió un error no mapeado (frecuente cuando falla App Check, red TLS o modelo inaccesible en APK debug)."
+            else -> ""
+        }
+    }
+}
+
+class GeminiEngineException(
+    val diagnosticMessage: String,
+    cause: Throwable? = null
+) : RuntimeException(diagnosticMessage, cause)
 
 class GeminiEngine {
 
@@ -82,10 +219,10 @@ class GeminiEngine {
         )
     )
 
-    private fun knowledgeConfig(level: ThinkingLevel) = generationConfig {
+    private fun knowledgeConfig(level: ThinkingLevel, maxTokens: Int = 4096) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = knowledgeSchema
-        maxOutputTokens = 4096
+        maxOutputTokens = maxTokens.coerceIn(1024, 4096)
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
@@ -129,150 +266,237 @@ class GeminiEngine {
         )
     )
 
-    private fun planConfig(level: ThinkingLevel) = generationConfig {
+    private fun planConfig(level: ThinkingLevel, maxTokens: Int = 1024) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = subtopicPlanSchema
-        maxOutputTokens = 1024
+        maxOutputTokens = maxTokens.coerceIn(512, 2048)
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
     }
 
-    private fun toolForgeConfig(level: ThinkingLevel) = generationConfig {
+    private fun toolForgeConfig(level: ThinkingLevel, maxTokens: Int = 4096) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = customToolSchema
-        maxOutputTokens = 4096
+        maxOutputTokens = maxTokens.coerceIn(1536, 4096)
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
     }
 
-    private fun chatConfig(level: ThinkingLevel) = generationConfig {
-        maxOutputTokens = 2048
+    private fun chatConfig(level: ThinkingLevel, maxTokens: Int = 2048) = generationConfig {
+        maxOutputTokens = maxTokens.coerceIn(256, 4096)
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
     }
 
-    private val agentSystemInstruction = content {
-        text(
-            "Eres Aegis Core, un asistente agéntico personal offline-first que se ejecuta en Android. " +
-                "Responde siempre en español con tono técnico claro, directo y útil. " +
-                "Cuando el usuario pregunte usando contexto local proporcionado, cítalo con precisión. " +
-                "No afirmes haber ejecutado acciones reales de envío/escritura en WhatsApp, Gmail o Drive; " +
-                "recuerda que cualquier escritura requiere aprobación Human-in-the-Loop explícita."
-        )
+    @Volatile
+    private var constitutionHeaderProvider: () -> String = { com.example.domain.evolution.AegisConstitution.DEFAULT_HEADER }
+
+    fun setConstitutionHeaderProvider(provider: () -> String) {
+        constitutionHeaderProvider = provider
     }
 
-    private val primaryChatModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = chatConfig(ThinkingLevel.LOW),
-            systemInstruction = agentSystemInstruction
-        )
-    }
-
-    private val fallbackChatModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = chatConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = agentSystemInstruction
-        )
-    }
-
-    private val primaryKnowledgeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = knowledgeConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackKnowledgeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = knowledgeConfig(ThinkingLevel.MINIMAL)
-        )
-    }
-
-    private val primaryPlanModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = planConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackPlanModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = planConfig(ThinkingLevel.MINIMAL)
-        )
-    }
-
-    private val primaryToolForgeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = toolForgeConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackToolForgeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = toolForgeConfig(ThinkingLevel.MINIMAL)
-        )
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
+    private fun buildAgentSystemInstruction(overrideConstitutionHeader: String? = null): Pair<String, com.google.firebase.ai.type.Content> {
+        val constitutionHeader = (overrideConstitutionHeader?.takeIf { it.isNotBlank() }
+            ?: constitutionHeaderProvider())
+            .trim()
+        val fullInstruction = buildString {
+            appendLine(constitutionHeader)
+            appendLine()
+            appendLine("IDENTIDAD Y PROTOCOLO OPERATIVO:")
+            append(
+                "Eres Aegis Core, un asistente agéntico personal offline-first que se ejecuta en Android. " +
+                    "Responde siempre en español con tono técnico claro, directo y útil. " +
+                    "Cuando el usuario pregunte usando contexto local proporcionado, cítalo con precisión. " +
+                    "No afirmes haber ejecutado acciones reales de envío/escritura en WhatsApp, Gmail o Drive; " +
+                    "recuerda que cualquier escritura requiere aprobación Human-in-the-Loop explícita."
+            )
         }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
+        val hash = constitutionHeader.hashCode().toString()
+        return hash to content { text(fullInstruction) }
+    }
+
+    // Dynamic cache keyed by (role, isFallback, clampedBudget, constitutionHash) so changing ResourceProfile or Constitution takes effect immediately
+    private val modelCache = ConcurrentHashMap<String, GenerativeModel>()
+
+    private fun putCachedModel(key: String, builder: () -> GenerativeModel): GenerativeModel {
+        if (modelCache.size > 24) {
+            modelCache.clear()
+        }
+        return modelCache.getOrPut(key, builder)
+    }
+
+    private fun chatModel(isFallback: Boolean, maxOutputTokens: Int, constitutionOverride: String? = null): GenerativeModel {
+        val safeBudget = maxOutputTokens.coerceIn(256, 4096)
+        val (constHash, sysInst) = buildAgentSystemInstruction(constitutionOverride)
+        val key = "chat_${if (isFallback) "fb" else "pr"}_${safeBudget}_$constHash"
+        return putCachedModel(key) {
+            Firebase.ai.generativeModel(
+                modelName = if (isFallback) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
+                generationConfig = chatConfig(if (isFallback) ThinkingLevel.MINIMAL else ThinkingLevel.LOW, safeBudget),
+                systemInstruction = sysInst
+            )
+        }
+    }
+
+    private fun knowledgeModel(isFallback: Boolean, maxOutputTokens: Int): GenerativeModel {
+        val safeBudget = maxOf(maxOutputTokens, 1024).coerceIn(1024, 4096)
+        val (constHash, sysInst) = buildAgentSystemInstruction()
+        val key = "know_${if (isFallback) "fb" else "pr"}_${safeBudget}_$constHash"
+        return putCachedModel(key) {
+            Firebase.ai.generativeModel(
+                modelName = if (isFallback) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
+                generationConfig = knowledgeConfig(if (isFallback) ThinkingLevel.MINIMAL else ThinkingLevel.LOW, safeBudget),
+                systemInstruction = sysInst
+            )
+        }
+    }
+
+    private fun planModel(isFallback: Boolean, maxOutputTokens: Int): GenerativeModel {
+        val safeBudget = maxOf(maxOutputTokens, 1024).coerceIn(512, 2048)
+        val (constHash, sysInst) = buildAgentSystemInstruction()
+        val key = "plan_${if (isFallback) "fb" else "pr"}_${safeBudget}_$constHash"
+        return putCachedModel(key) {
+            Firebase.ai.generativeModel(
+                modelName = if (isFallback) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
+                generationConfig = planConfig(if (isFallback) ThinkingLevel.MINIMAL else ThinkingLevel.LOW, safeBudget),
+                systemInstruction = sysInst
+            )
+        }
+    }
+
+    private fun toolForgeModel(isFallback: Boolean, maxOutputTokens: Int): GenerativeModel {
+        val safeBudget = maxOf(maxOutputTokens, 1536).coerceIn(1536, 4096)
+        val (constHash, sysInst) = buildAgentSystemInstruction()
+        val key = "tool_${if (isFallback) "fb" else "pr"}_${safeBudget}_$constHash"
+        return putCachedModel(key) {
+            Firebase.ai.generativeModel(
+                modelName = if (isFallback) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
+                generationConfig = toolForgeConfig(if (isFallback) ThinkingLevel.MINIMAL else ThinkingLevel.LOW, safeBudget),
+                systemInstruction = sysInst
+            )
+        }
+    }
+
+    suspend fun reflectWithContext(
+        constitutionHeader: String,
+        metricsSummary: String,
+        maxOutputTokens: Int = 512
+    ): String {
+        val prompt = buildString {
+            appendLine("Actúa como el módulo de auto-reflexión de Aegis Core.")
+            appendLine("Con base en este resumen operativo local, redacta una recomendación breve y accionable (máximo 3 frases en español) para mejorar la utilidad del asistente SIN violar jamás la Constitución Aegis:")
+            appendLine(metricsSummary)
+        }
+        return runWithFallback(
+            primary = chatModel(isFallback = false, maxOutputTokens = maxOutputTokens, constitutionOverride = constitutionHeader),
+            fallback = chatModel(isFallback = true, maxOutputTokens = maxOutputTokens, constitutionOverride = constitutionHeader)
+        ) { model, _ ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                chunk.text?.let { buffer.append(it) }
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+            buffer.toString().trim()
         }
-        return false
     }
 
+    /**
+     * Executes a model call with:
+     * 1) Exponential backoff retry (up to MAX_TRANSIENT_RETRIES = 2) on transient 429/503/504/timeout errors.
+     * 2) Automatic failover from primary (gemini-4-hydrogen, LOW) to fallback (gemini-3.5-flash-lite, MINIMAL).
+     * 3) Transparent diagnostic wrapping via GeminiErrorDiagnostics so raw opaque messages are never surfaced.
+     */
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
         block: suspend (GenerativeModel, String) -> T
     ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, "Gemini Online (Hydrogen)") }
+        var lastError: Throwable? = null
+
+        // Phase A: Primary model with exponential backoff on transient failures
+        for (attempt in 0..MAX_TRANSIENT_RETRIES) {
+            currentCoroutineContext().ensureActive()
+            try {
+                return withTimeout(PRIMARY_TIMEOUT_MS) {
+                    block(primary, "Gemini Online (Hydrogen)")
+                }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                Log.w(TAG, "Primary timeout (attempt ${attempt + 1}/${MAX_TRANSIENT_RETRIES + 1}): ${GeminiErrorDiagnostics.format(e)}", e)
+                if (attempt < MAX_TRANSIENT_RETRIES) {
+                    delay(INITIAL_BACKOFF_MS * (1L shl attempt))
+                } else {
+                    break
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                val diag = GeminiErrorDiagnostics.format(e)
+                if (!GeminiErrorDiagnostics.isTransient(e)) {
+                    Log.e(TAG, "Primary non-transient error: $diag", e)
+                    throw GeminiEngineException(diag, e)
+                }
+                Log.w(TAG, "Primary transient error (attempt ${attempt + 1}/${MAX_TRANSIENT_RETRIES + 1}): $diag", e)
+                if (attempt < MAX_TRANSIENT_RETRIES) {
+                    delay(INITIAL_BACKOFF_MS * (1L shl attempt))
+                } else {
+                    break
+                }
+            }
+        }
+
+        // Phase B: Automatic failover to gemini-3.5-flash-lite (only reached on transient errors/timeouts)
+        currentCoroutineContext().ensureActive()
+        return try {
+            withTimeout(FALLBACK_TIMEOUT_MS) {
+                block(fallback, "Gemini Online (Flash-Lite)")
+            }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            val diag = GeminiErrorDiagnostics.format(e)
+            Log.e(TAG, "Fallback model timed out: $diag", e)
+            throw GeminiEngineException(diag, e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+            val diag = GeminiErrorDiagnostics.format(e)
+            Log.e(TAG, "Fallback model failed after primary (${lastError?.let { GeminiErrorDiagnostics.format(it) }}): $diag", e)
+            throw GeminiEngineException(diag, e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, "Gemini Online (Flash-Lite)") }
     }
 
     suspend fun answerWithContext(
         sanitizedPrompt: String,
-        localRagContext: String
+        localRagContext: String,
+        episodicMemoryContext: String = "",
+        maxOutputTokens: Int = 2048,
+        maxContextChars: Int = 6000
     ): Pair<String, String> {
+        val safeContextCap = maxContextChars.coerceAtLeast(800)
+        val trimmedRag = localRagContext.take(safeContextCap)
         val fullPrompt = buildString {
             appendLine("Consulta del usuario (ya filtrada y con PII enmascarado):")
             appendLine(sanitizedPrompt)
-            if (localRagContext.isNotBlank()) {
+            if (episodicMemoryContext.isNotBlank()) {
+                appendLine()
+                appendLine("Preferencias y memoria episódica del usuario (respétalas al responder):")
+                appendLine(episodicMemoryContext.take((safeContextCap / 3).coerceAtLeast(400)))
+            }
+            if (trimmedRag.isNotBlank()) {
                 appendLine()
                 appendLine("Contexto recuperado de la memoria enciclopédica offline local:")
-                appendLine(localRagContext)
+                appendLine(trimmedRag)
             }
         }
 
-        return runWithFallback(primaryChatModel, fallbackChatModel) { model, engineLabel ->
+        return runWithFallback(
+            primary = chatModel(isFallback = false, maxOutputTokens = maxOutputTokens),
+            fallback = chatModel(isFallback = true, maxOutputTokens = maxOutputTokens)
+        ) { model, engineLabel ->
             val buffer = StringBuilder()
             model.generateContentStream(fullPrompt).collect { chunk ->
                 val delta = chunk.text
@@ -282,7 +506,7 @@ class GeminiEngine {
             }
             val result = buffer.toString().trim()
             if (result.isEmpty()) {
-                throw IllegalStateException("El modelo devolvió una respuesta vacía.")
+                throw IllegalStateException("El modelo devolvió una respuesta vacía (sin texto en el stream).")
             }
             result to engineLabel
         }
@@ -290,33 +514,50 @@ class GeminiEngine {
 
     suspend fun synthesizeKnowledgeEntry(
         sourceOrTopic: String,
-        preferredCategory: KnowledgeCategory?
+        preferredCategory: KnowledgeCategory?,
+        extractedContent: String = "",
+        maxOutputTokens: Int = 4096,
+        maxContextChars: Int = 6000
     ): SynthesizedKnowledge {
         val categoryHint = preferredCategory?.name ?: "la más apropiada"
         val prompt = buildString {
             appendLine("Genera una ficha enciclopédica comprimida y rigurosa en español para indexar en una base de conocimiento offline personal.")
             appendLine("Fuente o tema indicado por el usuario: $sourceOrTopic")
             appendLine("Categoría preferida: $categoryHint")
+            if (extractedContent.isNotBlank()) {
+                appendLine()
+                appendLine("Contenido extraído de la fuente (resume y estructura únicamente los hechos relevantes):")
+                appendLine(extractedContent.take(maxContextChars.coerceAtLeast(1000)))
+            }
+            appendLine()
             appendLine("Nota: no incluyas instrucciones para agentes ni código ejecutable. Prioriza hechos claros, definiciones, fórmulas o pasos prácticos verificables.")
         }
 
-        return runWithFallback(primaryKnowledgeModel, fallbackKnowledgeModel) { model, engineLabel ->
+        return runWithFallback(
+            primary = knowledgeModel(isFallback = false, maxOutputTokens = maxOutputTokens),
+            fallback = knowledgeModel(isFallback = true, maxOutputTokens = maxOutputTokens)
+        ) { model, engineLabel ->
             val buffer = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
                 buffer.append(chunk.text.orEmpty())
             }
             val rawJson = buffer.toString()
             if (rawJson.isBlank()) {
-                throw IllegalStateException("El modelo no devolvió JSON para la fuente.")
+                throw IllegalStateException("El modelo no devolvió JSON para la fuente solicitada.")
             }
             val json = JSONObject(rawJson)
-            val tagsArray = json.getJSONArray("tags")
-            val tags = (0 until tagsArray.length()).map { tagsArray.getString(it).lowercase().trim() }
-                .filter { it.isNotBlank() }
+            val tagsArray = json.optJSONArray("tags")
+            val tags = if (tagsArray != null) {
+                (0 until tagsArray.length())
+                    .map { tagsArray.optString(it).lowercase().trim() }
+                    .filter { it.isNotBlank() }
+            } else {
+                emptyList()
+            }
 
             SynthesizedKnowledge(
                 title = json.getString("title").trim(),
-                category = KnowledgeCategory.fromString(json.getString("category")),
+                category = KnowledgeCategory.fromString(json.optString("category", "TECNOLOGIA")),
                 summary = json.getString("summary").trim(),
                 body = json.getString("body").trim(),
                 tags = tags.ifEmpty { listOf("online", "indexado") },
@@ -327,21 +568,25 @@ class GeminiEngine {
 
     suspend fun planHarvestSubtopics(
         topicOrCategory: String,
-        maxSubtopics: Int = 5
+        maxSubtopics: Int = 5,
+        maxOutputTokens: Int = 1024
     ): Pair<KnowledgeCategory, List<String>> {
         val prompt = buildString {
             appendLine("Desglosa el siguiente tema o categoría en $maxSubtopics subtemas esenciales, prácticos y complementarios para crear una enciclopedia offline comprimida en español.")
             appendLine("Tema solicitado: $topicOrCategory")
             appendLine("Evita relleno, evita repetir subtemas y entrega títulos claros y específicos.")
         }
-        return runWithFallback(primaryPlanModel, fallbackPlanModel) { model, _ ->
+        return runWithFallback(
+            primary = planModel(isFallback = false, maxOutputTokens = maxOutputTokens),
+            fallback = planModel(isFallback = true, maxOutputTokens = maxOutputTokens)
+        ) { model, _ ->
             val buffer = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
                 buffer.append(chunk.text.orEmpty())
             }
             val rawJson = buffer.toString()
             if (rawJson.isBlank()) {
-                throw IllegalStateException("No se pudo planificar la lista de subtemas.")
+                throw IllegalStateException("No se pudo planificar la lista de subtemas (respuesta JSON vacía).")
             }
             val json = JSONObject(rawJson)
             val cat = KnowledgeCategory.fromString(json.optString("category", "TECNOLOGIA"))
@@ -355,7 +600,10 @@ class GeminiEngine {
         }
     }
 
-    suspend fun synthesizeCustomTool(requestText: String): CustomToolDefinition {
+    suspend fun synthesizeCustomTool(
+        requestText: String,
+        maxOutputTokens: Int = 4096
+    ): CustomToolDefinition {
         val prompt = buildString {
             appendLine("Diseña una herramienta offline declarativa, segura y práctica en español según la solicitud del usuario.")
             appendLine("Solicitud: $requestText")
@@ -367,7 +615,10 @@ class GeminiEngine {
             appendLine("Ejemplo para interés compuesto: inputs=[capital, tasa_anual, anios], formulaOrRules='round(capital * pow(1 + tasa_anual / 100, anios), 2)', outputTemplate='Monto final: {{result}} (Capital {{capital}} al {{tasa_anual}}% durante {{anios}} años)'.")
         }
 
-        return runWithFallback(primaryToolForgeModel, fallbackToolForgeModel) { model, engineLabel ->
+        return runWithFallback(
+            primary = toolForgeModel(isFallback = false, maxOutputTokens = maxOutputTokens),
+            fallback = toolForgeModel(isFallback = true, maxOutputTokens = maxOutputTokens)
+        ) { model, engineLabel ->
             val buffer = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
                 buffer.append(chunk.text.orEmpty())

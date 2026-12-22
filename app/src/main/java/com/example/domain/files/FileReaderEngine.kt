@@ -9,11 +9,14 @@ import com.example.data.model.AttachedFileSummary
 import com.example.domain.security.SafetyEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
 /**
@@ -26,6 +29,63 @@ class FileReaderEngine(
     private val context: Context,
     private val safetyEngine: SafetyEngine
 ) {
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    /**
+     * Fetches and extracts plain readable text from an http/https URL safely on Dispatchers.IO.
+     * Enforces scheme check, 1 MB cap, HTML tag stripping, and SafetyEngine prompt-injection scan.
+     */
+    suspend fun fetchUrlContent(url: String, strictShield: Boolean = true): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val cleanUrl = url.trim()
+                if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
+                    !cleanUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    throw IllegalArgumentException("Solo se permiten URLs con esquema http:// o https://.")
+                }
+                val request = Request.Builder()
+                    .url(cleanUrl)
+                    .header("User-Agent", "AegisCore-Android/1.0")
+                    .header("Accept", "text/html,text/plain,application/json;q=0.9,*/*;q=0.5")
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("HTTP ${response.code} (${response.message}) al descargar la URL.")
+                    }
+                    val body = response.body ?: throw IllegalStateException("La URL devolvió un cuerpo vacío.")
+                    val contentType = body.contentType()?.toString().orEmpty().lowercase()
+                    val bytes = body.byteStream().use { stream ->
+                        readBytesCapped(stream, maxBytes = 1024 * 1024)
+                    }
+                    val raw = String(bytes, StandardCharsets.UTF_8)
+                    val extracted = when {
+                        contentType.contains("html") || raw.contains("<html", ignoreCase = true) -> stripHtml(raw)
+                        else -> raw.replace(Regex("\\s+"), " ").trim()
+                    }
+                    if (extracted.isBlank()) {
+                        throw IllegalStateException("No se encontró texto legible en la URL.")
+                    }
+                    val safety = safetyEngine.evaluateInput(
+                        rawText = extracted.take(6500),
+                        strictShield = strictShield,
+                        redactPii = true
+                    )
+                    if (!safety.isAllowed) {
+                        throw IllegalStateException("Contenido externo bloqueado por SafetyEngine: ${safety.reason}")
+                    }
+                    safety.sanitizedText.ifBlank { extracted.take(6000) }
+                }
+            }
+        }
 
     suspend fun readUriOffline(uri: Uri, strictShield: Boolean = true): Result<AttachedFileSummary> =
         withContext(Dispatchers.IO) {

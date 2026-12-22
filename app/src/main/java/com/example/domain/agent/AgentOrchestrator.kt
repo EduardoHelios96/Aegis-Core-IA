@@ -20,16 +20,25 @@ import com.example.data.model.PendingWriteAction
 import com.example.data.model.PermissionMode
 import com.example.data.model.PlanStep
 import com.example.data.model.PlanStepStatus
+import com.example.data.model.EpisodicMemoryUi
+import com.example.data.model.QueryEngineMode
+import com.example.data.model.RagTelemetry
 import com.example.domain.ai.GeminiEngine
+import com.example.domain.ai.GeminiErrorDiagnostics
 import com.example.domain.connectors.ConnectorsManager
 import com.example.domain.device.DeviceActionKind
 import com.example.domain.device.DeviceActionRequest
 import com.example.domain.device.DeviceControlBridge
 import com.example.domain.knowledge.CompressionUtil
+import com.example.domain.memory.EpisodicCommandRequest
+import com.example.domain.memory.EpisodicMemoryEngine
 import com.example.domain.security.SafetyEngine
 import com.example.domain.tools.LocalToolRequest
 import com.example.domain.tools.ToolForgeEngine
+import com.example.domain.web.PublicKnowledgeClient
+import com.example.domain.web.WebKnowledgeResult
 import java.util.UUID
+import kotlin.math.roundToInt
 
 data class AgentResponseEnvelope(
     val content: String,
@@ -51,6 +60,7 @@ data class AgentResponseEnvelope(
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
     val pendingToolProposal: PendingCustomToolProposal? = null,
+    val ragTelemetry: RagTelemetry? = null,
     val openLiveModeRequested: Boolean = false,
     val alreadyInsertedInChat: Boolean = false
 )
@@ -77,7 +87,22 @@ class AgentOrchestrator(
         findCustomToolByQuery: suspend (String) -> CustomToolDefinition?,
         autoCacheAnswer: suspend (String, String, String) -> Boolean,
         buildCapabilitiesSnapshot: suspend () -> CapabilitiesCardSummary,
-        executeLocalTool: suspend (LocalToolRequest) -> AgentResponseEnvelope
+        executeLocalTool: suspend (LocalToolRequest) -> AgentResponseEnvelope,
+        getEpisodicMemories: suspend () -> List<EpisodicMemoryUi> = { emptyList() },
+        executeEpisodicCommand: suspend (EpisodicCommandRequest) -> AgentResponseEnvelope = {
+            AgentResponseEnvelope("Memoria episódica no disponible.", "Memoria")
+        },
+        maxRagChunks: Int = 5,
+        maxOutputTokens: Int = 2048,
+        maxContextChars: Int = 6000,
+        pauseBackgroundLearning: Boolean = false,
+        queryEngineMode: QueryEngineMode = QueryEngineMode.AUTO,
+        hasNetworkConnection: Boolean = false,
+        publicKnowledgeClient: PublicKnowledgeClient? = null,
+        saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean = { false },
+        runAutonomousEvolution: suspend () -> AgentResponseEnvelope = {
+            AgentResponseEnvelope("Auto-evolución no configurada.", "Auto-Evolución", compactSocial = true)
+        }
     ): AgentResponseEnvelope {
         // 1) Guardrails check runs BEFORE any routing or external execution
         val safety = safetyEngine.evaluateInput(
@@ -162,6 +187,19 @@ class AgentOrchestrator(
                 )
             }
 
+            IntentType.EPISODIC_MEMORY -> {
+                val cmd = routed.episodicCommand
+                if (cmd == null) {
+                    AgentResponseEnvelope(
+                        content = "No pude interpretar la orden de memoria episódica.",
+                        engineBadge = "Memoria Episódica",
+                        compactSocial = true
+                    )
+                } else {
+                    executeEpisodicCommand(cmd)
+                }
+            }
+
             IntentType.LOCAL_TOOL -> {
                 val req = routed.localTool
                 if (req == null) {
@@ -244,11 +282,18 @@ class AgentOrchestrator(
 
             IntentType.LEARN_KNOWLEDGE -> handleLearnKnowledge(
                 topic = routed.learnTopic.orEmpty().ifBlank { safety.sanitizedText },
+                isUrl = routed.isUrl,
+                sourceUrl = routed.sourceUrl,
                 autoSwitchOnline = routed.autoSwitchOnlineBeforeLearn,
                 safetyFlags = safety.flags,
+                queryEngineMode = queryEngineMode,
+                hasNetworkConnection = hasNetworkConnection,
+                pauseBackgroundLearning = pauseBackgroundLearning,
                 getCurrentMode = getCurrentMode,
                 applyModeCommand = applyModeCommand,
-                learnFromSource = learnFromSource
+                learnFromSource = learnFromSource,
+                publicKnowledgeClient = publicKnowledgeClient,
+                saveWebKnowledge = saveWebKnowledge
             )
 
             IntentType.HARVEST_KNOWLEDGE -> handleHarvestKnowledge(
@@ -259,6 +304,8 @@ class AgentOrchestrator(
                 applyModeCommand = applyModeCommand,
                 harvestTopicLive = harvestTopicLive
             )
+
+            IntentType.AUTONOMOUS_EVOLVE -> runAutonomousEvolution()
 
             IntentType.CREATE_TOOL -> handleCreateTool(
                 requestText = routed.cleanQuery.ifBlank { safety.sanitizedText },
@@ -312,15 +359,25 @@ class AgentOrchestrator(
                         compactSocial = true
                     )
                 } else {
+                    val memories = getEpisodicMemories()
                     handleEncyclopediaQuery(
                         query = routed.cleanQuery.ifBlank { safety.sanitizedText },
                         sanitizedText = safety.sanitizedText,
                         asksForRelated = routed.asksForRelated,
                         currentMode = initialMode,
+                        queryEngineMode = queryEngineMode,
+                        hasNetworkConnection = hasNetworkConnection,
                         autoCacheOnlineAnswers = autoCacheOnlineAnswers,
+                        pauseBackgroundLearning = pauseBackgroundLearning,
+                        maxRagChunks = maxRagChunks,
+                        maxOutputTokens = maxOutputTokens,
+                        maxContextChars = maxContextChars,
                         safetyFlags = safety.flags,
+                        episodicMemories = memories,
                         searchOfflineKnowledge = searchOfflineKnowledge,
-                        autoCacheAnswer = autoCacheAnswer
+                        autoCacheAnswer = autoCacheAnswer,
+                        publicKnowledgeClient = publicKnowledgeClient,
+                        saveWebKnowledge = saveWebKnowledge
                     )
                 }
             }
@@ -469,7 +526,14 @@ class AgentOrchestrator(
                         label = "Activar Online y Cosechar",
                         payload = topic
                     )
-                } else null
+                } else null,
+                secondaryActions = listOf(
+                    ChatInlineAction(
+                        type = InlineActionType.QUEUE_FOR_ONLINE,
+                        label = "Guardar en cola Online",
+                        payload = "LEARN|$topic"
+                    )
+                )
             )
         }
         val summary = harvestTopicLive(topic)
@@ -483,21 +547,31 @@ class AgentOrchestrator(
 
     private suspend fun handleLearnKnowledge(
         topic: String,
+        isUrl: Boolean,
+        sourceUrl: String?,
         autoSwitchOnline: Boolean,
         safetyFlags: List<String>,
+        queryEngineMode: QueryEngineMode,
+        hasNetworkConnection: Boolean,
+        pauseBackgroundLearning: Boolean,
         getCurrentMode: () -> ExecutionMode,
         applyModeCommand: (ModeCommand) -> Pair<Boolean, String>,
-        learnFromSource: suspend (String) -> Result<LearnedCardSummary>
+        learnFromSource: suspend (String) -> Result<LearnedCardSummary>,
+        publicKnowledgeClient: PublicKnowledgeClient?,
+        saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean
     ): AgentResponseEnvelope {
         val steps = mutableListOf<PlanStep>()
         var mode = getCurrentMode()
+        val target = if (isUrl && !sourceUrl.isNullOrBlank()) sourceUrl else topic
+        val flowLabel = if (isUrl) "URL externa detectada" else "Tema en texto plano (sin lector de URLs)"
+        val startNanos = System.nanoTime()
 
         if (mode == ExecutionMode.AIR_GAPPED) {
             return AgentResponseEnvelope(
-                content = "El modo **Air-Gapped** está activo, así que tengo bloqueado salir a internet para aprender «$topic».\nDesactívalo en Seguridad si deseas autorizar la adquisición online.",
+                content = "El modo **Air-Gapped** está activo, así que tengo bloqueado salir a internet para aprender «$target».\nDesactívalo en Seguridad si deseas autorizar la adquisición online.",
                 engineBadge = ExecutionMode.AIR_GAPPED.badgeLabel,
                 planSteps = listOf(
-                    PlanStep(1, "Verificar aislamiento Air-Gapped", "Mode Controller", PlanStepStatus.BLOCKED, "Salida online denegada")
+                    PlanStep(1, "Verificar aislamiento Air-Gapped", "Mode Controller", PlanStepStatus.BLOCKED, "Salida online denegada ($flowLabel)")
                 ),
                 safetyFlags = safetyFlags,
                 inlineAction = ChatInlineAction(
@@ -507,12 +581,54 @@ class AgentOrchestrator(
             )
         }
 
+        // Zero-key public web learning when user selects Wikipedia / DuckDuckGo / arXiv (or pastes a URL)
+        if (queryEngineMode.isPublicWeb && hasNetworkConnection && publicKnowledgeClient != null) {
+            val webRes = when {
+                isUrl -> publicKnowledgeClient.fetchCleanUrlText(target)
+                queryEngineMode == QueryEngineMode.WIKIPEDIA -> publicKnowledgeClient.fetchWikipediaSummary(target)
+                queryEngineMode == QueryEngineMode.DUCKDUCKGO -> publicKnowledgeClient.fetchDuckDuckGoAnswer(target)
+                queryEngineMode == QueryEngineMode.ARXIV -> publicKnowledgeClient.fetchArxivSummaries(target, maxResults = 1).firstOrNull()
+                else -> null
+            }
+            val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            return if (webRes != null) {
+                val saved = if (!pauseBackgroundLearning) saveWebKnowledge(webRes) else false
+                buildWebEnvelope(
+                    result = webRes,
+                    badgeOverride = if (isUrl) "WEB · URL" else queryEngineMode.badgeLabel,
+                    latencyMs = latencyMs,
+                    savedOffline = saved,
+                    safetyFlags = safetyFlags,
+                    extraSteps = listOf(
+                        PlanStep(1, "Obtención pública sin API key", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, webRes.sourceLabel)
+                    )
+                )
+            } else {
+                AgentResponseEnvelope(
+                    content = "No pude obtener contenido de **${if (isUrl) "URL" else queryEngineMode.label}** para aprender «$target».",
+                    engineBadge = if (isUrl) "WEB · URL" else queryEngineMode.badgeLabel,
+                    safetyFlags = safetyFlags,
+                    compactSocial = true
+                )
+            }
+        }
+
+        steps.add(
+            PlanStep(
+                index = steps.size + 1,
+                title = "Clasificar solicitud de aprendizaje",
+                toolUsed = "IntentRouter",
+                status = PlanStepStatus.COMPLETED,
+                detail = flowLabel
+            )
+        )
+
         if (autoSwitchOnline && mode != ExecutionMode.ONLINE_GEMINI) {
             val (switched, msg) = applyModeCommand(ModeCommand.ENABLE_ONLINE)
             mode = getCurrentMode()
             steps.add(
                 PlanStep(
-                    index = 1,
+                    index = steps.size + 1,
                     title = "Activar modo Online (Gemini)",
                     toolUsed = "Mode Controller",
                     status = if (switched) PlanStepStatus.COMPLETED else PlanStepStatus.BLOCKED,
@@ -524,34 +640,50 @@ class AgentOrchestrator(
         if (!mode.canUseCloud()) {
             if (mode == ExecutionMode.ONLINE_NO_NETWORK) {
                 return AgentResponseEnvelope(
-                    content = "El modo Online está activo, pero el dispositivo no tiene conexión a internet en este momento para aprender «$topic».",
+                    content = "El modo Online está activo, pero el dispositivo no tiene conexión a internet en este momento para aprender «$target».",
                     engineBadge = mode.badgeLabel,
                     planSteps = steps,
-                    safetyFlags = safetyFlags
+                    safetyFlags = safetyFlags,
+                    secondaryActions = listOf(
+                        ChatInlineAction(
+                            type = InlineActionType.QUEUE_FOR_ONLINE,
+                            label = "Guardar en cola para cuando esté Online",
+                            payload = "LEARN|$target"
+                        )
+                    )
                 )
             }
             return AgentResponseEnvelope(
-                content = "Para aprender e indexar «$topic» necesito consultar Gemini Online.\n¿Me autorizas a activar el modo Online ahora?",
+                content = "Para aprender e indexar «$target» necesito consultar Gemini Online.\n¿Me autorizas a activar el modo Online ahora?",
                 engineBadge = mode.badgeLabel,
                 planSteps = emptyList(),
                 safetyFlags = safetyFlags,
                 inlineAction = ChatInlineAction(
                     type = InlineActionType.ENABLE_ONLINE_AND_LEARN,
                     label = "Activar Online y Aprender",
-                    payload = topic
+                    payload = target
+                ),
+                secondaryActions = listOf(
+                    ChatInlineAction(
+                        type = InlineActionType.QUEUE_FOR_ONLINE,
+                        label = "Guardar en cola Online",
+                        payload = "LEARN|$target"
+                    )
                 )
             )
         }
 
-        // Execute real online learning + Deflater compression + Room indexing
-        val result = learnFromSource(topic)
+        // Execute real online learning:
+        // - URL -> FileReaderEngine.fetchUrlContent() -> GeminiEngine summary -> Deflater + Room v5
+        // - Plain text -> direct GeminiEngine summary (skips URL reader) -> Deflater + Room v5
+        val result = learnFromSource(target)
         return result.fold(
             onSuccess = { card ->
                 steps.add(
                     PlanStep(
                         index = steps.size + 1,
-                        title = "Extraer y sintetizar conocimiento con Gemini",
-                        toolUsed = card.engineUsed,
+                        title = if (isUrl) "Descargar y extraer texto de URL" else "Generar resumen estructurado con Gemini",
+                        toolUsed = if (isUrl) "FileReaderEngine + ${card.engineUsed}" else card.engineUsed,
                         status = PlanStepStatus.COMPLETED,
                         detail = card.title
                     )
@@ -559,14 +691,14 @@ class AgentOrchestrator(
                 steps.add(
                     PlanStep(
                         index = steps.size + 1,
-                        title = "Comprimir e indexar en Room local",
-                        toolUsed = "Deflater + BM25",
+                        title = "Validar, comprimir e indexar en Room v5",
+                        toolUsed = "SafetyEngine + Deflater + BM25",
                         status = PlanStepStatus.COMPLETED,
                         detail = "${card.originalBytes} B → ${card.compressedBytes} B (${card.ratioPercent}%)"
                     )
                 )
                 AgentResponseEnvelope(
-                    content = "Listo. He aprendido, comprimido y guardado **${card.title}** en tu Cerebro Offline.",
+                    content = "Listo. He aprendido, comprimido y guardado **${card.title}** en tu Cerebro Offline (${if (isUrl) "desde URL" else "síntesis directa"}).",
                     engineBadge = card.engineUsed,
                     planSteps = steps,
                     sourcesCited = listOf(card.title),
@@ -580,21 +712,29 @@ class AgentOrchestrator(
                 )
             },
             onFailure = { err ->
-                val reason = err.localizedMessage ?: "Error al sintetizar la fuente."
+                val reason = GeminiErrorDiagnostics.format(err)
                 steps.add(
                     PlanStep(
                         index = steps.size + 1,
-                        title = "Adquisición de fuente fallida",
-                        toolUsed = "GeminiEngine",
+                        title = if (isUrl) "Descarga o síntesis de URL fallida" else "Generación técnica en Gemini fallida",
+                        toolUsed = if (isUrl) "FileReaderEngine / GeminiEngine" else "GeminiEngine",
                         status = PlanStepStatus.BLOCKED,
-                        detail = reason.take(80)
+                        detail = reason.take(160)
                     )
                 )
                 AgentResponseEnvelope(
-                    content = "No pude completar el aprendizaje de «$topic».\nMotivo: $reason",
+                    content = "No pude completar el aprendizaje de «$target».\nMotivo técnico: $reason",
                     engineBadge = mode.badgeLabel,
                     planSteps = steps,
-                    safetyFlags = safetyFlags
+                    safetyFlags = safetyFlags,
+                    defaultPlanExpanded = true,
+                    secondaryActions = listOf(
+                        ChatInlineAction(
+                            type = InlineActionType.QUEUE_FOR_ONLINE,
+                            label = "Guardar en cola para reintentar Online",
+                            payload = "LEARN|$target"
+                        )
+                    )
                 )
             }
         )
@@ -738,92 +878,94 @@ class AgentOrchestrator(
         sanitizedText: String,
         asksForRelated: Boolean,
         currentMode: ExecutionMode,
+        queryEngineMode: QueryEngineMode,
+        hasNetworkConnection: Boolean,
         autoCacheOnlineAnswers: Boolean,
+        pauseBackgroundLearning: Boolean,
+        maxRagChunks: Int,
+        maxOutputTokens: Int,
+        maxContextChars: Int,
         safetyFlags: List<String>,
+        episodicMemories: List<EpisodicMemoryUi>,
         searchOfflineKnowledge: suspend (String) -> List<KnowledgeArticleUi>,
-        autoCacheAnswer: suspend (String, String, String) -> Boolean
+        autoCacheAnswer: suspend (String, String, String) -> Boolean,
+        publicKnowledgeClient: PublicKnowledgeClient?,
+        saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean
     ): AgentResponseEnvelope {
+        val startNanos = System.nanoTime()
+        val isAirGapped = currentMode == ExecutionMode.AIR_GAPPED
+        val effectiveEngine = if (isAirGapped) QueryEngineMode.OFFLINE else queryEngineMode
+        val trimmedQuery = query.trim()
+
+        // 0) Direct pasted URL (http/https) works via lightweight PublicKnowledgeClient without requiring Gemini
+        val isBareUrl = trimmedQuery.startsWith("http://", ignoreCase = true) ||
+            trimmedQuery.startsWith("https://", ignoreCase = true)
+        if (isBareUrl && effectiveEngine.allowsOutboundNetwork() && hasNetworkConnection && publicKnowledgeClient != null) {
+            val cleanUrl = trimmedQuery.split(Regex("\\s+")).first()
+            val urlResult = publicKnowledgeClient.fetchCleanUrlText(cleanUrl)
+            val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            return if (urlResult != null) {
+                val saved = if (!pauseBackgroundLearning) saveWebKnowledge(urlResult) else false
+                buildWebEnvelope(
+                    result = urlResult,
+                    badgeOverride = "WEB · URL",
+                    latencyMs = latencyMs,
+                    savedOffline = saved,
+                    safetyFlags = safetyFlags,
+                    extraSteps = listOf(
+                        PlanStep(1, "Descarga y limpieza HTML", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, urlResult.sourceUrl)
+                    )
+                )
+            } else {
+                AgentResponseEnvelope(
+                    content = "No pude extraer texto legible o seguro desde `$cleanUrl` (verifica la URL o que no sea una dirección privada).",
+                    engineBadge = "WEB · URL",
+                    safetyFlags = safetyFlags,
+                    compactSocial = true
+                )
+            }
+        }
+
         val rawMatches = searchOfflineKnowledge(query)
         val top = rawMatches.firstOrNull()
         val hasStrongMatch = top != null && top.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD
+        val episodicContext = EpisodicMemoryEngine.formatRelevantContext(episodicMemories, query)
+        val wantsShort = EpisodicMemoryEngine.prefersShortAnswers(episodicMemories)
+        val safeChunkLimit = maxRagChunks.coerceIn(1, 10)
 
-        // Scope Lock: ONLY include secondary articles if user asked OR relevance >= 75% of top match!
+        // Scope Lock + ResourceGovernor RAG chunk limit
         val scopedMatches = if (hasStrongMatch && top != null) {
-            val secondary = rawMatches.drop(1).filter { candidate ->
-                asksForRelated ||
-                    (candidate.relevanceScore >= 4.0 && candidate.relevanceScore >= top.relevanceScore * 0.75)
-            }.take(2)
+            val secondaryCap = (safeChunkLimit - 1).coerceAtLeast(0)
+            val secondary = if (secondaryCap > 0) {
+                rawMatches.drop(1).filter { candidate ->
+                    asksForRelated ||
+                        (candidate.relevanceScore >= 4.0 && candidate.relevanceScore >= top.relevanceScore * 0.75)
+                }.take(secondaryCap)
+            } else emptyList()
             listOf(top) + secondary
         } else {
             emptyList()
         }
 
-        // If ONLINE · GEMINI is active, ALWAYS use Gemini so UI badge and execution engine never desync!
-        if (currentMode.canUseCloud()) {
-            val localContext = scopedMatches.joinToString("\n") { art ->
-                "- ${art.title} (${art.category.displayName}): ${art.fullText}"
-            }
-            return try {
-                val (reply, engineLabel) = geminiEngine.answerWithContext(
-                    sanitizedPrompt = sanitizedText,
-                    localRagContext = localContext
-                )
-                val cachedOffline = if (autoCacheOnlineAnswers && reply.length >= 40) {
-                    autoCacheAnswer(query, reply, engineLabel)
-                } else false
-                val finalFlags = if (cachedOffline) safetyFlags + "Auto-guardado offline" else safetyFlags
-                AgentResponseEnvelope(
-                    content = reply,
-                    engineBadge = engineLabel,
-                    planSteps = if (scopedMatches.isNotEmpty()) {
-                        listOf(
-                            PlanStep(1, "Búsqueda local BM25", "Room RAG", PlanStepStatus.COMPLETED, "${scopedMatches.size} coincidencia(s) relevante(s)"),
-                            PlanStep(2, "Síntesis con modelo online", engineLabel, PlanStepStatus.COMPLETED, "Sincronizado con modo Online")
-                        )
-                    } else emptyList(),
-                    sourcesCited = scopedMatches.map { it.title },
-                    safetyFlags = finalFlags,
-                    compactSocial = scopedMatches.isEmpty() && !cachedOffline,
-                    defaultPlanExpanded = false
-                )
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val errorText = e.localizedMessage ?: "Error temporal de red o App Check"
-                if (hasStrongMatch && top != null) {
-                    AgentResponseEnvelope(
-                        content = "No pude contactar a Gemini ($errorText), pero encontré esta coincidencia exacta en tu índice offline:\n\n**${top.title}**\n${top.fullText}",
-                        engineBadge = "Offline (Respaldo)",
-                        sourcesCited = listOf(top.title),
-                        safetyFlags = safetyFlags
-                    )
-                } else {
-                    AgentResponseEnvelope(
-                        content = "No pude conectar con Gemini Online ($errorText) y no hay una coincidencia exacta en tu índice offline para esta consulta.",
-                        engineBadge = ExecutionMode.ONLINE_NO_NETWORK.badgeLabel,
-                        safetyFlags = safetyFlags,
-                        compactSocial = true
-                    )
-                }
-            }
-        }
-
-        // Offline / Air-Gapped strict Scope Lock answer
-        if (hasStrongMatch && top != null) {
+        // Helper to build local Room v5 response
+        fun buildLocalHitEnvelope(): AgentResponseEnvelope? {
+            if (!hasStrongMatch || top == null) return null
+            val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            val answerText = if (wantsShort && top.summary.isNotBlank()) top.summary else top.fullText
             val body = buildString {
                 append("**${top.title}** (${top.category.displayName})\n")
-                append(top.fullText)
-                if (scopedMatches.size > 1) {
+                append(answerText)
+                if (scopedMatches.size > 1 && !wantsShort) {
                     append("\n\nRelacionado:\n")
                     scopedMatches.drop(1).forEach { rel ->
                         append("• ${rel.title}\n")
                     }
                 }
             }.trim()
-
+            val conf = (48 + (top.relevanceScore * 8.0)).roundToInt().coerceIn(45, 97)
             return AgentResponseEnvelope(
                 content = body,
-                engineBadge = currentMode.badgeLabel,
+                engineBadge = if (effectiveEngine == QueryEngineMode.AUTO) "LOCAL · ROOM FTS5" else currentMode.badgeLabel,
                 planSteps = listOf(
                     PlanStep(
                         index = 1,
@@ -834,36 +976,384 @@ class AgentOrchestrator(
                     )
                 ),
                 sourcesCited = scopedMatches.map { it.title },
-                safetyFlags = safetyFlags,
-                defaultPlanExpanded = false
+                safetyFlags = if (wantsShort) safetyFlags + "Modo breve (episódico)" else safetyFlags,
+                defaultPlanExpanded = false,
+                ragTelemetry = RagTelemetry(
+                    confidencePercent = conf,
+                    sourceLabel = "${top.category.displayName} · ${top.title}",
+                    engineTag = "LOCAL BM25",
+                    latencyMs = latencyMs,
+                    snippet = top.fullText.take(240),
+                    indexedAtMs = top.createdAtMs
+                )
             )
         }
 
-        // Honest miss — zero fabricated or unrelated articles!
-        val offerOnline = currentMode != ExecutionMode.AIR_GAPPED
-        val missText = when (currentMode) {
-            ExecutionMode.AIR_GAPPED -> "No tengo información exacta sobre eso en mi índice local y el modo **Air-Gapped** bloquea salir a internet."
-            ExecutionMode.ONLINE_NO_NETWORK -> "No hay coincidencia exacta en tu índice local y ahora mismo el dispositivo no tiene conexión a internet."
-            else -> "No encontré una coincidencia exacta en tu índice offline para eso."
+        // 1) Explicit OFFLINE or AIR-GAPPED mode -> strict local Room v5 only
+        if (effectiveEngine == QueryEngineMode.OFFLINE || isAirGapped) {
+            return buildLocalHitEnvelope() ?: AgentResponseEnvelope(
+                content = if (isAirGapped) {
+                    "No tengo información exacta sobre eso en mi índice local y el modo **Air-Gapped** bloquea salir a internet."
+                } else {
+                    "No encontré una coincidencia exacta en tu índice offline para eso."
+                },
+                engineBadge = if (isAirGapped) ExecutionMode.AIR_GAPPED.badgeLabel else QueryEngineMode.OFFLINE.badgeLabel,
+                planSteps = emptyList(),
+                safetyFlags = safetyFlags,
+                compactSocial = true,
+                inlineAction = if (isAirGapped) {
+                    ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Ir a Seguridad")
+                } else {
+                    ChatInlineAction(InlineActionType.ENABLE_ONLINE_AND_QUERY, "Activar Online y Buscar", query)
+                },
+                secondaryActions = listOf(
+                    ChatInlineAction(InlineActionType.QUEUE_FOR_ONLINE, "Guardar en cola Online", "QUERY|$query")
+                )
+            )
         }
-        return AgentResponseEnvelope(
-            content = missText,
-            engineBadge = currentMode.badgeLabel,
-            planSteps = emptyList(),
-            safetyFlags = safetyFlags,
-            compactSocial = true,
-            inlineAction = when {
-                offerOnline && currentMode == ExecutionMode.OFFLINE_LOCAL -> ChatInlineAction(
-                    type = InlineActionType.ENABLE_ONLINE_AND_QUERY,
-                    label = "Activar Online y Buscar",
-                    payload = query
+
+        // 2) Direct Public Web Modes (zero Gemini quota spent!)
+        if (effectiveEngine.isPublicWeb) {
+            if (!hasNetworkConnection || publicKnowledgeClient == null) {
+                return buildLocalHitEnvelope() ?: AgentResponseEnvelope(
+                    content = "No detecto conexión a internet para consultar **${effectiveEngine.label}** ahora mismo.",
+                    engineBadge = ExecutionMode.ONLINE_NO_NETWORK.badgeLabel,
+                    safetyFlags = safetyFlags,
+                    compactSocial = true,
+                    secondaryActions = listOf(
+                        ChatInlineAction(InlineActionType.QUEUE_FOR_ONLINE, "Guardar en cola Online", "QUERY|$query")
+                    )
                 )
-                currentMode == ExecutionMode.AIR_GAPPED -> ChatInlineAction(
-                    type = InlineActionType.OPEN_TAB_SECURITY,
-                    label = "Ir a Seguridad"
-                )
-                else -> null
             }
+            return handleDirectPublicWebQuery(
+                engine = effectiveEngine,
+                query = trimmedQuery,
+                startNanos = startNanos,
+                pauseBackgroundLearning = pauseBackgroundLearning,
+                safetyFlags = safetyFlags,
+                publicKnowledgeClient = publicKnowledgeClient,
+                saveWebKnowledge = saveWebKnowledge
+            )
+        }
+
+        // 3) AUTO mode: Local Room FIRST -> Gemini Online -> Wikipedia -> DuckDuckGo
+        if (effectiveEngine == QueryEngineMode.AUTO) {
+            buildLocalHitEnvelope()?.let { return it }
+            if (!hasNetworkConnection) {
+                return AgentResponseEnvelope(
+                    content = "No hay coincidencia exacta en tu índice local y ahora mismo el dispositivo no tiene conexión a internet.",
+                    engineBadge = ExecutionMode.ONLINE_NO_NETWORK.badgeLabel,
+                    safetyFlags = safetyFlags,
+                    compactSocial = true,
+                    secondaryActions = listOf(
+                        ChatInlineAction(InlineActionType.QUEUE_FOR_ONLINE, "Guardar en cola Online", "QUERY|$query")
+                    )
+                )
+            }
+        }
+
+        // 4) GEMINI mode (or AUTO after local miss)
+        if (effectiveEngine == QueryEngineMode.GEMINI && !hasNetworkConnection) {
+            return buildLocalHitEnvelope() ?: AgentResponseEnvelope(
+                content = "No detecto conexión a internet para consultar **Gemini Online** y no hay coincidencia exacta en tu índice local.",
+                engineBadge = ExecutionMode.ONLINE_NO_NETWORK.badgeLabel,
+                safetyFlags = safetyFlags,
+                compactSocial = true,
+                secondaryActions = listOf(
+                    ChatInlineAction(InlineActionType.QUEUE_FOR_ONLINE, "Guardar en cola Online", "QUERY|$query")
+                )
+            )
+        }
+
+        val localContext = scopedMatches.joinToString("\n") { art ->
+            "- ${art.title} (${art.category.displayName}): ${art.fullText}"
+        }
+        return try {
+            val (reply, engineLabel) = geminiEngine.answerWithContext(
+                sanitizedPrompt = sanitizedText,
+                localRagContext = localContext,
+                episodicMemoryContext = episodicContext,
+                maxOutputTokens = maxOutputTokens,
+                maxContextChars = maxContextChars
+            )
+            val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            val cachedOffline = if (autoCacheOnlineAnswers && !pauseBackgroundLearning && reply.length >= 40) {
+                autoCacheAnswer(query, reply, engineLabel)
+            } else false
+            val finalFlags = when {
+                cachedOffline -> safetyFlags + "Auto-guardado offline"
+                autoCacheOnlineAnswers && pauseBackgroundLearning && reply.length >= 40 ->
+                    safetyFlags + "Auto-guardado en pausa (ECO/PiP)"
+                else -> safetyFlags
+            }
+            val confidence = if (top != null) (68 + (top.relevanceScore * 4.5)).roundToInt().coerceIn(72, 98) else 82
+            AgentResponseEnvelope(
+                content = reply,
+                engineBadge = engineLabel,
+                planSteps = if (scopedMatches.isNotEmpty()) {
+                    listOf(
+                        PlanStep(1, "Búsqueda local BM25", "Room RAG", PlanStepStatus.COMPLETED, "${scopedMatches.size} coincidencia(s) relevante(s)"),
+                        PlanStep(2, "Síntesis con modelo online", engineLabel, PlanStepStatus.COMPLETED, "Motor activo: ${effectiveEngine.label}")
+                    )
+                } else if (effectiveEngine == QueryEngineMode.AUTO) {
+                    listOf(
+                        PlanStep(1, "Búsqueda local BM25", "Room RAG", PlanStepStatus.COMPLETED, "Sin coincidencia exacta local"),
+                        PlanStep(2, "Síntesis con Gemini Online", engineLabel, PlanStepStatus.COMPLETED, "Resuelto por Gemini")
+                    )
+                } else emptyList(),
+                sourcesCited = scopedMatches.map { it.title },
+                safetyFlags = finalFlags,
+                compactSocial = scopedMatches.isEmpty() && !cachedOffline,
+                defaultPlanExpanded = false,
+                ragTelemetry = RagTelemetry(
+                    confidencePercent = confidence,
+                    sourceLabel = top?.let { "${it.category.displayName} · ${it.title}" } ?: "Síntesis en vivo",
+                    engineTag = "GEMINI ONLINE",
+                    latencyMs = latencyMs,
+                    snippet = top?.summary?.ifBlank { top.fullText.take(220) } ?: reply.take(200),
+                    indexedAtMs = top?.createdAtMs ?: System.currentTimeMillis()
+                )
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val errorText = GeminiErrorDiagnostics.format(e)
+
+            // AUTO mode graceful zero-key fallback chain: Wikipedia -> DuckDuckGo
+            if (effectiveEngine == QueryEngineMode.AUTO && publicKnowledgeClient != null) {
+                val wiki = publicKnowledgeClient.fetchWikipediaSummary(trimmedQuery)
+                if (wiki != null) {
+                    val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(wiki) else false
+                    return buildWebEnvelope(
+                        result = wiki,
+                        badgeOverride = "AUTO · WIKIPEDIA",
+                        latencyMs = latencyMs,
+                        savedOffline = saved,
+                        safetyFlags = safetyFlags + "Respaldo automático (Gemini no disponible)",
+                        extraSteps = listOf(
+                            PlanStep(1, "Gemini Online no disponible", "GeminiEngine", PlanStepStatus.BLOCKED, errorText.take(120)),
+                            PlanStep(2, "Respaldo Wikipedia REST", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, wiki.sourceLabel)
+                        )
+                    )
+                }
+                val ddg = publicKnowledgeClient.fetchDuckDuckGoAnswer(trimmedQuery)
+                if (ddg != null) {
+                    val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(ddg) else false
+                    return buildWebEnvelope(
+                        result = ddg,
+                        badgeOverride = "AUTO · DUCKDUCKGO",
+                        latencyMs = latencyMs,
+                        savedOffline = saved,
+                        safetyFlags = safetyFlags + "Respaldo automático (Gemini no disponible)",
+                        extraSteps = listOf(
+                            PlanStep(1, "Gemini Online no disponible", "GeminiEngine", PlanStepStatus.BLOCKED, errorText.take(120)),
+                            PlanStep(2, "Respaldo Wikipedia REST", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, "Sin entrada exacta"),
+                            PlanStep(3, "Respaldo DuckDuckGo API", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, ddg.sourceLabel)
+                        )
+                    )
+                }
+            }
+
+            // Explicit GEMINI mode (or AUTO where Gemini + Wikipedia + DuckDuckGo all missed)
+            val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            if (hasStrongMatch && top != null) {
+                val conf = (48 + (top.relevanceScore * 8.0)).roundToInt().coerceIn(50, 96)
+                AgentResponseEnvelope(
+                    content = "No pude contactar a Gemini ($errorText), pero encontré esta coincidencia exacta en tu índice offline:\n\n**${top.title}**\n${top.fullText}",
+                    engineBadge = "Offline (Respaldo)",
+                    sourcesCited = listOf(top.title),
+                    safetyFlags = safetyFlags,
+                    ragTelemetry = RagTelemetry(
+                        confidencePercent = conf,
+                        sourceLabel = "${top.category.displayName} · ${top.title}",
+                        engineTag = "LOCAL BM25",
+                        latencyMs = latencyMs,
+                        snippet = top.fullText.take(240),
+                        indexedAtMs = top.createdAtMs
+                    )
+                )
+            } else {
+                AgentResponseEnvelope(
+                    content = if (effectiveEngine == QueryEngineMode.AUTO) {
+                        "Gemini falló ($errorText) y tampoco encontré resultados públicos en Wikipedia ni DuckDuckGo para «$trimmedQuery»."
+                    } else {
+                        "Error en Gemini Online: $errorText"
+                    },
+                    engineBadge = ExecutionMode.ONLINE_NO_NETWORK.badgeLabel,
+                    safetyFlags = safetyFlags,
+                    compactSocial = false,
+                    secondaryActions = listOf(
+                        ChatInlineAction(InlineActionType.QUEUE_FOR_ONLINE, "Guardar en cola Online", "QUERY|$query")
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun handleDirectPublicWebQuery(
+        engine: QueryEngineMode,
+        query: String,
+        startNanos: Long,
+        pauseBackgroundLearning: Boolean,
+        safetyFlags: List<String>,
+        publicKnowledgeClient: PublicKnowledgeClient,
+        saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean
+    ): AgentResponseEnvelope {
+        return when (engine) {
+            QueryEngineMode.WIKIPEDIA -> {
+                val wiki = publicKnowledgeClient.fetchWikipediaSummary(query)
+                val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                if (wiki != null) {
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(wiki) else false
+                    buildWebEnvelope(
+                        result = wiki,
+                        badgeOverride = "WEB · WIKIPEDIA",
+                        latencyMs = latencyMs,
+                        savedOffline = saved,
+                        safetyFlags = safetyFlags,
+                        extraSteps = listOf(
+                            PlanStep(1, "Consulta directa Wikipedia REST", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, wiki.sourceLabel)
+                        )
+                    )
+                } else {
+                    AgentResponseEnvelope(
+                        content = "No encontré un resumen en **Wikipedia** (ES/EN) para «$query». Prueba con un término más concreto o cambia a **DuckDuckGo**.",
+                        engineBadge = "WEB · WIKIPEDIA",
+                        safetyFlags = safetyFlags,
+                        compactSocial = true
+                    )
+                }
+            }
+
+            QueryEngineMode.DUCKDUCKGO -> {
+                val ddg = publicKnowledgeClient.fetchDuckDuckGoAnswer(query)
+                val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                if (ddg != null) {
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(ddg) else false
+                    buildWebEnvelope(
+                        result = ddg,
+                        badgeOverride = "WEB · DUCKDUCKGO",
+                        latencyMs = latencyMs,
+                        savedOffline = saved,
+                        safetyFlags = safetyFlags,
+                        extraSteps = listOf(
+                            PlanStep(1, "Consulta Instant Answer API", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, ddg.sourceLabel)
+                        )
+                    )
+                } else {
+                    AgentResponseEnvelope(
+                        content = "**DuckDuckGo** no devolvió una respuesta instantánea para «$query». Intenta con **Wikipedia** o **Auto**.",
+                        engineBadge = "WEB · DUCKDUCKGO",
+                        safetyFlags = safetyFlags,
+                        compactSocial = true
+                    )
+                }
+            }
+
+            QueryEngineMode.ARXIV -> {
+                val papers = publicKnowledgeClient.fetchArxivSummaries(query, maxResults = 3)
+                val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                if (papers.isNotEmpty()) {
+                    var savedCount = 0
+                    if (!pauseBackgroundLearning) {
+                        papers.forEach { if (saveWebKnowledge(it)) savedCount++ }
+                    }
+                    val body = buildString {
+                        appendLine("Encontré **${papers.size}** artículo(s) científico(s) en **arXiv** sobre «$query»:")
+                        papers.forEachIndexed { idx, paper ->
+                            appendLine()
+                            appendLine("**${idx + 1}. ${paper.title}**")
+                            appendLine(paper.summary)
+                            appendLine("Fuente: ${paper.sourceUrl}")
+                        }
+                    }.trim()
+                    val flags = if (savedCount > 0) safetyFlags + "$savedCount paper(s) indexados offline" else safetyFlags
+                    AgentResponseEnvelope(
+                        content = body,
+                        engineBadge = "WEB · ARXIV",
+                        planSteps = listOf(
+                            PlanStep(1, "Consulta Atom XML en arXiv", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, "${papers.size} resultado(s)"),
+                            PlanStep(
+                                2,
+                                "Guardado en Room (Deflater + dedup)",
+                                "KnowledgeHarvester",
+                                if (savedCount > 0) PlanStepStatus.COMPLETED else PlanStepStatus.PENDING,
+                                if (pauseBackgroundLearning) "En pausa (ECO/PiP)" else "$savedCount ficha(s) guardada(s)"
+                            )
+                        ),
+                        sourcesCited = papers.map { it.title },
+                        safetyFlags = flags,
+                        inlineAction = if (savedCount > 0) ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver en Cerebro") else null,
+                        ragTelemetry = RagTelemetry(
+                            confidencePercent = 88,
+                            sourceLabel = "arXiv · ${papers.first().title.take(36)}",
+                            engineTag = "WEB · ARXIV",
+                            latencyMs = latencyMs,
+                            snippet = papers.first().summary.take(220),
+                            indexedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                } else {
+                    AgentResponseEnvelope(
+                        content = "No encontré artículos en **arXiv** para «$query». Usa términos científicos en inglés para mejores resultados.",
+                        engineBadge = "WEB · ARXIV",
+                        safetyFlags = safetyFlags,
+                        compactSocial = true
+                    )
+                }
+            }
+
+            else -> AgentResponseEnvelope(
+                content = "Motor web no compatible.",
+                engineBadge = engine.badgeLabel,
+                compactSocial = true
+            )
+        }
+    }
+
+    private fun buildWebEnvelope(
+        result: WebKnowledgeResult,
+        badgeOverride: String,
+        latencyMs: Long,
+        savedOffline: Boolean,
+        safetyFlags: List<String>,
+        extraSteps: List<PlanStep>
+    ): AgentResponseEnvelope {
+        val steps = extraSteps + PlanStep(
+            index = extraSteps.size + 1,
+            title = "Guardado comprimido en Room",
+            toolUsed = "KnowledgeHarvester + Deflater",
+            status = if (savedOffline) PlanStepStatus.COMPLETED else PlanStepStatus.PENDING,
+            detail = if (savedOffline) "Indexado/fusionado para uso offline" else "Omitido (ECO/PiP o ya en pausa)"
+        )
+        val content = buildString {
+            appendLine("**${result.title}** (${result.sourceLabel})")
+            appendLine()
+            appendLine(result.body)
+            if (result.sourceUrl.isNotBlank()) {
+                appendLine()
+                append("Fuente: ${result.sourceUrl}")
+            }
+        }.trim()
+        val finalFlags = if (savedOffline) safetyFlags + "Indexado offline" else safetyFlags
+        return AgentResponseEnvelope(
+            content = content,
+            engineBadge = badgeOverride,
+            planSteps = steps,
+            sourcesCited = listOf(result.title),
+            safetyFlags = finalFlags,
+            defaultPlanExpanded = false,
+            inlineAction = if (savedOffline) ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver en Cerebro") else null,
+            ragTelemetry = RagTelemetry(
+                confidencePercent = 86,
+                sourceLabel = "${result.sourceLabel} · ${result.title.take(36)}",
+                engineTag = badgeOverride,
+                latencyMs = latencyMs,
+                snippet = result.summary.take(220),
+                indexedAtMs = System.currentTimeMillis()
+            )
         )
     }
 }

@@ -29,13 +29,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Verified
@@ -80,17 +84,34 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateMapOf
 import com.example.data.model.CustomToolDefinition
 import com.example.data.model.CustomToolKind
+import com.example.data.model.EpisodicCategory
+import com.example.data.model.EpisodicMemoryUi
 import com.example.data.model.KnowledgeArticleUi
 import com.example.data.model.KnowledgeCategory
 import com.example.data.model.KnowledgeLearnUiState
+import com.example.data.model.KnowledgeSourceFilter
+import com.example.data.model.KnowledgeSourceType
 import com.example.data.model.KnowledgeStats
 import com.example.data.model.LocalUtilityCardSummary
+import com.example.data.model.MacroDefinitionUi
+import com.example.data.model.PendingSyncTaskUi
 import com.example.domain.knowledge.CompressionUtil
 import com.example.domain.tools.ToolForgeEngine
 import kotlinx.coroutines.launch
+import com.example.data.model.EvolutionProposalUi
+import com.example.data.model.EvolutionStateUi
+import com.example.data.model.KnowledgeSynapseUi
+import com.example.data.model.ReflectionReportUi
+import com.example.data.model.UserTwinProfileUi
+import com.example.data.local.BackgroundLearningConfig
 import com.example.ui.components.AegisCard
+import com.example.ui.components.BackgroundLearningCard
+import com.example.ui.components.EpisodicMemoryEditSheet
+import com.example.ui.components.EvolutionStatusCard
 import com.example.ui.components.LocalUtilityHudCard
+import com.example.ui.components.MacrosModalBottomSheet
 import com.example.ui.components.StatusPill
+import com.example.ui.components.UserTwinCard
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.GraphiteElevated
 import com.example.ui.theme.GuardAmber
@@ -111,10 +132,15 @@ fun KnowledgeScreen(
     stats: KnowledgeStats,
     articles: List<KnowledgeArticleUi>,
     customTools: List<CustomToolDefinition>,
+    episodicMemories: List<EpisodicMemoryUi>,
+    pendingSyncTasks: List<PendingSyncTaskUi>,
+    macros: List<MacroDefinitionUi>,
+    isDeltaSyncing: Boolean,
     highlightCustomTools: Boolean,
     onConsumeHighlightCustomTools: () -> Unit,
     searchQuery: String,
     selectedCategory: KnowledgeCategory?,
+    selectedSourceFilter: KnowledgeSourceFilter,
     learnState: KnowledgeLearnUiState,
     airGappedMode: Boolean,
     isNetworkConnected: Boolean,
@@ -122,14 +148,46 @@ fun KnowledgeScreen(
     onToggleAutoCache: (Boolean) -> Unit,
     onSearchChange: (String) -> Unit,
     onCategoryChange: (KnowledgeCategory?) -> Unit,
+    onSourceFilterChange: (KnowledgeSourceFilter) -> Unit,
     onLearnFromSource: (String, KnowledgeCategory?) -> Unit,
     onResetLearnState: () -> Unit,
     onDeleteArticle: (Long) -> Unit,
     onDeleteCustomTool: (String) -> Unit,
     onRecordCustomToolUsage: (String) -> Unit,
+    onAddEpisodicMemory: (String, EpisodicCategory, String) -> Unit,
+    onUpdateEpisodicMemory: (EpisodicMemoryUi) -> Unit,
+    onDeleteEpisodicMemory: (Long) -> Unit,
+    onProcessDeltaSync: () -> Unit,
+    onDeleteSyncTask: (Long) -> Unit,
+    onExecuteMacro: (MacroDefinitionUi) -> Unit,
+    onSaveMacro: (MacroDefinitionUi) -> Unit,
+    onDeleteMacro: (String) -> Unit,
     onExportJson: suspend () -> String,
     onImportJson: (String) -> Unit,
-    onNotify: (String) -> Unit
+    onNotify: (String) -> Unit,
+    evolutionState: EvolutionStateUi = EvolutionStateUi(),
+    userTwin: UserTwinProfileUi = UserTwinProfileUi(),
+    synapses: List<KnowledgeSynapseUi> = emptyList(),
+    proposals: List<EvolutionProposalUi> = emptyList(),
+    lastReflectionReport: ReflectionReportUi? = null,
+    isConsolidating: Boolean = false,
+    onConsolidateMind: () -> Unit = {},
+    onApproveProposal: (String) -> Unit = {},
+    onRejectProposal: (String) -> Unit = {},
+    onRollbackProposal: (String) -> Unit = {},
+    onSaveUserTwin: (UserTwinProfileUi) -> Unit = {},
+    onResetUserTwin: () -> Unit = {},
+    backgroundLearningConfig: BackgroundLearningConfig = BackgroundLearningConfig(),
+    isEcoMode: Boolean = false,
+    isBackgroundEvolutionRunning: Boolean = false,
+    onToggleBgLearning: (Boolean) -> Unit = {},
+    onToggleBgOnlyWifi: (Boolean) -> Unit = {},
+    onToggleBgPauseLowBattery: (Boolean) -> Unit = {},
+    onToggleBgNotifications: (Boolean) -> Unit = {},
+    onSelectBgIntervalHours: (Long) -> Unit = {},
+    onAddBgFocusTopic: (String) -> Unit = {},
+    onRemoveBgFocusTopic: (String) -> Unit = {},
+    onRunBgEvolutionNow: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -137,6 +195,9 @@ fun KnowledgeScreen(
     var selectedArticle by remember { mutableStateOf<KnowledgeArticleUi?>(null) }
     var activeCustomTool by remember { mutableStateOf<CustomToolDefinition?>(null) }
     var toolsSectionExpanded by remember { mutableStateOf(true) }
+    var showEpisodicSheet by remember { mutableStateOf(false) }
+    var editingMemory by remember { mutableStateOf<EpisodicMemoryUi?>(null) }
+    var showMacrosSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(highlightCustomTools) {
         if (highlightCustomTools) {
@@ -212,6 +273,49 @@ fun KnowledgeScreen(
                 }
             }
 
+            // Evolutionary companion card (XP, orb stage, synapses, Sleep/Consolidation, proposals)
+            item {
+                EvolutionStatusCard(
+                    evolutionState = evolutionState,
+                    synapsesCount = remember(synapses) { synapses.count { !it.id.endsWith("_rev") } },
+                    proposals = proposals,
+                    lastReport = lastReflectionReport,
+                    isConsolidating = isConsolidating,
+                    onConsolidateMind = onConsolidateMind,
+                    onApproveProposal = onApproveProposal,
+                    onRejectProposal = onRejectProposal,
+                    onRollbackProposal = onRollbackProposal
+                )
+            }
+
+            // Controlled autonomous background evolution toggle (WorkManager)
+            item {
+                BackgroundLearningCard(
+                    config = backgroundLearningConfig,
+                    airGappedMode = airGappedMode,
+                    isEcoMode = isEcoMode,
+                    isRunning = isBackgroundEvolutionRunning,
+                    onToggleEnabled = onToggleBgLearning,
+                    onToggleOnlyWifi = onToggleBgOnlyWifi,
+                    onTogglePauseLowBattery = onToggleBgPauseLowBattery,
+                    onToggleNotifications = onToggleBgNotifications,
+                    onSelectIntervalHours = onSelectBgIntervalHours,
+                    onAddFocusTopic = onAddBgFocusTopic,
+                    onRemoveFocusTopic = onRemoveBgFocusTopic,
+                    onRunNow = onRunBgEvolutionNow,
+                    testTagPrefix = "brain_bg_learning"
+                )
+            }
+
+            // 100% local editable User Twin profile
+            item {
+                UserTwinCard(
+                    profile = userTwin,
+                    onSave = onSaveUserTwin,
+                    onReset = onResetUserTwin
+                )
+            }
+
             // Telemetry card
             item {
                 AegisCard(borderColor = NeuralEmerald.copy(alpha = 0.4f)) {
@@ -251,12 +355,32 @@ fun KnowledgeScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             MetricTile(
-                                label = "FICHAS",
+                                label = "TOTAL FICHAS",
                                 value = "${stats.articleCount}",
-                                sub = "${stats.learnedCount} online",
+                                sub = "${stats.categoryCount} categorías",
                                 accent = TextPrimary,
                                 modifier = Modifier.weight(1f)
                             )
+                            MetricTile(
+                                label = "BASE SEED",
+                                value = "v${stats.seedVersion}",
+                                sub = "${stats.seedCount} precargadas",
+                                accent = NeuralEmerald,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricTile(
+                                label = "EVOLUCIONADAS",
+                                value = "${stats.evolvedCount}",
+                                sub = "${stats.learnedCount} aprendidas",
+                                accent = AegisCyan,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             MetricTile(
                                 label = "HERRAMIENTAS",
                                 value = "${stats.customToolsCount}",
@@ -354,6 +478,195 @@ fun KnowledgeScreen(
                                 Text("Importar .json", color = NeuralEmerald, maxLines = 1, softWrap = false)
                             }
                         }
+                    }
+                }
+            }
+
+            // Episodic Memory Card (Two-Tier Memory CRUD)
+            item {
+                AegisCard(borderColor = AegisCyan.copy(alpha = 0.42f)) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.Psychology, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = "MEMORIA EPISÓDICA (${episodicMemories.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AegisCyan,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    editingMemory = null
+                                    showEpisodicSheet = true
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.55f)),
+                                modifier = Modifier.testTag("add_episodic_memory_button")
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = "Añadir recuerdo", tint = AegisCyan, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Añadir", color = AegisCyan, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                            }
+                        }
+
+                        if (episodicMemories.isEmpty()) {
+                            Text(
+                                text = "Aún sin recuerdos. Escribe en el chat: «recuerda que prefiero respuestas cortas» o pulsa Añadir.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        } else {
+                            episodicMemories.forEach { mem ->
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = GraphiteElevated,
+                                    border = BorderStroke(0.7.dp, StructuralBorder)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 10.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${mem.keyLabel} · ${mem.category.displayName}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = NeuralEmerald,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                            Text(
+                                                text = mem.factText,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = TextPrimary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(onClick = {
+                                            editingMemory = mem
+                                            showEpisodicSheet = true
+                                        }) {
+                                            Icon(Icons.Rounded.Edit, contentDescription = "Editar recuerdo", tint = TextSecondary, modifier = Modifier.size(17.dp))
+                                        }
+                                        IconButton(onClick = { onDeleteEpisodicMemory(mem.id) }) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Eliminar recuerdo", tint = ThreatCrimson, modifier = Modifier.size(17.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Delta Sync Queue Card (only shown when non-empty)
+            if (pendingSyncTasks.isNotEmpty()) {
+                item {
+                    AegisCard(borderColor = GuardAmber.copy(alpha = 0.5f)) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.CloudSync, contentDescription = null, tint = GuardAmber, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = "COLA DELTA SYNC (${pendingSyncTasks.count { it.status == "PENDING" }})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = GuardAmber
+                                    )
+                                }
+                                Button(
+                                    onClick = onProcessDeltaSync,
+                                    enabled = !isDeltaSyncing && !airGappedMode && isNetworkConnected,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AegisCyan, contentColor = VoidBlack)
+                                ) {
+                                    Text(if (isDeltaSyncing) "Sync..." else "Procesar", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            pendingSyncTasks.forEach { task ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    StatusPill(label = task.kind.displayName, accent = if (task.status == "ERROR") ThreatCrimson else AegisCyan, showDot = false)
+                                    Text(
+                                        text = task.prompt,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(onClick = { onDeleteSyncTask(task.id) }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Quitar de cola", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compact Macros Card
+            item {
+                AegisCard(borderColor = NeuralEmerald.copy(alpha = 0.35f)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showMacrosSheet = true }
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Bolt, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(20.dp))
+                            Column {
+                                Text(
+                                    text = "Macros de Un Toque (${macros.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "Ejecutar, editar o crear rutinas locales seguras.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                        }
+                        StatusPill(label = "ABRIR", accent = AegisCyan, showDot = false)
                     }
                 }
             }
@@ -579,35 +892,67 @@ fun KnowledgeScreen(
 
             // Category chips
             item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = selectedCategory == null,
-                        onClick = { onCategoryChange(null) },
-                        label = { Text("Todas (${stats.articleCount})") },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AegisCyan.copy(alpha = 0.2f),
-                            selectedLabelColor = AegisCyan,
-                            containerColor = ObsidianSurface,
-                            labelColor = TextSecondary
-                        )
-                    )
-                    KnowledgeCategory.entries.forEach { cat ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         FilterChip(
-                            selected = selectedCategory == cat,
-                            onClick = { onCategoryChange(if (selectedCategory == cat) null else cat) },
-                            label = { Text(cat.displayName) },
+                            selected = selectedCategory == null,
+                            onClick = { onCategoryChange(null) },
+                            label = { Text("Todas (${stats.articleCount})") },
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = NeuralEmerald.copy(alpha = 0.18f),
-                                selectedLabelColor = NeuralEmerald,
+                                selectedContainerColor = AegisCyan.copy(alpha = 0.2f),
+                                selectedLabelColor = AegisCyan,
                                 containerColor = ObsidianSurface,
                                 labelColor = TextSecondary
                             )
                         )
+                        KnowledgeCategory.entries.forEach { cat ->
+                            FilterChip(
+                                selected = selectedCategory == cat,
+                                onClick = { onCategoryChange(if (selectedCategory == cat) null else cat) },
+                                label = { Text(cat.displayName) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = NeuralEmerald.copy(alpha = 0.18f),
+                                    selectedLabelColor = NeuralEmerald,
+                                    containerColor = ObsidianSurface,
+                                    labelColor = TextSecondary
+                                )
+                            )
+                        }
+                    }
+
+                    // Evolutionary sourceType quick filter chips
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        KnowledgeSourceFilter.entries.forEach { filter ->
+                            val isSelected = selectedSourceFilter == filter
+                            val chipAccent = when (filter) {
+                                KnowledgeSourceFilter.ALL -> AegisCyan
+                                KnowledgeSourceFilter.SEED -> NeuralEmerald
+                                KnowledgeSourceFilter.LEARNED -> AegisCyan
+                                KnowledgeSourceFilter.MERGED -> GuardAmber
+                            }
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { onSourceFilterChange(filter) },
+                                modifier = Modifier.testTag("source_filter_${filter.name.lowercase()}"),
+                                label = { Text(filter.label, style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = chipAccent.copy(alpha = 0.2f),
+                                    selectedLabelColor = chipAccent,
+                                    containerColor = ObsidianSurface,
+                                    labelColor = TextSecondary
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -853,12 +1198,17 @@ fun KnowledgeScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     StatusPill(label = art.category.displayName, accent = AegisCyan, showDot = false)
+                    StatusPill(label = art.sourceType, accent = if (art.sourceType == KnowledgeSourceType.SEED.name) NeuralEmerald else AegisCyan, showDot = false)
+                    StatusPill(label = "v${art.version}", accent = if (art.version > 1) GuardAmber else TextSecondary, showDot = false)
                     StatusPill(label = "Compresión ${art.compressionRatioPercent}%", accent = NeuralEmerald, showDot = false)
+                    if (art.accessCount > 0) {
+                        StatusPill(label = "${art.accessCount} usos", accent = AegisCyan, showDot = false)
+                    }
                 }
                 Text(
                     text = art.title,
@@ -881,6 +1231,50 @@ fun KnowledgeScreen(
                         color = TextPrimary,
                         modifier = Modifier.padding(14.dp)
                     )
+                }
+                val relatedSynapses = remember(art.id, synapses) {
+                    synapses.filter { it.sourceArticleId == art.id }
+                        .distinctBy { it.targetArticleId }
+                        .sortedByDescending { it.strength }
+                        .take(6)
+                }
+                if (relatedSynapses.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Sinapsis (Temas relacionados)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AegisCyan,
+                            fontWeight = FontWeight.Bold
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            relatedSynapses.forEach { syn ->
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        articles.firstOrNull { it.id == syn.targetArticleId }?.let { target ->
+                                            selectedArticle = target
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("synapse_chip_${syn.targetArticleId}"),
+                                    label = {
+                                        Text(
+                                            text = "${syn.targetTitle.take(26)} (${(syn.strength * 100).toInt()}%)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = ObsidianSurface,
+                                        labelColor = AegisCyan
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
                 Text(
                     text = "Tamaño original: ${art.originalBytes} B → Comprimido Deflater: ${art.compressedBytes} B",
@@ -1001,6 +1395,33 @@ fun KnowledgeScreen(
             }
         }
     }
+
+    if (showEpisodicSheet) {
+        EpisodicMemoryEditSheet(
+            initial = editingMemory,
+            onSave = { key, fact, cat, existing ->
+                if (existing == null) {
+                    onAddEpisodicMemory(fact, cat, key)
+                } else {
+                    onUpdateEpisodicMemory(existing.copy(keyLabel = key, factText = fact, category = cat))
+                }
+            },
+            onDismiss = {
+                showEpisodicSheet = false
+                editingMemory = null
+            }
+        )
+    }
+
+    if (showMacrosSheet) {
+        MacrosModalBottomSheet(
+            macros = macros,
+            onExecuteMacro = onExecuteMacro,
+            onSaveMacro = onSaveMacro,
+            onDeleteMacro = onDeleteMacro,
+            onDismiss = { showMacrosSheet = false }
+        )
+    }
 }
 
 @Composable
@@ -1028,6 +1449,7 @@ private fun MetricTile(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ArticleCard(
     article: KnowledgeArticleUi,
@@ -1047,17 +1469,37 @@ private fun ArticleCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
+                FlowRow(
+                    modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     StatusPill(
                         label = article.category.displayName,
                         accent = if (article.isSeed) NeuralEmerald else AegisCyan,
                         showDot = false
                     )
-                    if (!article.isSeed) {
-                        StatusPill(label = "ONLINE", accent = AegisCyan, showDot = false)
+                    StatusPill(
+                        label = article.sourceType,
+                        accent = when (article.sourceType) {
+                            KnowledgeSourceType.SEED.name -> NeuralEmerald
+                            KnowledgeSourceType.URL.name -> GuardAmber
+                            KnowledgeSourceType.USER_NOTE.name -> AegisCyan
+                            else -> AegisCyan
+                        },
+                        showDot = false
+                    )
+                    StatusPill(
+                        label = "v${article.version}",
+                        accent = if (article.version > 1) GuardAmber else TextSecondary,
+                        showDot = false
+                    )
+                    if (article.accessCount > 0) {
+                        StatusPill(
+                            label = "${article.accessCount}×",
+                            accent = AegisCyan,
+                            showDot = false
+                        )
                     }
                     AnimatedVisibility(visible = article.relevanceScore > 0.0) {
                         StatusPill(

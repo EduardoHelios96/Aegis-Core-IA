@@ -14,16 +14,35 @@ import com.example.data.model.ConnectorType
 import com.example.data.model.CustomToolDefinition
 import com.example.data.model.DeviceDiagnostics
 import com.example.data.model.DevicePermissionsState
+import com.example.data.model.EpisodicCategory
+import com.example.data.model.EpisodicMemoryUi
 import com.example.data.model.ExecutionMode
 import com.example.data.model.InlineActionType
 import com.example.data.model.KnowledgeArticleUi
 import com.example.data.model.KnowledgeCategory
 import com.example.data.model.KnowledgeLearnUiState
+import com.example.data.model.KnowledgeSourceFilter
 import com.example.data.model.KnowledgeStats
+import com.example.data.model.MacroDefinitionUi
+import com.example.data.model.PendingSyncTaskUi
 import com.example.data.model.PermissionMode
+import com.example.data.model.QueryEngineMode
+import com.example.data.model.ResourceConfig
+import com.example.data.model.ResourceProfile
+import com.example.data.model.ResourceTelemetry
 import com.example.data.model.SafetyEvaluation
+import com.example.data.model.SyncTaskKind
+import com.example.data.model.ConstitutionRuleUi
+import com.example.data.model.EvolutionProposalUi
+import com.example.data.model.EvolutionStateUi
+import com.example.data.model.KnowledgeSynapseUi
+import com.example.data.model.ReflectionReportUi
+import com.example.data.model.UserTwinProfileUi
+import com.example.data.local.BackgroundLearningConfig
 import com.example.data.repository.AegisRepository
+import com.example.domain.evolution.BackgroundEvolutionScheduler
 import com.example.domain.knowledge.CompressionUtil
+import com.example.domain.knowledge.KnowledgeEvolutionEngine
 import com.example.ui.components.OrbState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -69,6 +88,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedCategory = MutableStateFlow<KnowledgeCategory?>(null)
     val selectedCategory: StateFlow<KnowledgeCategory?> = _selectedCategory.asStateFlow()
 
+    private val _selectedSourceFilter = MutableStateFlow(KnowledgeSourceFilter.ALL)
+    val selectedSourceFilter: StateFlow<KnowledgeSourceFilter> = _selectedSourceFilter.asStateFlow()
+
     private val _learnState = MutableStateFlow<KnowledgeLearnUiState>(KnowledgeLearnUiState.Idle)
     val learnState: StateFlow<KnowledgeLearnUiState> = _learnState.asStateFlow()
 
@@ -83,9 +105,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     val airGappedMode: StateFlow<Boolean> = repo.prefs.airGappedMode
     val preferOnlineGemini: StateFlow<Boolean> = repo.prefs.preferOnlineGemini
+    val queryEngineMode: StateFlow<QueryEngineMode> = repo.prefs.queryEngineMode
     val strictPromptShield: StateFlow<Boolean> = repo.prefs.strictPromptShield
     val piiRedactionEnabled: StateFlow<Boolean> = repo.prefs.piiRedactionEnabled
     val autoCacheOnlineAnswers: StateFlow<Boolean> = repo.prefs.autoCacheOnlineAnswers
+
+    val savedResourceConfig: StateFlow<ResourceConfig> = repo.resourceGovernor.savedConfig
+    val effectiveResourceConfig: StateFlow<ResourceConfig> = repo.resourceGovernor.effectiveConfig
+    val resourceTelemetry: StateFlow<ResourceTelemetry> = repo.resourceGovernor.telemetry
 
     val devicePermissions: StateFlow<DevicePermissionsState> = combine(
         combine(
@@ -118,6 +145,30 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
     )
+
+    val episodicMemories: StateFlow<List<EpisodicMemoryUi>> = repo.episodicMemoriesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val pendingSyncTasks: StateFlow<List<PendingSyncTaskUi>> = repo.pendingSyncTasksFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val macros: StateFlow<List<MacroDefinitionUi>> = repo.macrosFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val _isDeltaSyncing = MutableStateFlow(false)
+    val isDeltaSyncing: StateFlow<Boolean> = _isDeltaSyncing.asStateFlow()
+
+    private val _deltaBannerDismissed = MutableStateFlow(false)
+    val deltaBannerDismissed: StateFlow<Boolean> = _deltaBannerDismissed.asStateFlow()
 
     private val _highlightCustomTools = MutableStateFlow(false)
     val highlightCustomTools: StateFlow<Boolean> = _highlightCustomTools.asStateFlow()
@@ -160,17 +211,25 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     val filteredArticles: StateFlow<List<KnowledgeArticleUi>> = combine(
         repo.articlesFlow,
         _searchQuery,
-        _selectedCategory
-    ) { all, query, cat ->
+        _selectedCategory,
+        _selectedSourceFilter
+    ) { all, query, cat, sourceFilter ->
         val categoryFiltered = if (cat == null) all else all.filter { it.category == cat }
+        val sourceFiltered = when (sourceFilter) {
+            KnowledgeSourceFilter.ALL -> categoryFiltered
+            KnowledgeSourceFilter.SEED -> categoryFiltered.filter { it.sourceType == "SEED" && it.version == 1 }
+            KnowledgeSourceFilter.LEARNED -> categoryFiltered.filter { it.sourceType != "SEED" }
+            KnowledgeSourceFilter.MERGED -> categoryFiltered.filter { it.version > 1 }
+        }
         if (query.isBlank()) {
-            categoryFiltered
+            sourceFiltered
         } else {
-            val qTokens = CompressionUtil.tokenize(query).distinct()
+            val sanitized = KnowledgeEvolutionEngine.sanitizeSearchQuery(query)
+            val qTokens = CompressionUtil.tokenize(sanitized).distinct()
             if (qTokens.isEmpty()) {
                 emptyList()
             } else {
-                categoryFiltered.mapNotNull { art ->
+                sourceFiltered.mapNotNull { art ->
                     val haystack = CompressionUtil.normalizeText(
                         "${art.title} ${art.summary} ${art.tags.joinToString(" ")} ${art.fullText}"
                     )
@@ -200,7 +259,69 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyList()
     )
 
+    val evolutionState: StateFlow<EvolutionStateUi> = repo.evolutionStateFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = EvolutionStateUi()
+    )
+
+    val userTwin: StateFlow<UserTwinProfileUi> = repo.userTwinFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = UserTwinProfileUi()
+    )
+
+    val constitutionRules: StateFlow<List<ConstitutionRuleUi>> = repo.constitutionRulesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val knowledgeSynapses: StateFlow<List<KnowledgeSynapseUi>> = repo.synapsesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val evolutionProposals: StateFlow<List<EvolutionProposalUi>> = repo.proposalsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val lastReflectionReport: StateFlow<ReflectionReportUi?> = repo.lastReflectionReportFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = null
+    )
+
+    private val _isConsolidating = MutableStateFlow(false)
+    val isConsolidating: StateFlow<Boolean> = _isConsolidating.asStateFlow()
+
+    val backgroundLearningConfig: StateFlow<BackgroundLearningConfig> = repo.backgroundLearningPrefs.config
+
+    val isBackgroundEvolutionRunning: StateFlow<Boolean> =
+        BackgroundEvolutionScheduler.observeActiveState(application.applicationContext)
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5000),
+                initialValue = false
+            )
+
+    private val _isForegroundEvolving = MutableStateFlow(false)
+    val isForegroundEvolving: StateFlow<Boolean> = _isForegroundEvolving.asStateFlow()
+
     init {
+        viewModelScope.launch {
+            repo.levelUpEvents.collect { evt ->
+                _statusToast.value = "EVOLUCIÓN: ¡Aegis alcanzó ${evt.newStageName}! (${evt.xpTotal} XP)"
+            }
+        }
+        viewModelScope.launch {
+            isBackgroundEvolutionRunning.collect { running ->
+                if (!running) repo.backgroundLearningPrefs.refresh()
+            }
+        }
         viewModelScope.launch {
             repo.initializeIfNeeded()
         }
@@ -209,6 +330,33 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
         _isNetworkConnected.value = repo.isNetworkAvailable()
+        if (tab == AppTab.SECURITY) {
+            repo.resourceGovernor.refreshTelemetry()
+        }
+    }
+
+    // --- Resource Governor Controls ---
+    fun setResourceProfile(profile: ResourceProfile) {
+        repo.resourceGovernor.setProfile(profile)
+        val eff = repo.resourceGovernor.effectiveConfig.value
+        val msg = if (repo.resourceGovernor.isLowBatteryEcoTriggered() && profile != ResourceProfile.ECO) {
+            "Perfil ${profile.label} guardado (auto-ECO activo por batería ≤ 20%)."
+        } else {
+            "Perfil de recursos: ${eff.profile.label} (${eff.maxWorkerThreads} hilo(s) · ${eff.orbQuality.label})."
+        }
+        _statusToast.value = msg
+    }
+
+    fun updateCustomResourceConfig(transform: (ResourceConfig) -> ResourceConfig) {
+        repo.resourceGovernor.updateCustomConfig(transform)
+    }
+
+    fun refreshResourceTelemetry() {
+        repo.resourceGovernor.refreshTelemetry()
+    }
+
+    fun setInPipOrBackground(active: Boolean) {
+        repo.resourceGovernor.setInPipOrBackground(active)
     }
 
     fun setOrbState(state: OrbState) {
@@ -314,6 +462,20 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             InlineActionType.OPEN_NOTES -> {
                 sendMessage("Mis notas")
+            }
+            InlineActionType.OPEN_GLOSSARY -> {
+                sendMessage("Glosario")
+            }
+            InlineActionType.QUEUE_FOR_ONLINE -> {
+                val raw = action.payload
+                val parts = raw.split("|", limit = 3)
+                val kind = SyncTaskKind.fromString(parts.getOrNull(0).orEmpty())
+                val prompt = parts.getOrNull(1).orEmpty().ifBlank { raw }
+                val ctx = parts.getOrNull(2).orEmpty()
+                enqueueSyncTask(prompt, kind, ctx)
+            }
+            InlineActionType.OPEN_MACROS -> {
+                selectTab(AppTab.AGENT)
             }
             InlineActionType.ENABLE_ONLINE_AND_LEARN -> {
                 if (airGappedMode.value) {
@@ -509,6 +671,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         _selectedCategory.value = category
     }
 
+    fun selectSourceFilter(filter: KnowledgeSourceFilter) {
+        _selectedSourceFilter.value = filter
+    }
+
     fun learnFromSource(source: String, category: KnowledgeCategory?) {
         _isNetworkConnected.value = repo.isNetworkAvailable()
         viewModelScope.launch {
@@ -574,11 +740,35 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAirGapped(enabled: Boolean) {
         repo.prefs.setAirGappedMode(enabled)
+        if (enabled) {
+            repo.backgroundLearningPrefs.forceDisableForAirGap()
+        }
+        repo.syncBackgroundEvolutionSchedule()
         _isNetworkConnected.value = repo.isNetworkAvailable()
         _statusToast.value = if (enabled) {
-            "Modo Air-Gapped activado: tráfico externo bloqueado."
+            "Modo Air-Gapped activado: red y auto-evolución bloqueadas."
         } else {
             "Modo Air-Gapped desactivado: modo Online disponible."
+        }
+    }
+
+    fun setQueryEngineMode(mode: QueryEngineMode) {
+        _isNetworkConnected.value = repo.isNetworkAvailable()
+        if (airGappedMode.value && mode != QueryEngineMode.OFFLINE) {
+            _statusToast.value = "Modo Air-Gapped activo. Desactívalo en Seguridad para salir a la red."
+            return
+        }
+        repo.prefs.setQueryEngineMode(mode)
+        if (mode == QueryEngineMode.AUTO || mode == QueryEngineMode.GEMINI) {
+            _deltaBannerDismissed.value = false
+        }
+        _statusToast.value = when (mode) {
+            QueryEngineMode.AUTO -> "Motor AUTO activo: Local → Gemini → Wikipedia → DuckDuckGo."
+            QueryEngineMode.GEMINI -> if (_isNetworkConnected.value) "Motor GEMINI activo." else "GEMINI seleccionado (sin red detectada)."
+            QueryEngineMode.WIKIPEDIA -> "Motor WIKIPEDIA activo (sin cuota Gemini)."
+            QueryEngineMode.DUCKDUCKGO -> "Motor DUCKDUCKGO activo (sin cuota Gemini)."
+            QueryEngineMode.ARXIV -> "Motor arXiv activo (artículos científicos)."
+            QueryEngineMode.OFFLINE -> "Motor OFFLINE LOCAL activo (solo Room)."
         }
     }
 
@@ -589,10 +779,129 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         repo.prefs.setPreferOnlineGemini(enabled)
+        if (enabled) {
+            if (repo.prefs.queryEngineMode.value == QueryEngineMode.OFFLINE) {
+                repo.prefs.setQueryEngineMode(QueryEngineMode.AUTO)
+            }
+            _deltaBannerDismissed.value = false
+        } else {
+            repo.prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
+        }
         _statusToast.value = when {
-            enabled && _isNetworkConnected.value -> "Modo ONLINE · GEMINI activado."
+            enabled && _isNetworkConnected.value -> "Modo ONLINE · ${repo.prefs.queryEngineMode.value.label} activo."
             enabled && !_isNetworkConnected.value -> "Online activado (sin red detectada ahora)."
             else -> "Modo OFFLINE LOCAL activo."
+        }
+    }
+
+    // --- Episodic Memory actions ---
+    fun addEpisodicMemory(factText: String, category: EpisodicCategory, keyLabel: String = "") {
+        if (factText.isBlank()) return
+        viewModelScope.launch {
+            repo.saveEpisodicMemory(factText, category, keyLabel.ifBlank { null })
+            _statusToast.value = "Recuerdo guardado en memoria episódica."
+        }
+    }
+
+    fun updateEpisodicMemory(memory: EpisodicMemoryUi) {
+        if (memory.factText.isBlank()) return
+        viewModelScope.launch {
+            repo.updateEpisodicMemory(memory)
+            _statusToast.value = "Recuerdo actualizado."
+        }
+    }
+
+    fun deleteEpisodicMemory(id: Long) {
+        viewModelScope.launch {
+            repo.deleteEpisodicMemory(id)
+            _statusToast.value = "Recuerdo eliminado."
+        }
+    }
+
+    // --- Delta Sync Queue actions ---
+    fun enqueueSyncTask(prompt: String, kind: SyncTaskKind, contextText: String = "") {
+        if (prompt.isBlank()) return
+        viewModelScope.launch {
+            repo.enqueuePendingSync(prompt, kind, contextText)
+            _deltaBannerDismissed.value = false
+            _statusToast.value = "Guardado en cola para cuando estés Online."
+        }
+    }
+
+    fun deleteSyncTask(id: Long) {
+        viewModelScope.launch {
+            repo.deleteSyncTask(id)
+            _statusToast.value = "Tarea quitada de la cola."
+        }
+    }
+
+    fun dismissDeltaBanner() {
+        _deltaBannerDismissed.value = true
+    }
+
+    fun processPendingSyncQueue() {
+        if (_isDeltaSyncing.value) return
+        _isNetworkConnected.value = repo.isNetworkAvailable()
+        viewModelScope.launch {
+            _isDeltaSyncing.value = true
+            _orbState.value = OrbState.EXECUTING
+            try {
+                val res = repo.processPendingSyncQueue()
+                res.onSuccess { (ok, fail) ->
+                    _statusToast.value = if (ok == 0 && fail == 0) {
+                        "No hay tareas pendientes en la cola."
+                    } else {
+                        "Delta Sync: $ok completada(s)${if (fail > 0) ", $fail con error" else ""}."
+                    }
+                    _orbState.value = OrbState.IDLE
+                }.onFailure { err ->
+                    _statusToast.value = err.localizedMessage ?: "No se pudo procesar la cola."
+                    _orbState.value = OrbState.ERROR
+                }
+            } finally {
+                _isDeltaSyncing.value = false
+            }
+        }
+    }
+
+    // --- One-Tap Macros actions ---
+    fun saveMacro(macro: MacroDefinitionUi) {
+        if (macro.name.isBlank()) return
+        viewModelScope.launch {
+            repo.saveMacro(macro)
+            _statusToast.value = "Macro «${macro.name}» guardada."
+        }
+    }
+
+    fun deleteMacro(id: String) {
+        viewModelScope.launch {
+            repo.deleteMacro(id)
+            _statusToast.value = "Macro eliminada."
+        }
+    }
+
+    fun executeMacro(macro: MacroDefinitionUi) {
+        viewModelScope.launch {
+            _orbState.value = OrbState.EXECUTING
+            val summary = repo.executeMacro(macro) {
+                _isNetworkConnected.value = repo.isNetworkAvailable()
+            }
+            _orbState.value = OrbState.IDLE
+            _statusToast.value = summary
+            selectTab(AppTab.AGENT)
+        }
+    }
+
+    // --- One-Tap Panic Button: AIR-GAP TOTAL ---
+    fun activateAirGapTotal() {
+        _isCameraHudActive.value = false
+        _isScreenHudActive.value = false
+        _orbState.value = OrbState.IDLE
+        viewModelScope.launch {
+            repo.activateAirGapTotal()
+            repo.backgroundLearningPrefs.refresh()
+            _isNetworkConnected.value = repo.isNetworkAvailable()
+            _statusToast.value = "AIR-GAP TOTAL activado: todo aislado y bloqueado."
         }
     }
 
@@ -637,6 +946,190 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.wipeAndReseedMemory()
             _statusToast.value = "Memoria local reinicializada con el núcleo semilla."
+        }
+    }
+
+    // --- Evolutionary Companion Actions ---
+    fun submitMessageFeedback(message: ChatMessageUi, feedback: Int) {
+        viewModelScope.launch {
+            repo.submitMessageFeedback(message, feedback)
+            _statusToast.value = when {
+                feedback > 0 -> "👍 Gracias (+10 XP · confianza RAG reforzada)."
+                feedback < 0 -> "👎 Registrado para la próxima auto-reflexión."
+                else -> "Valoración retirada."
+            }
+        }
+    }
+
+    fun saveUserTwin(profile: UserTwinProfileUi) {
+        viewModelScope.launch {
+            repo.saveUserTwinProfile(profile)
+            _statusToast.value = "User Twin actualizado localmente."
+        }
+    }
+
+    fun resetUserTwin() {
+        viewModelScope.launch {
+            repo.resetUserTwinProfile()
+            _statusToast.value = "User Twin restablecido a valores base."
+        }
+    }
+
+    fun addConstitutionRule(text: String) {
+        viewModelScope.launch {
+            repo.addConstitutionRule(text)
+                .onSuccess { _statusToast.value = "Regla constitucional añadida con prioridad máxima." }
+                .onFailure { err -> _statusToast.value = err.localizedMessage ?: "No se pudo añadir la regla." }
+        }
+    }
+
+    fun updateConstitutionRule(rule: ConstitutionRuleUi, newText: String) {
+        viewModelScope.launch {
+            repo.updateConstitutionRule(rule, newText)
+                .onSuccess { _statusToast.value = "Regla constitucional actualizada." }
+                .onFailure { err -> _statusToast.value = err.localizedMessage ?: "No se pudo actualizar." }
+        }
+    }
+
+    fun toggleConstitutionRule(rule: ConstitutionRuleUi, enabled: Boolean) {
+        viewModelScope.launch {
+            if (rule.isCore && !enabled) {
+                _statusToast.value = "Las reglas base de la Constitución Aegis están protegidas."
+                return@launch
+            }
+            repo.toggleConstitutionRule(rule, enabled)
+        }
+    }
+
+    fun deleteCustomConstitutionRule(ruleId: String) {
+        viewModelScope.launch {
+            repo.deleteCustomConstitutionRule(ruleId)
+            _statusToast.value = "Regla personalizada eliminada."
+        }
+    }
+
+    fun consolidateMind() {
+        if (_isConsolidating.value) return
+        viewModelScope.launch {
+            _isConsolidating.value = true
+            try {
+                val report = repo.runMindConsolidation(messages.value)
+                _statusToast.value = "Mente consolidada (+40 XP): ${report.synapsesCreated} sinapsis · ${report.proposalsCreated} propuestas."
+            } catch (e: Exception) {
+                _statusToast.value = "Error en auto-reflexión: ${e.localizedMessage ?: "desconocido"}"
+            } finally {
+                _isConsolidating.value = false
+            }
+        }
+    }
+
+    fun approveProposal(proposalId: String) {
+        viewModelScope.launch {
+            repo.approveEvolutionProposal(proposalId)
+                .onSuccess { msg -> _statusToast.value = msg }
+                .onFailure { err -> _statusToast.value = err.localizedMessage ?: "No se pudo aprobar la propuesta." }
+        }
+    }
+
+    fun rejectProposal(proposalId: String) {
+        viewModelScope.launch {
+            repo.rejectEvolutionProposal(proposalId)
+            _statusToast.value = "Propuesta rechazada."
+        }
+    }
+
+    fun rollbackProposal(proposalId: String) {
+        viewModelScope.launch {
+            repo.rollbackEvolutionProposal(proposalId)
+                .onSuccess { msg -> _statusToast.value = msg }
+                .onFailure { err -> _statusToast.value = err.localizedMessage ?: "No se pudo revertir." }
+        }
+    }
+
+    // --- Autonomous Background Evolution (WorkManager) ---
+    fun setBackgroundLearningEnabled(enabled: Boolean) {
+        if (enabled && airGappedMode.value) {
+            _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+            return
+        }
+        repo.backgroundLearningPrefs.setEnabled(enabled)
+        repo.syncBackgroundEvolutionSchedule()
+        _statusToast.value = if (enabled) {
+            "Auto-Evolución en segundo plano activada (cada ${repo.backgroundLearningPrefs.current.intervalHours}h)."
+        } else {
+            "Auto-Evolución en segundo plano cancelada."
+        }
+    }
+
+    fun setBackgroundOnlyOnWifi(onlyWifi: Boolean) {
+        repo.backgroundLearningPrefs.setOnlyOnWifi(onlyWifi)
+        repo.syncBackgroundEvolutionSchedule()
+    }
+
+    fun setBackgroundPauseOnLowBattery(pause: Boolean) {
+        repo.backgroundLearningPrefs.setPauseOnLowBattery(pause)
+        repo.syncBackgroundEvolutionSchedule()
+    }
+
+    fun setBackgroundNotificationsEnabled(enabled: Boolean) {
+        repo.backgroundLearningPrefs.setNotificationsEnabled(enabled)
+    }
+
+    fun setBackgroundIntervalHours(hours: Long) {
+        repo.backgroundLearningPrefs.setIntervalHours(hours)
+        repo.syncBackgroundEvolutionSchedule()
+        _statusToast.value = "Intervalo de auto-evolución: cada ${hours}h."
+    }
+
+    fun addBackgroundFocusTopic(topic: String) {
+        val added = repo.backgroundLearningPrefs.addFocusTopic(topic)
+        if (added) {
+            _statusToast.value = "Tema prioritario añadido: ${topic.trim()}"
+        } else {
+            _statusToast.value = "Tema vacío o ya existente."
+        }
+    }
+
+    fun removeBackgroundFocusTopic(topic: String) {
+        repo.backgroundLearningPrefs.removeFocusTopic(topic)
+    }
+
+    fun triggerAutonomousEvolutionNow() {
+        if (_isForegroundEvolving.value) return
+        if (airGappedMode.value) {
+            _statusToast.value = "Bloqueado por modo Air-Gapped."
+            return
+        }
+        if (queryEngineMode.value == QueryEngineMode.OFFLINE) {
+            _statusToast.value = "Cambia el motor superior (Auto/Wikipedia/arXiv/DuckDuckGo)."
+            return
+        }
+        if (effectiveResourceConfig.value.profile == ResourceProfile.ECO) {
+            _statusToast.value = "Perfil ECO activo: cambia a BALANCEADO o TURBO para evolucionar."
+            return
+        }
+        if (backgroundLearningConfig.value.backgroundLearningEnabled) {
+            repo.enqueueBackgroundEvolutionNow()
+            _statusToast.value = "Ciclo de Auto-Evolución encolado en WorkManager."
+            return
+        }
+        viewModelScope.launch {
+            _isForegroundEvolving.value = true
+            try {
+                val outcome = com.example.domain.evolution.AutonomousEvolutionRunner.runCycle(
+                    context = getApplication<Application>().applicationContext,
+                    triggerSource = "manual",
+                    isManualOverride = true
+                )
+                repo.backgroundLearningPrefs.refresh()
+                _statusToast.value = if (outcome.executed) {
+                    "Auto-Evolución: ${outcome.summary}"
+                } else {
+                    outcome.skippedReason
+                }
+            } finally {
+                _isForegroundEvolving.value = false
+            }
         }
     }
 

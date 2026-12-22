@@ -1,27 +1,36 @@
 package com.example
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.MenuBook
@@ -37,13 +46,14 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
@@ -54,6 +64,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.AppTab
 import com.example.domain.ai.configureAppCheck
+import com.example.ui.components.HudToastPill
+import com.example.ui.components.LocalOrbQuality
 import com.example.ui.screens.AgentScreen
 import com.example.ui.screens.ConnectorsScreen
 import com.example.ui.screens.KnowledgeScreen
@@ -65,8 +77,13 @@ import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoidBlack
 import com.example.viewmodel.AegisViewModel
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
+
+    private var isInPipMode by mutableStateOf(false)
+    private var isLiveModeActiveForPip: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -81,14 +98,94 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AegisTheme {
-                AegisCoreApp()
+                AegisCoreApp(
+                    isInPipMode = isInPipMode,
+                    onLiveModeChanged = { active ->
+                        isLiveModeActiveForPip = active
+                        syncAutoPipParams(active)
+                    },
+                    onEnterPipRequested = {
+                        enterLivePipMode()
+                    }
+                )
             }
         }
     }
+
+    private fun isPipSupported(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildLivePipParams(autoEnter: Boolean): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(1, 1))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun syncAutoPipParams(liveActive: Boolean) {
+        if (!isPipSupported()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                setPictureInPictureParams(buildLivePipParams(autoEnter = liveActive))
+            } catch (_: Exception) {
+                // Ignored on devices/emulators that block PiP parameter updates before layout
+            }
+        }
+    }
+
+    /**
+     * Enters Picture-in-Picture mode with a 1:1 orb aspect ratio.
+     * Returns true if PiP started successfully, false otherwise.
+     */
+    fun enterLivePipMode(): Boolean {
+        if (!isPipSupported()) return false
+        if (!isLiveModeActiveForPip) return false
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                enterPictureInPictureMode(buildLivePipParams(autoEnter = true))
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Android 8.0–11 fallback (Android 12+ handles auto-enter via setAutoEnterEnabled(true))
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            isLiveModeActiveForPip &&
+            !isInPipMode
+        ) {
+            enterLivePipMode()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
+private fun AegisCoreApp(
+    isInPipMode: Boolean,
+    onLiveModeChanged: (Boolean) -> Unit,
+    onEnterPipRequested: () -> Boolean,
+    viewModel: AegisViewModel = viewModel()
+) {
     val context = LocalContext.current
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
@@ -110,14 +207,43 @@ private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
     val knowledgeStats by viewModel.knowledgeStats.collectAsStateWithLifecycle()
     val articles by viewModel.filteredArticles.collectAsStateWithLifecycle()
     val customTools by viewModel.customTools.collectAsStateWithLifecycle()
+    val episodicMemories by viewModel.episodicMemories.collectAsStateWithLifecycle()
+    val pendingSyncTasks by viewModel.pendingSyncTasks.collectAsStateWithLifecycle()
+    val macros by viewModel.macros.collectAsStateWithLifecycle()
+    val isDeltaSyncing by viewModel.isDeltaSyncing.collectAsStateWithLifecycle()
+    val deltaBannerDismissed by viewModel.deltaBannerDismissed.collectAsStateWithLifecycle()
     val highlightCustomTools by viewModel.highlightCustomTools.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
+    val selectedSourceFilter by viewModel.selectedSourceFilter.collectAsStateWithLifecycle()
     val learnState by viewModel.learnState.collectAsStateWithLifecycle()
     val connectors by viewModel.connectors.collectAsStateWithLifecycle()
     val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
     val lastSafetyTest by viewModel.lastSafetyTest.collectAsStateWithLifecycle()
     val statusToast by viewModel.statusToast.collectAsStateWithLifecycle()
+    val savedResourceConfig by viewModel.savedResourceConfig.collectAsStateWithLifecycle()
+    val effectiveResourceConfig by viewModel.effectiveResourceConfig.collectAsStateWithLifecycle()
+    val resourceTelemetry by viewModel.resourceTelemetry.collectAsStateWithLifecycle()
+    val queryEngineMode by viewModel.queryEngineMode.collectAsStateWithLifecycle()
+    val evolutionState by viewModel.evolutionState.collectAsStateWithLifecycle()
+    val userTwin by viewModel.userTwin.collectAsStateWithLifecycle()
+    val constitutionRules by viewModel.constitutionRules.collectAsStateWithLifecycle()
+    val knowledgeSynapses by viewModel.knowledgeSynapses.collectAsStateWithLifecycle()
+    val evolutionProposals by viewModel.evolutionProposals.collectAsStateWithLifecycle()
+    val lastReflectionReport by viewModel.lastReflectionReport.collectAsStateWithLifecycle()
+    val isConsolidating by viewModel.isConsolidating.collectAsStateWithLifecycle()
+    val backgroundLearningConfig by viewModel.backgroundLearningConfig.collectAsStateWithLifecycle()
+    val isBgEvolving by viewModel.isBackgroundEvolutionRunning.collectAsStateWithLifecycle()
+    val isFgEvolving by viewModel.isForegroundEvolving.collectAsStateWithLifecycle()
+    val isEvolutionRunning = isBgEvolving || isFgEvolving
+
+    LaunchedEffect(isLiveModeOpen) {
+        onLiveModeChanged(isLiveModeOpen)
+    }
+
+    LaunchedEffect(isInPipMode) {
+        viewModel.setInPipOrBackground(isInPipMode)
+    }
 
     val cameraPreviewLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicturePreview()
@@ -164,158 +290,243 @@ private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
         }
     }
 
-    val snackbarHostState = remember { SnackbarHostState() }
-
     LaunchedEffect(statusToast) {
-        statusToast?.let { msg ->
-            snackbarHostState.showSnackbar(msg)
+        if (!statusToast.isNullOrBlank()) {
+            delay(2500L)
             viewModel.clearToast()
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            containerColor = VoidBlack,
-            contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
-                NavigationBar(
-                    containerColor = ObsidianSurface,
-                    tonalElevation = 4.dp,
-                    windowInsets = WindowInsets.navigationBars
-                ) {
-                    AppTab.entries.forEach { tab ->
-                        val selected = tab == selectedTab
-                        val icon = when (tab) {
-                            AppTab.AGENT -> if (selected) Icons.Rounded.SmartToy else Icons.Outlined.SmartToy
-                            AppTab.KNOWLEDGE -> if (selected) Icons.Rounded.MenuBook else Icons.Outlined.MenuBook
-                            AppTab.CONNECTORS -> if (selected) Icons.Rounded.Hub else Icons.Outlined.Hub
-                            AppTab.SECURITY -> if (selected) Icons.Rounded.Security else Icons.Outlined.Security
+    val isImeVisible = WindowInsets.isImeVisible
+
+    CompositionLocalProvider(LocalOrbQuality provides effectiveResourceConfig.orbQuality) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Hide Scaffold (chat, input, bottom nav) completely while in minimalist PiP Live HUD
+            if (!isInPipMode) {
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = VoidBlack,
+                    contentWindowInsets = WindowInsets.safeDrawing.only(
+                        WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                    ),
+                    bottomBar = {
+                        // Hide bottom navigation bar when soft keyboard is open so bottom insets never stack
+                        if (!isImeVisible) {
+                            NavigationBar(
+                                containerColor = ObsidianSurface,
+                                tonalElevation = 4.dp,
+                                windowInsets = WindowInsets.navigationBars
+                            ) {
+                                AppTab.entries.forEach { tab ->
+                                    val selected = tab == selectedTab
+                                    val icon = when (tab) {
+                                        AppTab.AGENT -> if (selected) Icons.Rounded.SmartToy else Icons.Outlined.SmartToy
+                                        AppTab.KNOWLEDGE -> if (selected) Icons.Rounded.MenuBook else Icons.Outlined.MenuBook
+                                        AppTab.CONNECTORS -> if (selected) Icons.Rounded.Hub else Icons.Outlined.Hub
+                                        AppTab.SECURITY -> if (selected) Icons.Rounded.Security else Icons.Outlined.Security
+                                    }
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { viewModel.selectTab(tab) },
+                                        modifier = Modifier.testTag("nav_tab_${tab.route}"),
+                                        icon = {
+                                            Icon(
+                                                imageVector = icon,
+                                                contentDescription = tab.label
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = tab.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1
+                                            )
+                                        },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = AegisCyan,
+                                            selectedTextColor = AegisCyan,
+                                            indicatorColor = AegisCyan.copy(alpha = 0.16f),
+                                            unselectedIconColor = TextSecondary,
+                                            unselectedTextColor = TextSecondary
+                                        )
+                                    )
+                                }
+                            }
                         }
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { viewModel.selectTab(tab) },
-                            modifier = Modifier.testTag("nav_tab_${tab.route}"),
-                            icon = {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = tab.label
-                                )
-                            },
-                            label = {
-                                Text(
-                                    text = tab.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1
-                                )
-                            },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = AegisCyan,
-                                selectedTextColor = AegisCyan,
-                                indicatorColor = AegisCyan.copy(alpha = 0.16f),
-                                unselectedIconColor = TextSecondary,
-                                unselectedTextColor = TextSecondary
-                            )
-                        )
                     }
-                }
-            }
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .consumeWindowInsets(innerPadding)
-            ) {
-                Crossfade(targetState = selectedTab, label = "tab_crossfade") { tab ->
-                    when (tab) {
-                        AppTab.AGENT -> AgentScreen(
-                            messages = messages,
-                            isBusy = isBusy,
-                            orbState = orbState,
-                            executionMode = executionMode,
-                            isCameraHudActive = isCameraHudActive,
-                            isScreenHudActive = isScreenHudActive,
-                            onStopSensors = {
-                                viewModel.stopCameraHud()
-                                if (isScreenHudActive) viewModel.toggleScreenReadHud()
-                            },
-                            onOpenLiveMode = viewModel::openLiveMode,
-                            onToggleOnline = viewModel::setPreferOnline,
-                            onAttachFile = viewModel::attachOfflineFile,
-                            onSendMessage = { viewModel.sendMessage(it, speakInLive = false) },
-                            onResolveHitl = viewModel::resolveHitl,
-                            onResolvePermissionChange = viewModel::resolvePermissionChange,
-                            onResolveToolProposal = viewModel::resolveToolProposal,
-                            onInlineAction = viewModel::handleInlineAction,
-                            onNavigateTab = viewModel::selectTab,
-                            onNotify = viewModel::showNotice
-                        )
-                        AppTab.KNOWLEDGE -> KnowledgeScreen(
-                            stats = knowledgeStats,
-                            articles = articles,
-                            customTools = customTools,
-                            highlightCustomTools = highlightCustomTools,
-                            onConsumeHighlightCustomTools = viewModel::consumeHighlightCustomTools,
-                            searchQuery = searchQuery,
-                            selectedCategory = selectedCategory,
-                            learnState = learnState,
-                            airGappedMode = airGapped,
-                            isNetworkConnected = isNetworkConnected,
-                            autoCacheOnline = autoCacheOnline,
-                            onToggleAutoCache = viewModel::setAutoCacheOnline,
-                            onSearchChange = viewModel::updateSearchQuery,
-                            onCategoryChange = viewModel::selectCategory,
-                            onLearnFromSource = viewModel::learnFromSource,
-                            onResetLearnState = viewModel::resetLearnState,
-                            onDeleteArticle = viewModel::deleteArticle,
-                            onDeleteCustomTool = viewModel::deleteCustomTool,
-                            onRecordCustomToolUsage = viewModel::recordCustomToolUsage,
-                            onExportJson = viewModel::exportMemoryJson,
-                            onImportJson = viewModel::importMemoryJson,
-                            onNotify = viewModel::showNotice
-                        )
-                        AppTab.CONNECTORS -> ConnectorsScreen(
-                            connectors = connectors,
-                            auditLogs = auditLogs,
-                            onToggleConnected = viewModel::setConnectorConnected,
-                            onChangePermission = viewModel::setConnectorPermission,
-                            onTestRead = viewModel::testConnectorRead,
-                            onTestWrite = viewModel::testConnectorWriteBlockedOrHitl
-                        )
-                        AppTab.SECURITY -> SecurityScreen(
-                            airGappedMode = airGapped,
-                            strictPromptShield = strictShield,
-                            piiRedactionEnabled = piiRedaction,
-                            autoCacheOnline = autoCacheOnline,
-                            devicePermissions = devicePermissions,
-                            lastSafetyTest = lastSafetyTest,
-                            diagnostics = viewModel.deviceDiagnostics,
-                            onToggleAirGapped = viewModel::setAirGapped,
-                            onToggleStrictShield = viewModel::setStrictShield,
-                            onTogglePiiRedaction = viewModel::setPiiRedaction,
-                            onToggleAutoCache = viewModel::setAutoCacheOnline,
-                            onToggleCameraPerm = viewModel::setCameraPermission,
-                            onToggleScreenPerm = viewModel::setScreenReadPermission,
-                            onToggleAccessibilityPerm = viewModel::setAccessibilityPermission,
-                            onToggleWakeWordPerm = viewModel::setBackgroundWakeWordPermission,
-                            onToggleToolForgePerm = viewModel::setToolForgePermission,
-                            onUpdateWakeWord = viewModel::setWakeWord,
-                            onRunSafetyTest = viewModel::runSafetyTest,
-                            onExportJson = viewModel::exportMemoryJson,
-                            onImportJson = viewModel::importMemoryJson,
-                            onWipeMemory = viewModel::wipeMemory,
-                            onNotify = viewModel::showNotice
-                        )
+                ) { innerPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                            .consumeWindowInsets(innerPadding)
+                            // Single authoritative IME inset across the entire app
+                            .imePadding()
+                    ) {
+                        Crossfade(targetState = selectedTab, label = "tab_crossfade") { tab ->
+                            when (tab) {
+                                AppTab.AGENT -> AgentScreen(
+                                    messages = messages,
+                                    isBusy = isBusy,
+                                    orbState = orbState,
+                                    executionMode = executionMode,
+                                    queryEngineMode = queryEngineMode,
+                                    activeProfile = effectiveResourceConfig.profile,
+                                    maxHistoryMessages = effectiveResourceConfig.maxHistoryMessages,
+                                    onSelectQueryEngineMode = viewModel::setQueryEngineMode,
+                                    isCameraHudActive = isCameraHudActive,
+                                    isScreenHudActive = isScreenHudActive,
+                                    pendingSyncCount = pendingSyncTasks.count { it.status == "PENDING" },
+                                    isDeltaSyncing = isDeltaSyncing,
+                                    deltaBannerDismissed = deltaBannerDismissed,
+                                    macros = macros,
+                                onProcessDeltaSync = viewModel::processPendingSyncQueue,
+                                onDismissDeltaBanner = viewModel::dismissDeltaBanner,
+                                onExecuteMacro = viewModel::executeMacro,
+                                onSaveMacro = viewModel::saveMacro,
+                                onDeleteMacro = viewModel::deleteMacro,
+                                onActivateAirGapTotal = viewModel::activateAirGapTotal,
+                                onStopSensors = {
+                                    viewModel.stopCameraHud()
+                                    if (isScreenHudActive) viewModel.toggleScreenReadHud()
+                                },
+                                onOpenLiveMode = viewModel::openLiveMode,
+                                onToggleOnline = viewModel::setPreferOnline,
+                                onAttachFile = viewModel::attachOfflineFile,
+                                onSendMessage = { viewModel.sendMessage(it, speakInLive = false) },
+                                onResolveHitl = viewModel::resolveHitl,
+                                onResolvePermissionChange = viewModel::resolvePermissionChange,
+                                onResolveToolProposal = viewModel::resolveToolProposal,
+                                onInlineAction = viewModel::handleInlineAction,
+                                onNavigateTab = viewModel::selectTab,
+                                onNotify = viewModel::showNotice,
+                                evolutionLevel = evolutionState.level,
+                                onMessageFeedback = viewModel::submitMessageFeedback
+                            )
+                            AppTab.KNOWLEDGE -> KnowledgeScreen(
+                                stats = knowledgeStats,
+                                articles = articles,
+                                customTools = customTools,
+                                episodicMemories = episodicMemories,
+                                pendingSyncTasks = pendingSyncTasks,
+                                macros = macros,
+                                isDeltaSyncing = isDeltaSyncing,
+                                highlightCustomTools = highlightCustomTools,
+                                onConsumeHighlightCustomTools = viewModel::consumeHighlightCustomTools,
+                                searchQuery = searchQuery,
+                                selectedCategory = selectedCategory,
+                                selectedSourceFilter = selectedSourceFilter,
+                                learnState = learnState,
+                                airGappedMode = airGapped,
+                                isNetworkConnected = isNetworkConnected,
+                                autoCacheOnline = autoCacheOnline,
+                                onToggleAutoCache = viewModel::setAutoCacheOnline,
+                                onSearchChange = viewModel::updateSearchQuery,
+                                onCategoryChange = viewModel::selectCategory,
+                                onSourceFilterChange = viewModel::selectSourceFilter,
+                                onLearnFromSource = viewModel::learnFromSource,
+                                onResetLearnState = viewModel::resetLearnState,
+                                onDeleteArticle = viewModel::deleteArticle,
+                                onDeleteCustomTool = viewModel::deleteCustomTool,
+                                onRecordCustomToolUsage = viewModel::recordCustomToolUsage,
+                                onAddEpisodicMemory = viewModel::addEpisodicMemory,
+                                onUpdateEpisodicMemory = viewModel::updateEpisodicMemory,
+                                onDeleteEpisodicMemory = viewModel::deleteEpisodicMemory,
+                                onProcessDeltaSync = viewModel::processPendingSyncQueue,
+                                onDeleteSyncTask = viewModel::deleteSyncTask,
+                                onExecuteMacro = viewModel::executeMacro,
+                                onSaveMacro = viewModel::saveMacro,
+                                onDeleteMacro = viewModel::deleteMacro,
+                                onExportJson = viewModel::exportMemoryJson,
+                                onImportJson = viewModel::importMemoryJson,
+                                onNotify = viewModel::showNotice,
+                                evolutionState = evolutionState,
+                                userTwin = userTwin,
+                                synapses = knowledgeSynapses,
+                                proposals = evolutionProposals,
+                                lastReflectionReport = lastReflectionReport,
+                                isConsolidating = isConsolidating,
+                                onConsolidateMind = viewModel::consolidateMind,
+                                onApproveProposal = viewModel::approveProposal,
+                                onRejectProposal = viewModel::rejectProposal,
+                                onRollbackProposal = viewModel::rollbackProposal,
+                                onSaveUserTwin = viewModel::saveUserTwin,
+                                onResetUserTwin = viewModel::resetUserTwin,
+                                backgroundLearningConfig = backgroundLearningConfig,
+                                isEcoMode = effectiveResourceConfig.profile == com.example.data.model.ResourceProfile.ECO,
+                                isBackgroundEvolutionRunning = isEvolutionRunning,
+                                onToggleBgLearning = viewModel::setBackgroundLearningEnabled,
+                                onToggleBgOnlyWifi = viewModel::setBackgroundOnlyOnWifi,
+                                onToggleBgPauseLowBattery = viewModel::setBackgroundPauseOnLowBattery,
+                                onToggleBgNotifications = viewModel::setBackgroundNotificationsEnabled,
+                                onSelectBgIntervalHours = viewModel::setBackgroundIntervalHours,
+                                onAddBgFocusTopic = viewModel::addBackgroundFocusTopic,
+                                onRemoveBgFocusTopic = viewModel::removeBackgroundFocusTopic,
+                                onRunBgEvolutionNow = viewModel::triggerAutonomousEvolutionNow
+                            )
+                            AppTab.CONNECTORS -> ConnectorsScreen(
+                                connectors = connectors,
+                                auditLogs = auditLogs,
+                                onToggleConnected = viewModel::setConnectorConnected,
+                                onChangePermission = viewModel::setConnectorPermission,
+                                onTestRead = viewModel::testConnectorRead,
+                                onTestWrite = viewModel::testConnectorWriteBlockedOrHitl
+                            )
+                            AppTab.SECURITY -> SecurityScreen(
+                                airGappedMode = airGapped,
+                                strictPromptShield = strictShield,
+                                piiRedactionEnabled = piiRedaction,
+                                autoCacheOnline = autoCacheOnline,
+                                devicePermissions = devicePermissions,
+                                episodicCount = episodicMemories.size,
+                                lastSafetyTest = lastSafetyTest,
+                                diagnostics = viewModel.deviceDiagnostics,
+                                savedResourceConfig = savedResourceConfig,
+                                resourceTelemetry = resourceTelemetry,
+                                onSelectResourceProfile = viewModel::setResourceProfile,
+                                onUpdateCustomResource = viewModel::updateCustomResourceConfig,
+                                onRefreshTelemetry = viewModel::refreshResourceTelemetry,
+                                onActivateAirGapTotal = viewModel::activateAirGapTotal,
+                                onOpenBrainTab = { viewModel.selectTab(AppTab.KNOWLEDGE) },
+                                onToggleAirGapped = viewModel::setAirGapped,
+                                onToggleStrictShield = viewModel::setStrictShield,
+                                onTogglePiiRedaction = viewModel::setPiiRedaction,
+                                onToggleAutoCache = viewModel::setAutoCacheOnline,
+                                onToggleCameraPerm = viewModel::setCameraPermission,
+                                onToggleScreenPerm = viewModel::setScreenReadPermission,
+                                onToggleAccessibilityPerm = viewModel::setAccessibilityPermission,
+                                onToggleWakeWordPerm = viewModel::setBackgroundWakeWordPermission,
+                                onToggleToolForgePerm = viewModel::setToolForgePermission,
+                                onUpdateWakeWord = viewModel::setWakeWord,
+                                onRunSafetyTest = viewModel::runSafetyTest,
+                                onExportJson = viewModel::exportMemoryJson,
+                                onImportJson = viewModel::importMemoryJson,
+                                onWipeMemory = viewModel::wipeMemory,
+                                onNotify = viewModel::showNotice,
+                                constitutionRules = constitutionRules,
+                                onAddConstitutionRule = viewModel::addConstitutionRule,
+                                onToggleConstitutionRule = viewModel::toggleConstitutionRule,
+                                onDeleteCustomConstitutionRule = viewModel::deleteCustomConstitutionRule,
+                                backgroundLearningConfig = backgroundLearningConfig,
+                                isBackgroundEvolutionRunning = isEvolutionRunning,
+                                onToggleBgLearning = viewModel::setBackgroundLearningEnabled,
+                                onToggleBgOnlyWifi = viewModel::setBackgroundOnlyOnWifi,
+                                onToggleBgPauseLowBattery = viewModel::setBackgroundPauseOnLowBattery,
+                                onToggleBgNotifications = viewModel::setBackgroundNotificationsEnabled,
+                                onSelectBgIntervalHours = viewModel::setBackgroundIntervalHours,
+                                onAddBgFocusTopic = viewModel::addBackgroundFocusTopic,
+                                onRemoveBgFocusTopic = viewModel::removeBackgroundFocusTopic,
+                                onRunBgEvolutionNow = viewModel::triggerAutonomousEvolutionNow
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Full-screen J.A.R.V.I.S. Turquesa Live Mode HUD Overlay
+        // Full-screen J.A.R.V.I.S. Turquesa Live Mode HUD Overlay (or minimalist PiP HUD when in PiP)
         AnimatedVisibility(
-            visible = isLiveModeOpen,
+            visible = isLiveModeOpen || isInPipMode,
             enter = fadeIn(),
             exit = fadeOut()
         ) {
@@ -328,13 +539,34 @@ private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
                 spokenSequence = spokenSequence,
                 isCameraHudActive = isCameraHudActive,
                 isScreenHudActive = isScreenHudActive,
+                isInPipMode = isInPipMode,
+                onEnterPip = {
+                    val ok = onEnterPipRequested()
+                    if (!ok) {
+                        viewModel.showNotice("Picture-in-Picture no está disponible en este dispositivo.")
+                    }
+                },
                 onSetOrbState = viewModel::setOrbState,
                 onSubmitVoiceOrder = { viewModel.sendMessage(it, speakInLive = true) },
                 onToggleCamera = triggerCameraSafe,
                 onToggleScreenRead = viewModel::toggleScreenReadHud,
+                onActivateAirGapTotal = viewModel::activateAirGapTotal,
                 onClose = viewModel::closeLiveMode,
                 onNotify = viewModel::showNotice
             )
         }
+
+        // Top-center translucent turquoise HUD toast pill (hidden inside PiP window)
+        if (!isInPipMode) {
+            HudToastPill(
+                message = statusToast,
+                onDismiss = viewModel::clearToast,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 66.dp, start = 16.dp, end = 16.dp)
+            )
+        }
+    }
     }
 }

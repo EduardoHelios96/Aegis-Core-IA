@@ -129,10 +129,12 @@ enum class ExecutionMode(val badgeLabel: String) {
 enum class IntentType {
     GREETING_SOCIAL,
     HELP_CAPABILITIES,
+    EPISODIC_MEMORY,
     LOCAL_TOOL,
     MODE_CONTROL,
     LEARN_KNOWLEDGE,
     HARVEST_KNOWLEDGE,
+    AUTONOMOUS_EVOLVE,
     CREATE_TOOL,
     RUN_CUSTOM_TOOL,
     CONNECTOR_ACTION,
@@ -168,7 +170,10 @@ enum class InlineActionType {
     OPEN_LIVE_MODE,
     SAVE_FILE_TO_BRAIN,
     EXPORT_BRAIN,
-    OPEN_NOTES
+    OPEN_NOTES,
+    OPEN_GLOSSARY,
+    QUEUE_FOR_ONLINE,
+    OPEN_MACROS
 }
 
 data class ChatInlineAction(
@@ -319,8 +324,31 @@ data class ChatMessageUi(
     val utilityCard: LocalUtilityCardSummary? = null,
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
-    val pendingToolProposal: PendingCustomToolProposal? = null
+    val pendingToolProposal: PendingCustomToolProposal? = null,
+    val ragTelemetry: RagTelemetry? = null,
+    val userFeedback: Int = 0, // 0 = none, 1 = thumbs up, -1 = thumbs down
+    val citedArticleIds: List<Long> = emptyList()
 )
+
+enum class KnowledgeSourceType(val displayName: String) {
+    SEED("Base"),
+    GEMINI_ONLINE("Online"),
+    URL("URL"),
+    USER_NOTE("Nota");
+
+    companion object {
+        fun fromString(raw: String): KnowledgeSourceType {
+            return entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: GEMINI_ONLINE
+        }
+    }
+}
+
+enum class KnowledgeSourceFilter(val label: String) {
+    ALL("Todos"),
+    SEED("SEED"),
+    LEARNED("APRENDIDO"),
+    MERGED("FUSIONADO")
+}
 
 data class KnowledgeArticleUi(
     val id: Long,
@@ -336,6 +364,11 @@ data class KnowledgeArticleUi(
     val compressionRatioPercent: Int,
     val createdAtMs: Long,
     val isSeed: Boolean,
+    val sourceType: String = if (isSeed) KnowledgeSourceType.SEED.name else KnowledgeSourceType.GEMINI_ONLINE.name,
+    val confidenceScore: Float = if (isSeed) 0.92f else 0.85f,
+    val accessCount: Int = 0,
+    val version: Int = 1,
+    val updatedAtMs: Long = createdAtMs,
     val relevanceScore: Double = 0.0
 )
 
@@ -346,7 +379,12 @@ data class KnowledgeStats(
     val averageRatioPercent: Int = 0,
     val seedCount: Int = 0,
     val learnedCount: Int = 0,
+    val categoryCount: Int = 0,
+    val seedVersion: Int = 2,
+    val evolvedCount: Int = 0,
     val customToolsCount: Int = 0,
+    val episodicCount: Int = 0,
+    val pendingSyncCount: Int = 0,
     val deviceFreeBytes: Long = 0L,
     val deviceTotalBytes: Long = 0L,
     val dbFileBytes: Long = 0L,
@@ -405,3 +443,88 @@ sealed interface KnowledgeLearnUiState {
     data class Success(val articleTitle: String, val ratioPercent: Int, val engineUsed: String) : KnowledgeLearnUiState
     data class Error(val message: String) : KnowledgeLearnUiState
 }
+
+enum class EpisodicCategory(val displayName: String) {
+    PREFERENCIA("Preferencia"),
+    PERFIL("Perfil"),
+    PROYECTO("Proyecto"),
+    CONTEXTO("Contexto");
+
+    companion object {
+        fun fromString(raw: String): EpisodicCategory {
+            return entries.firstOrNull {
+                it.name.equals(raw, ignoreCase = true) ||
+                    it.displayName.equals(raw, ignoreCase = true)
+            } ?: PREFERENCIA
+        }
+    }
+}
+
+data class EpisodicMemoryUi(
+    val id: Long,
+    val keyLabel: String,
+    val factText: String,
+    val category: EpisodicCategory,
+    val updatedAtMs: Long
+)
+
+data class RagTelemetry(
+    val confidencePercent: Int,
+    val sourceLabel: String,
+    val engineTag: String, // "LOCAL BM25" or "GEMINI ONLINE"
+    val latencyMs: Long,
+    val snippet: String = "",
+    val indexedAtMs: Long = 0L
+)
+
+enum class SyncTaskKind(val displayName: String) {
+    QUERY("Consulta"),
+    LEARN("Aprender"),
+    FILE("Archivo");
+
+    companion object {
+        fun fromString(raw: String): SyncTaskKind {
+            return entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: QUERY
+        }
+    }
+}
+
+data class PendingSyncTaskUi(
+    val id: Long,
+    val prompt: String,
+    val kind: SyncTaskKind,
+    val contextText: String = "",
+    val status: String = "PENDING",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val resultSummary: String = ""
+)
+
+enum class MacroActionType(val displayName: String) {
+    SET_OFFLINE("Activar Offline"),
+    SHOW_NOTES_GLOSSARY("Notas y Glosario"),
+    SHOW_STATUS_SUMMARY("Resumen de Estado"),
+    RUN_SECURITY_AUDIT("Auditoría de Seguridad"),
+    SEND_PROMPT("Enviar orden al chat");
+
+    companion object {
+        fun fromString(raw: String): MacroActionType {
+            return entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: SEND_PROMPT
+        }
+    }
+}
+
+data class MacroStep(
+    val type: MacroActionType,
+    val param: String = ""
+)
+
+data class MacroDefinitionUi(
+    val id: String,
+    val name: String,
+    val description: String,
+    val iconKey: String = "BOLT",
+    val steps: List<MacroStep>,
+    val isBuiltIn: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+

@@ -6,7 +6,9 @@ import com.example.data.model.AuditDecision
 import com.example.data.model.AuditOperation
 import com.example.data.model.HarvestProgressSummary
 import com.example.data.model.KnowledgeCategory
+import com.example.data.model.KnowledgeSourceType
 import com.example.domain.ai.GeminiEngine
+import com.example.domain.ai.GeminiErrorDiagnostics
 import com.example.domain.ai.SynthesizedKnowledge
 import com.example.domain.connectors.ConnectorsManager
 import com.example.domain.security.SafetyEngine
@@ -24,7 +26,8 @@ class KnowledgeHarvester(
     private val geminiEngine: GeminiEngine,
     private val safetyEngine: SafetyEngine,
     private val connectorsManager: ConnectorsManager,
-    private val deviceFreeBytesProvider: () -> Long = { Long.MAX_VALUE }
+    private val deviceFreeBytesProvider: () -> Long = { Long.MAX_VALUE },
+    private val onKnowledgeUpserted: (suspend (UpsertResult) -> Unit)? = null
 ) {
     companion object {
         const val MIN_OS_FREE_SAFETY_BYTES = 20L * 1024L * 1024L // OS safety cushion only, NOT an app cap
@@ -43,98 +46,48 @@ class KnowledgeHarvester(
     suspend fun upsertDeduplicated(
         synthesized: SynthesizedKnowledge,
         sourceLabel: String,
-        sourceUrl: String
+        sourceUrl: String,
+        sourceType: KnowledgeSourceType = KnowledgeSourceType.GEMINI_ONLINE,
+        confidenceScore: Float = 0.88f
     ): Result<UpsertResult> {
-        val bundle = CompressionUtil.compress(synthesized.body)
+        val preBundle = CompressionUtil.compress(synthesized.body)
         val freeBytes = deviceFreeBytesProvider()
-        if (freeBytes < MIN_OS_FREE_SAFETY_BYTES + bundle.compressedBytes) {
+        if (freeBytes < MIN_OS_FREE_SAFETY_BYTES + preBundle.compressedBytes) {
             return Result.failure(
                 IllegalStateException("Espacio físico insuficiente en el dispositivo (${CompressionUtil.formatBytes(freeBytes)} libres). Libera almacenamiento del teléfono.")
             )
         }
 
         val allExisting = knowledgeDao.getAllArticlesOnce()
-        // STRICT RULE: Never touch uploaded personal user files ("Archivo Local") during deduplication!
-        val candidateMatch = findSimilarEncyclopediaArticle(
-            title = synthesized.title,
-            tags = synthesized.tags,
-            existing = allExisting.filterNot { it.sourceLabel.startsWith(FILE_SOURCE_PREFIX) }
-        )
-
-        val now = System.currentTimeMillis()
-        if (candidateMatch != null) {
-            val prevBody = CompressionUtil.decompress(candidateMatch.compressedPayloadBase64)
-            val mergedBody = if (CompressionUtil.normalizeText(prevBody).contains(CompressionUtil.normalizeText(synthesized.summary))) {
-                prevBody
-            } else {
-                "$prevBody\n\nActualización ($sourceLabel):\n${synthesized.body}".trim()
-            }
-            val mergedBundle = CompressionUtil.compress(mergedBody)
-            val mergedTags = (candidateMatch.tagsCsv.split(",") + synthesized.tags)
-                .map { it.trim().lowercase() }
-                .filter { it.isNotBlank() }
-                .distinct()
-                .take(10)
-            knowledgeDao.update(
-                candidateMatch.copy(
-                    summary = synthesized.summary.ifBlank { candidateMatch.summary },
-                    compressedPayloadBase64 = mergedBundle.base64Data,
-                    searchTokens = CompressionUtil.buildIndexString(
-                        candidateMatch.title,
-                        synthesized.summary,
-                        mergedBody,
-                        mergedTags
-                    ),
-                    tagsCsv = mergedTags.joinToString(","),
-                    sourceLabel = sourceLabel,
-                    originalBytes = mergedBundle.originalBytes,
-                    compressedBytes = mergedBundle.compressedBytes,
-                    compressionRatioPercent = mergedBundle.ratioPercent,
-                    createdAtMs = now
-                )
-            )
-            return Result.success(
-                UpsertResult(
-                    title = candidateMatch.title,
-                    merged = true,
-                    originalBytes = mergedBundle.originalBytes,
-                    compressedBytes = mergedBundle.compressedBytes,
-                    ratioPercent = mergedBundle.ratioPercent
-                )
-            )
-        }
-
-        knowledgeDao.insert(
-            KnowledgeArticleEntity(
+        val outcome = KnowledgeEvolutionEngine.evolve(
+            incoming = KnowledgeEvolutionEngine.EvolutionCandidateInput(
                 title = synthesized.title,
-                category = synthesized.category.name,
+                category = synthesized.category,
                 summary = synthesized.summary,
-                compressedPayloadBase64 = bundle.base64Data,
-                searchTokens = CompressionUtil.buildIndexString(
-                    synthesized.title,
-                    synthesized.summary,
-                    synthesized.body,
-                    synthesized.tags
-                ),
-                tagsCsv = synthesized.tags.joinToString(","),
+                body = synthesized.body,
+                keywords = synthesized.tags,
+                sourceType = sourceType,
                 sourceLabel = sourceLabel,
                 sourceUrl = sourceUrl,
-                originalBytes = bundle.originalBytes,
-                compressedBytes = bundle.compressedBytes,
-                compressionRatioPercent = bundle.ratioPercent,
-                createdAtMs = now,
-                isSeed = false
-            )
+                confidenceScore = confidenceScore
+            ),
+            existingArticles = allExisting
         )
-        return Result.success(
-            UpsertResult(
-                title = synthesized.title,
-                merged = false,
-                originalBytes = bundle.originalBytes,
-                compressedBytes = bundle.compressedBytes,
-                ratioPercent = bundle.ratioPercent
-            )
+
+        if (outcome.merged) {
+            knowledgeDao.update(outcome.entity)
+        } else {
+            knowledgeDao.insert(outcome.entity)
+        }
+        val upsertResult = UpsertResult(
+            title = outcome.entity.title,
+            merged = outcome.merged,
+            originalBytes = outcome.originalBytes,
+            compressedBytes = outcome.compressedBytes,
+            ratioPercent = outcome.ratioPercent
         )
+        runCatching { onKnowledgeUpserted?.invoke(upsertResult) }
+        return Result.success(upsertResult)
     }
 
     /**
@@ -233,10 +186,13 @@ class KnowledgeHarvester(
                     )
                     continue
                 }
+                val isSourceUrl = cleanTarget.startsWith("http", true)
                 val upsert = upsertDeduplicated(
                     synthesized = synthesized,
                     sourceLabel = "Cosecha Online · ${synthesized.engineUsed}",
-                    sourceUrl = if (cleanTarget.startsWith("http", true)) cleanTarget else "harvest://${CompressionUtil.normalizeText(cleanTarget).replace(" ", "-")}"
+                    sourceUrl = if (isSourceUrl) cleanTarget else "harvest://${CompressionUtil.normalizeText(cleanTarget).replace(" ", "-")}",
+                    sourceType = if (isSourceUrl) KnowledgeSourceType.URL else KnowledgeSourceType.GEMINI_ONLINE,
+                    confidenceScore = if (isSourceUrl) 0.90f else 0.87f
                 )
                 upsert.onSuccess { res ->
                     if (res.merged) merged++ else added++
@@ -264,12 +220,13 @@ class KnowledgeHarvester(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val diag = GeminiErrorDiagnostics.format(e)
                 connectorsManager.logAudit(
                     service = "KnowledgeHarvester",
                     operation = AuditOperation.KNOWLEDGE,
                     decision = AuditDecision.BLOCKED,
                     reason = "Subtema fallido",
-                    detail = "$subtopic: ${e.localizedMessage ?: "Error"}"
+                    detail = "$subtopic: $diag"
                 )
             }
         }

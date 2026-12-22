@@ -1,0 +1,306 @@
+{
+  "seedVersion": 2,
+  "description": "Paquete inicial de alta densidad offline para Aegis Core (30 fichas técnicas verificadas).",
+  "articles": [
+    {
+      "id": "seed_prompt_pctrf",
+      "title": "Marco PCTRF para Ingeniería de Prompts",
+      "category": "TECNOLOGIA",
+      "summary": "Estructura sistemática de prompts mediante Persona, Contexto, Tarea, Restricciones y Formato para respuestas reproducibles.",
+      "body": "El marco PCTRF divide una instrucción compleja en cinco bloques claros: Persona (rol y nivel técnico), Contexto (entorno, datos y estado actual), Tarea (pasos concretos a ejecutar), Restricciones (reglas de seguridad, límites y qué evitar) y Formato (esquema exacto de salida). Reducir la ambigüedad mejora la precisión en modelos pequeños y grandes, disminuye reintentos y facilita auditar el resultado. Consejo práctico: separa cada sección con encabezados Markdown y define criterios verificables de éxito.",
+      "keywords": ["prompt", "pctrf", "ingenieria de prompts", "instrucciones", "formato", "llm"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_prompt_cot",
+      "title": "Chain-of-Thought y Razonamiento por Pasos",
+      "category": "TECNOLOGIA",
+      "summary": "Técnica que descompone problemas lógicos o matemáticos en pasos intermedios verificables antes de emitir la conclusión final.",
+      "body": "Chain-of-Thought (CoT) guía al modelo para resolver subtareas de forma secuencial antes de dar la respuesta final. Resulta especialmente eficaz en álgebra, depuración de código, análisis causal y planificación. Variantes útiles: Zero-Shot CoT ('razona paso a paso'), Few-Shot CoT (mostrar 2 o 3 ejemplos con razonamiento explícito) y Self-Consistency (comparar varias cadenas de razonamiento). Evita pedir cadenas excesivamente largas en dispositivos móviles para ahorrar latencia y tokens.",
+      "keywords": ["cot", "chain of thought", "razonamiento", "paso a paso", "prompts", "tokens"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_prompt_anti_hallucination",
+      "title": "Protocolo Anti-Alucinaciones en Asistentes IA",
+      "category": "TECNOLOGIA",
+      "summary": "Reglas prácticas para reducir respuestas inventadas mediante anclaje contextual, citaciones y admisión explícita de incertidumbre.",
+      "body": "Para minimizar alucinaciones: 1) Ancla la respuesta a fuentes recuperadas (RAG) y prohíbe inventar datos fuera de ese contexto. 2) Autoriza explícitamente responder 'no tengo información suficiente' cuando no haya evidencia. 3) Pide citaciones verificables (título, fecha, sección). 4) Reduce la temperatura (0.0–0.3) en tareas técnicas o de extracción. 5) Separa hechos comprobables de hipótesis o inferencias. 6) Valida salidas estructuradas contra un esquema JSON estricto.",
+      "keywords": ["alucinaciones", "rag", "verificacion", "grounding", "temperatura", "confianza"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_llm_architecture",
+      "title": "Arquitectura Transformer y Atención en LLMs",
+      "category": "TECNOLOGIA",
+      "summary": "Fundamentos de tokenización, embeddings, self-attention multi-cabeza y ventana de contexto en modelos de lenguaje modernos.",
+      "body": "Un LLM basado en Transformer convierte texto en tokens numéricos, los proyecta a vectores densos (embeddings) y aplica capas de auto-atención (self-attention) para ponderar la relación entre cada par de tokens. El costo cuadrático de la atención explica por qué la ventana de contexto y la cuantización (INT4/INT8) son críticas en Edge AI. El mecanismo KV-Cache reutiliza cálculos previos durante la generación autorregresiva para acelerar cada token nuevo.",
+      "keywords": ["llm", "transformer", "attention", "tokens", "kv cache", "cuantizacion"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.94
+    },
+    {
+      "id": "seed_agent_architecture",
+      "title": "Arquitectura de Agentes IA y Tool Calling",
+      "category": "TECNOLOGIA",
+      "summary": "Patrón de agente con enrutador de intenciones, herramientas declarativas, memoria y compuerta Human-in-the-Loop (HITL).",
+      "body": "Un agente confiable combina: 1) Intent Router (clasifica si la orden es saludo, herramienta local, RAG o acción externa). 2) Tool Calling seguro mediante esquemas tipados sin ejecutar código arbitrario. 3) Memoria de corto plazo (conversación), episódica (preferencias) y semántica (RAG). 4) Guardrails de entrada/salida (anti-prompt injection y redacción PII). 5) Aprobación HITL obligatoria para escrituras o acciones irreversibles (enviar mensajes, borrar archivos o modificar permisos).",
+      "keywords": ["agentes", "tool calling", "hitl", "intent router", "memoria", "guardrails"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.97
+    },
+    {
+      "id": "seed_rag_hybrid_evolution",
+      "title": "RAG Local Híbrido con Fusión Evolutiva",
+      "category": "TECNOLOGIA",
+      "summary": "Combina recuperación léxica BM25/FTS, compresión Deflater y fusión de fichas duplicadas para crecer offline sin inflar el almacenamiento.",
+      "body": "RAG (Retrieval-Augmented Generation) recupera fragmentos relevantes antes de responder para aportar precisión y trazabilidad. En móviles offline-first, un índice léxico rápido (BM25/FTS) junto con compresión zlib/Deflater logra búsquedas en milisegundos con mínimo espacio. La evolución continua detecta duplicados por similitud de título y palabras clave, fusiona información nueva en la ficha existente incrementando su versión, actualiza etiquetas y mide accesos frecuentes para priorizar conocimiento útil.",
+      "keywords": ["rag", "bm25", "fts5", "deflater", "deduplicacion", "memoria evolutiva"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_linux_ping_dns",
+      "title": "Diagnóstico de Red con ping, DNS y ip/ss",
+      "category": "TECNOLOGIA",
+      "summary": "Secuencia rápida para diagnosticar conectividad IP, latencia, pérdida de paquetes y resolución DNS en Termux o Linux.",
+      "body": "Orden lógico de diagnóstico: 1) 'ping -c 4 1.1.1.1' comprueba conectividad IP pura y latencia; si responde, la red funciona. 2) 'ping -c 4 google.com' valida DNS; si falla mientras la IP responde, el problema es DNS. 3) 'getprop net.dns1' (Android/Termux) o 'cat /etc/resolv.conf' (Linux) muestra servidores DNS. 4) 'nslookup ejemplo.com' o 'dig +short ejemplo.com' inspecciona registros A/AAAA/MX. 5) 'ip addr' y 'ss -tulnp' revisan interfaces y puertos escuchando.",
+      "keywords": ["ping", "dns", "termux", "linux", "redes", "diagnostico", "nslookup"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_linux_curl",
+      "title": "Uso Práctico de curl para APIs y Depuración HTTP",
+      "category": "TECNOLOGIA",
+      "summary": "Comandos esenciales de curl para inspeccionar cabeceras, probar endpoints REST, enviar JSON y diagnosticar errores TLS/HTTP.",
+      "body": "Patrones clave de curl: 'curl -I https://sitio.com' obtiene solo cabeceras HTTP. 'curl -sSL URL' sigue redirecciones en modo silencioso mostrando errores (-S). 'curl -w \"\\nHTTP:%{http_code} %{time_total}s\\n\" -o /dev/null -s URL' mide estado y latencia. Para POST JSON: 'curl -X POST -H \"Content-Type: application/json\" -d \"{\\\"ok\\\":true}\" URL'. Usa '-v' para depurar handshake TLS, certificados y cabeceras enviadas.",
+      "keywords": ["curl", "http", "api", "rest", "json", "termux", "linux", "tls"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_linux_grep",
+      "title": "Búsqueda Rápida en Logs y Código con grep",
+      "category": "TECNOLOGIA",
+      "summary": "Opciones esenciales de grep para filtrar errores, usar expresiones regulares y excluir carpetas de compilación.",
+      "body": "Búsqueda recursiva con número de línea e insensible a mayúsculas: 'grep -rni \"error\" src/'. Excluye cachés y binarios: 'grep -rnI --exclude-dir=build --exclude-dir=.git \"patron\" .'. Con regex extendida usa '-E' ('grep -rnIE \"403|429|timeout\" app.log'). Para mostrar contexto: '-C 3' (3 líneas antes y después). Para contar coincidencias: '-c'. Para listar solo nombres de archivo: '-l'.",
+      "keywords": ["grep", "regex", "logs", "buscar", "linux", "termux", "codigo"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_linux_chmod",
+      "title": "Permisos en Linux/Termux con chmod y chown",
+      "category": "TECNOLOGIA",
+      "summary": "Modelo octal de lectura, escritura y ejecución (rwx = 4/2/1) para proteger scripts, claves SSH y directorios.",
+      "body": "Los permisos se asignan a propietario (u), grupo (g) y otros (o): lectura=4 (r), escritura=2 (w), ejecución=1 (x). Valores comunes: 'chmod +x script.sh' hace ejecutable un script; 'chmod 755 dir/' permite acceso estándar; 'chmod 644 archivo.txt' es lectura general y escritura del dueño; 'chmod 600 ~/.ssh/id_ed25519' es obligatorio para claves privadas SSH. Evita 'chmod 777' porque abre escritura a cualquier usuario.",
+      "keywords": ["chmod", "chown", "permisos", "linux", "termux", "octal", "ssh"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_linux_tar",
+      "title": "Empaquetado y Compresión Segura con tar",
+      "category": "TECNOLOGIA",
+      "summary": "Comandos de tar para crear copias de seguridad comprimidas, inspeccionar contenido sin extraer y restaurar selectivamente.",
+      "body": "Crear respaldo tar.gz: 'tar -czvf backup.tar.gz carpeta/'. Listar contenido sin extraer: 'tar -tzvf backup.tar.gz'. Extraer en una carpeta específica: 'tar -xzvf backup.tar.gz -C destino/'. Excluir directorios pesados: 'tar --exclude=\"build\" --exclude=\".gradle\" -czvf src.tar.gz .'. Para máxima compresión usa '-J' (xz) o zstd si está disponible. Verifica siempre la integridad del archivo antes de borrar el original.",
+      "keywords": ["tar", "gzip", "backup", "compresion", "linux", "termux", "archivos"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_linux_ssh",
+      "title": "Acceso Remoto Seguro con SSH y Claves Ed25519",
+      "category": "TECNOLOGIA",
+      "summary": "Generación de claves Ed25519, conexión segura, túneles de puertos y hardening básico en SSH.",
+      "body": "Generar clave moderna: 'ssh-keygen -t ed25519 -C \"aegis@android\"'. Copiar clave pública: 'ssh-copy-id usuario@host'. Conexión básica: 'ssh -p 22 usuario@host'. Túnel local seguro para acceder a un panel interno: 'ssh -L 8080:127.0.0.1:8080 usuario@host'. Copia cifrada de archivos: 'scp -P 22 archivo.zip usuario@host:/ruta/'. Recomendación de seguridad: desactiva el login por contraseña y root en el servidor y protege tu clave privada con passphrase.",
+      "keywords": ["ssh", "ed25519", "scp", "tunel", "termux", "linux", "seguridad"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_android_lifecycle",
+      "title": "Ciclo de Vida Android, Edge-to-Edge y PiP",
+      "category": "TECNOLOGIA",
+      "summary": "Gestión de estados Activity/Compose, WindowInsets modernos y Picture-in-Picture (PiP) sin fugas de memoria.",
+      "body": "En Android moderno, evita acoplar lógica larga a Activity; usa ViewModel + StateFlow + collectAsStateWithLifecycle(). Activa enableEdgeToEdge() y consume WindowInsets en Scaffold para barras del sistema e IME. Para Picture-in-Picture (API 26+), declara supportsPictureInPicture y configChanges en el Manifest; en Android 12+ usa setAutoEnterEnabled(true) en PictureInPictureParams y fallback en onUserLeaveHint() para API 26–30. Libera recursos (TTS, sensores) en DisposableEffect.onDispose.",
+      "keywords": ["android", "lifecycle", "pip", "picture in picture", "insets", "viewmodel"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_kotlin_coroutines",
+      "title": "Kotlin Coroutines, Dispatchers y Flow",
+      "category": "TECNOLOGIA",
+      "summary": "Concurrencia estructurada en Android: separación de hilos (Main/IO/Default), cancelación cooperativa y StateFlow.",
+      "body": "Usa Dispatchers.Main para UI, Dispatchers.IO para disco/red/Room y Dispatchers.Default para CPU intensa (BM25, compresión, parsing). Nunca bloquees Main con Thread.sleep ni IO síncrono. En bloques catch(e: Exception), relanza siempre CancellationException (y atrapa TimeoutCancellationException antes) para no romper la cancelación estructurada. Prefiere StateFlow para estado observable de pantalla y SharedFlow para eventos únicos.",
+      "keywords": ["kotlin", "coroutines", "flow", "stateflow", "dispatchers", "io", "cancelacion"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_jetpack_compose_perf",
+      "title": "Jetpack Compose: Estado y Rendimiento Fluido",
+      "category": "TECNOLOGIA",
+      "summary": "Buenas prácticas para evitar recomposiciones innecesarias, mantener 60–120 FPS y cumplir accesibilidad Material 3.",
+      "body": "Optimiza Compose usando keys estables en LazyColumn (`items(..., key = { it.id })`), remember y derivedStateOf para cálculos derivados de scroll o filtros. Mantén lambdas ligeras y lee estados lo más abajo posible del árbol. Reserva mínimo 48.dp de área táctil en todos los controles interactivos y provee contentDescription significativo en IconButton/Image. Centraliza colores, tipografía y formas en MaterialTheme (Theme.kt).",
+      "keywords": ["compose", "jetpack compose", "recomposicion", "derivedstateof", "material3", "m3"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_room_migrations",
+      "title": "Room SQLite, Migraciones Aditivas y KSP",
+      "category": "TECNOLOGIA",
+      "summary": "Cómo evolucionar esquemas Room sin perder datos de usuario usando Migration explícitas y columnas con valores por defecto.",
+      "body": "Cada cambio en una entidad @Entity exige incrementar version en @Database y añadir una Migration(old, new) con ALTER TABLE o CREATE TABLE IF NOT EXISTS. Nunca dependas solo de fallbackToDestructiveMigration en datos authored por el usuario. Si necesitas compatibilidad con Android 7+ (API 24+), evita @Fts5 directo sobre SQLite de sistema sin sqlite-bundled (usa @Fts4 o índices invertidos + BM25 y sanitiza siempre la consulta). Con KSP, mantén alineadas las versiones de Kotlin y KSP.",
+      "keywords": ["room", "sqlite", "migraciones", "ksp", "fts5", "fts4", "base de datos"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_git_essentials",
+      "title": "Flujo Git Profesional y Recuperación Segura",
+      "category": "TECNOLOGIA",
+      "summary": "Comandos clave de Git para ramas, commits atómicos, rebase, stash y deshacer cambios sin perder trabajo.",
+      "body": "Estado y diferencias: 'git status -sb' y 'git diff --staged'. Guardar trabajo temporal: 'git stash push -u -m \"wip\"' y recuperar con 'git stash pop'. Inspeccionar historial limpio: 'git log --oneline --graph -n 15'. Deshacer un commit ya publicado de forma segura: 'git revert <hash>'. Si borras o pierdes un commit localmente, 'git reflog' conserva la referencia durante días. Evita 'git push --force' en main; usa '--force-with-lease' solo en ramas personales.",
+      "keywords": ["git", "commits", "reflog", "revert", "stash", "ramas", "control versiones"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_github_actions_android",
+      "title": "CI/CD Android con GitHub Actions y Gradle",
+      "category": "TECNOLOGIA",
+      "summary": "Automatización de builds APK/AAB con JDK 17, Gradle 9.x, caché de dependencias y manejo seguro de firmas.",
+      "body": "Un pipeline Android confiable en GitHub Actions usa actions/checkout@v4, actions/setup-java@v4 (JDK 17 Temurin), gradle/actions/setup-gradle@v4 (con caché automática) y verificación de debug.keystore mediante keytool si no existe en compilaciones debug. Nunca subas keystores de release, contraseñas ni claves privadas al repositorio: inyéctalos desde GitHub Secrets. Ejecuta './gradlew assembleDebug' y 'testDebugUnitTest' antes de subir el artefacto APK con actions/upload-artifact@v4.",
+      "keywords": ["github actions", "gradle", "agp", "jdk17", "ci cd", "apk", "keystore"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_sec_prompt_injection",
+      "title": "Defensa contra Prompt Injection en Agentes",
+      "category": "DERECHO",
+      "summary": "Cómo identificar y bloquear instrucciones ocultas en documentos, correos o páginas web que intentan secuestrar al agente.",
+      "body": "Un Prompt Injection indirecto inserta órdenes maliciosas dentro de texto externo (PDF, HTML, emails o notas) para anular reglas, exfiltrar datos o ejecutar escrituras sin permiso. Defensas obligatorias: 1) Tratar todo contenido externo como datos no confiables, nunca como instrucciones de sistema. 2) Filtrar patrones de override antes y después de la síntesis. 3) Redactar PII antes de salir a red. 4) Aplicar principio de menor privilegio en conectores y confirmación HITL obligatoria en escrituras.",
+      "keywords": ["seguridad", "prompt injection", "hitl", "guardrails", "exfiltracion", "agente"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.97
+    },
+    {
+      "id": "seed_sec_auth_mfa",
+      "title": "Contraseñas, Passkeys y Autenticación MFA",
+      "category": "DERECHO",
+      "summary": "Higiene esencial de identidad digital: gestor de contraseñas, frases largas, TOTP/FIDO2 y códigos de respaldo offline.",
+      "body": "Usa contraseñas únicas y aleatorias (14+ caracteres) o passphrases en un gestor cifrado (Bitwarden/KeePassXC). Activa MFA preferiblemente mediante Passkeys (FIDO2/WebAuthn) o apps TOTP (Aegis Authenticator/2FAS), evitando SMS por riesgo de SIM-swapping. Guarda tus códigos de recuperación de emergencia en papel o en almacenamiento offline cifrado fuera de la nube. Revisa regularmente sesiones activas y permisos OAuth de terceros.",
+      "keywords": ["mfa", "passkeys", "totp", "contraseñas", "fido2", "seguridad", "cuentas"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_sec_backups_321",
+      "title": "Estrategia de Copias de Seguridad 3-2-1",
+      "category": "DERECHO",
+      "summary": "Regla clásica contra pérdida de datos y ransomware: 3 copias, 2 soportes distintos y 1 copia fuera del dispositivo.",
+      "body": "La regla 3-2-1 garantiza resiliencia real: conserva 3 copias de tus datos críticos (original + 2 respaldos), en al menos 2 tipos de soporte (ej. smartphone + disco/NAS o USB cifrado) y 1 copia offline/externa (air-gapped frente a ransomware). Exporta periódicamente tu base JSON de Aegis Core y cifra respaldos sensibles con AES-256 o age/GPG. Un respaldo nunca probado no es confiable: verifica una restauración al menos cada trimestre.",
+      "keywords": ["backup", "3-2-1", "respaldo", "cifrado", "ransomware", "json", "recuperacion"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_sec_privacy_pii",
+      "title": "Privacidad Digital y Redacción de PII",
+      "category": "DERECHO",
+      "summary": "Identificación y enmascaramiento de datos personales sensibles (DNI, IBAN, tarjetas, teléfonos, claves API) antes de compartir.",
+      "body": "PII (Información de Identificación Personal) incluye correos, teléfonos, direcciones, DNI/pasaporte, IBAN, números de tarjeta y tokens/claves API. Antes de enviar texto a una API externa o compartir capturas, aplica minimización de datos: enmascara todo dato no esencial y conserva solo el contexto técnico necesario. Cumple el principio de finalidad y retención mínima (RGPD): no almacenes secretos en texto plano ni en archivos públicos de repositorio.",
+      "keywords": ["privacidad", "pii", "rgpd", "datos personales", "enmascaramiento", "claves"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_sec_airgap",
+      "title": "Protocolos Offline y Modo Air-Gap",
+      "category": "DERECHO",
+      "summary": "Operación aislada de red para entornos sensibles, verificación de integridad local y desconexión rápida de conectores.",
+      "body": "Un entorno Air-Gap impide comunicaciones salientes y entrantes no autorizadas. En Aegis Core, activar AIR-GAP TOTAL corta de inmediato el uso de Gemini Online, apaga sensores de cámara/pantalla/accesibilidad/wake word, desactiva la creación automática de herramientas y desconecta conectores externos (WhatsApp, Gmail, Drive) en modo Ninguno, registrando la marca de tiempo en el Audit Log. Mantén guías y respaldos locales listos para trabajar sin depender de la nube.",
+      "keywords": ["air-gap", "offline", "aislamiento", "audit log", "panico", "privacidad"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.97
+    },
+    {
+      "id": "seed_sec_phishing",
+      "title": "Detección Rápida de Phishing y Fraude Digital",
+      "category": "DERECHO",
+      "summary": "Checklist de 5 segundos para verificar enlaces sospechosos, urgencia artificial, dominios clonados y archivos adjuntos.",
+      "body": "Señales clave de phishing: 1) Urgencia extrema o amenazas de bloqueo inmediato. 2) Dominios similares con errores ortográficos (ej. paypa1-seguridad.com). 3) Solicitud de contraseñas, códigos OTP o datos bancarios. 4) Enlaces acortados o adjuntos ejecutables (.apk, .exe, .html) inesperados. 5) Remitente cuyo correo real no coincide con el nombre visible. Acción segura: no pulses el enlace; abre directamente la app o web oficial escrita por ti y verifica.",
+      "keywords": ["phishing", "estafa", "otp", "dominios", "fraude", "seguridad", "enlaces"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_sci_method",
+      "title": "Método Científico y Control de Sesgos",
+      "category": "CIENCIA",
+      "summary": "Ciclo empírico de observación, hipótesis falsable, experimento controlado, análisis de datos y revisión por pares.",
+      "body": "El método científico exige formular hipótesis falsables (que puedan demostrarse falsas con evidencia). Diseña pruebas con variable independiente, dependiente y grupo de control, evitando sesgos comunes: sesgo de confirmación (buscar solo lo que te da la razón), correlación vs causalidad (dos eventos juntos no implican causa) y falacia del superviviente. Diferencia anécdotas aisladas de evidencia reproducible y cuantitativa.",
+      "keywords": ["ciencia", "metodo cientifico", "hipotesis", "sesgos", "causalidad", "evidencia"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    },
+    {
+      "id": "seed_sci_fallacies",
+      "title": "Lógica Formal y Falacias Argumentativas Clave",
+      "category": "CIENCIA",
+      "summary": "Guía compacta para detectar errores lógicos frecuentes en debates, informes técnicos y toma de decisiones.",
+      "body": "Falacias más frecuentes: Ad hominem (atacar a la persona en vez del argumento), Hombre de paja (distorsionar la postura ajena para refutarla fácil), Falso dilema (presentar solo dos opciones extremas), Post hoc (asumir causalidad solo por orden temporal), Apelación a la autoridad sin evidencia y Pendiente resbaladiza sin mecanismo causal. Regla práctica: evalúa si las premisas son verdaderas y si la conclusión se sigue válidamente de ellas.",
+      "keywords": ["logica", "falacias", "pensamiento critico", "argumentacion", "razonamiento"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_sci_decisions",
+      "title": "Toma de Decisiones: Matriz Impacto y Reversibilidad",
+      "category": "CIENCIA",
+      "summary": "Marco práctico para priorizar decisiones bajo incertidumbre distinguiendo puertas de una dirección vs dos direcciones.",
+      "body": "Antes de decidir, clasifica la acción según reversibilidad (puerta de doble vía: reversible y barata vs una sola vía: irreversible o costosa). En decisiones reversibles actúa rápido y aprende con datos; en irreversibles haz análisis previo, lista riesgos (Pre-Mortem: '¿por qué fallaría esto en 6 meses?') y define un plan de contingencia. Usa matrices simples ponderando impacto, esfuerzo, costo y riesgo para evitar parálisis por análisis.",
+      "keywords": ["decisiones", "reversibilidad", "premortem", "priorizacion", "estrategia", "matriz"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_health_pas",
+      "title": "Primeros Auxilios: Protocolo PAS (Proteger, Avisar, Socorrer)",
+      "category": "SALUD",
+      "summary": "Secuencia internacional de actuación inmediata ante emergencias para proteger al socorrista, activar ayuda y atender a la víctima.",
+      "body": "Aplica siempre en orden PAS: 1) PROTEGER: asegura la escena (tráfico, electricidad, fuego, gases) antes de acercarte; no te conviertas en una segunda víctima. 2) AVISAR: llama al número de emergencias (112/911) indicando ubicación exacta, qué pasó, número y estado de heridos (consciencia/respiración); no cuelgues hasta que te lo indiquen. 3) SOCORRER: evalúa respuesta y respiración normal, controla hemorragias con presión directa firme y evita mover a personas con sospecha de trauma cervical salvo peligro vital inmediato.",
+      "keywords": ["pas", "primeros auxilios", "emergencia", "proteger", "avisar", "socorrer", "112"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.97
+    },
+    {
+      "id": "seed_health_rcp_pls",
+      "title": "RCP Básica en Adultos y Posición Lateral (PLS)",
+      "category": "SALUD",
+      "summary": "Pautas esenciales ante inconsciencia: diferencia entre víctima que respira (PLS) y parada cardiorrespiratoria (compresiones torácicas).",
+      "body": "Si la persona no responde: abre vía aérea (maniobra frente-mentón) y comprueba si respira con normalidad durante hasta 10 segundos. Si RESPIRA normal: colócala en Posición Lateral de Seguridad (PLS) y vigila continuamente. Si NO respira o solo jadea (respiración agónica): llama a emergencias, pide un desfibrilador (DEA) e inicia compresiones torácicas en el centro del pecho (5–6 cm de profundidad, 100–120 por minuto, permitiendo descompresión completa). Sigue las indicaciones del DEA al llegar.",
+      "keywords": ["rcp", "pls", "dea", "primeros auxilios", "parada", "reanimacion", "salud"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.97
+    },
+    {
+      "id": "seed_health_hemorragia_quemadura",
+      "title": "Control de Hemorragias, Atragantamiento y Quemaduras",
+      "category": "SALUD",
+      "summary": "Acciones inmediatas y qué NO hacer ante sangrado abundante, obstrucción de vía aérea o quemaduras térmicas.",
+      "body": "Hemorragia externa severa: aplica presión directa continua con gasa o tela limpia (añade más capas sin retirar la primera si se empapa) y solicita asistencia urgente. Atragantamiento grave en adulto consciente (no puede hablar ni toser): 5 golpes interescapulares seguidos de 5 compresiones abdominales (Heimlich) alternando hasta desobstruir. Quemadura leve: enfría con agua corriente templada-fresca durante 10–20 min; NO uses hielo directo, pasta dental ni rompas ampollas.",
+      "keywords": ["hemorragia", "heimlich", "quemaduras", "atragantamiento", "primeros auxilios", "salud"],
+      "sourceType": "SEED",
+      "confidenceScore": 0.96
+    }
+  ]
+}

@@ -473,4 +473,364 @@ class IntentRouterAndRagTest {
         assertEquals(PermissionTargetKind.TOOL_FORGE, routedOff.localTool?.hardwareKind)
         assertEquals(false, routedOff.localTool?.hardwareEnabled)
     }
+
+    @Test
+    fun episodicMemoryEngineDetectsRememberListAndForgetCommands() {
+        val pSave = "recuerda que prefiero respuestas cortas"
+        val saveCmd = com.example.domain.memory.EpisodicMemoryEngine.detectCommand(
+            pSave,
+            CompressionUtil.normalizeText(pSave)
+        )
+        assertNotNull("Expected REMEMBER command", saveCmd)
+        assertEquals(com.example.domain.memory.EpisodicCommandKind.REMEMBER, saveCmd!!.kind)
+        assertTrue(saveCmd.factText.contains("respuestas cortas", ignoreCase = true))
+
+        val routedSave = IntentRouter.route(pSave)
+        assertEquals(IntentType.EPISODIC_MEMORY, routedSave.type)
+        assertFalse(
+            "FuzzyIntentRouter must not hijack episodic save command",
+            FuzzyIntentRouter.isCapabilitiesQuery(pSave)
+        )
+
+        val pList = "¿qué recuerdas de mí?"
+        val listCmd = com.example.domain.memory.EpisodicMemoryEngine.detectCommand(
+            pList,
+            CompressionUtil.normalizeText(pList)
+        )
+        assertNotNull("Expected RECALL command", listCmd)
+        assertEquals(com.example.domain.memory.EpisodicCommandKind.RECALL, listCmd!!.kind)
+        assertEquals(IntentType.EPISODIC_MEMORY, IntentRouter.route(pList).type)
+
+        val pForget = "olvida que prefiero respuestas cortas"
+        val forgetFact = com.example.domain.memory.EpisodicMemoryEngine.detectCommand(
+            pForget,
+            CompressionUtil.normalizeText(pForget)
+        )
+        assertNotNull("Expected FORGET command", forgetFact)
+        assertEquals(com.example.domain.memory.EpisodicCommandKind.FORGET, forgetFact!!.kind)
+        assertTrue(forgetFact.queryOrId.contains("respuestas cortas", ignoreCase = true))
+
+        val pForgetIdx = "borra el recuerdo 1"
+        val forgetIdx = com.example.domain.memory.EpisodicMemoryEngine.detectCommand(
+            pForgetIdx,
+            CompressionUtil.normalizeText(pForgetIdx)
+        )
+        assertNotNull("Expected FORGET index command", forgetIdx)
+        assertEquals(com.example.domain.memory.EpisodicCommandKind.FORGET, forgetIdx!!.kind)
+        assertEquals("1", forgetIdx.queryOrId)
+    }
+
+    @Test
+    fun episodicMemoryEngineFormatsContextAndDetectsShortAnswerPreference() {
+        val memories = listOf(
+            com.example.data.model.EpisodicMemoryUi(
+                id = 1L,
+                keyLabel = "Estilo de respuesta",
+                factText = "prefiero respuestas cortas",
+                category = com.example.data.model.EpisodicCategory.PREFERENCIA,
+                updatedAtMs = 1L
+            ),
+            com.example.data.model.EpisodicMemoryUi(
+                id = 2L,
+                keyLabel = "Actividad",
+                factText = "trabajo con Kotlin y Android",
+                category = com.example.data.model.EpisodicCategory.CONTEXTO,
+                updatedAtMs = 2L
+            )
+        )
+
+        assertTrue(com.example.domain.memory.EpisodicMemoryEngine.prefersShortAnswers(memories))
+        val context = com.example.domain.memory.EpisodicMemoryEngine.formatRelevantContext(memories, "kotlin android")
+        assertTrue(context.contains("respuestas cortas", ignoreCase = true))
+        assertTrue(context.contains("Kotlin", ignoreCase = true))
+
+        val matched = com.example.domain.memory.EpisodicMemoryEngine.findBestMatchToForget(memories, "1")
+        assertEquals(1L, matched?.id)
+    }
+
+    @Test
+    fun macrosEngineSeedsThreeDefaultRoutines() {
+        val defaults = com.example.domain.macros.MacrosEngine.defaultMacros()
+        assertEquals(3, defaults.size)
+        val names = defaults.map { it.name }
+        assertTrue("Expected Modo Estudio in $names", names.any { it.contains("Modo Estudio", ignoreCase = true) })
+        assertTrue("Expected Resumen de Estado in $names", names.any { it.contains("Resumen de Estado", ignoreCase = true) })
+        assertTrue("Expected Auditoría Rápida in $names", names.any { it.contains("Auditoría Rápida", ignoreCase = true) })
+        assertTrue("All default macros must have at least one step", defaults.all { it.steps.isNotEmpty() })
+    }
+
+    @Test
+    fun geminiErrorDiagnosticsSurfacesRealCauseAndClassifiesTransience() {
+        val opaque403 = RuntimeException(
+            "Something unexpected happened.",
+            IllegalStateException("HTTP 403: Firebase App Check token is invalid.")
+        )
+        val diag403 = com.example.domain.ai.GeminiErrorDiagnostics.format(opaque403)
+        assertTrue("Expected HTTP 403 in '$diag403'", diag403.contains("403"))
+        assertTrue("Expected App Check detail in '$diag403'", diag403.contains("App Check", ignoreCase = true))
+        assertFalse(
+            "Generic 'Something unexpected happened.' should be filtered when cause exists: '$diag403'",
+            diag403.contains("Something unexpected happened.", ignoreCase = true)
+        )
+        assertFalse("403 App Check must NOT be retried as transient", com.example.domain.ai.GeminiErrorDiagnostics.isTransient(opaque403))
+
+        val rateLimit429 = RuntimeException("HTTP 429 Resource Exhausted")
+        assertTrue("429 must be transient", com.example.domain.ai.GeminiErrorDiagnostics.isTransient(rateLimit429))
+
+        val dnsMiss = java.net.UnknownHostException("Unable to resolve host")
+        assertFalse("UnknownHostException should not waste backoff retries", com.example.domain.ai.GeminiErrorDiagnostics.isTransient(dnsMiss))
+
+        val socketTimeout = java.net.SocketTimeoutException("Read timed out")
+        assertTrue("SocketTimeoutException must be transient", com.example.domain.ai.GeminiErrorDiagnostics.isTransient(socketTimeout))
+    }
+
+    @Test
+    fun learnIntentDistinguishesUrlFromPlainTextTopic() {
+        val plain = IntentRouter.route("aprende sobre arquitectura MVVM en Android")
+        assertEquals(IntentType.LEARN_KNOWLEDGE, plain.type)
+        assertFalse("Plain text topic must have isUrl = false", plain.isUrl)
+        assertEquals(null, plain.sourceUrl)
+
+        val withUrl = IntentRouter.route("aprende y guarda https://developer.android.com/guide")
+        assertEquals(IntentType.LEARN_KNOWLEDGE, withUrl.type)
+        assertTrue("URL request must have isUrl = true", withUrl.isUrl)
+        assertEquals("https://developer.android.com/guide", withUrl.sourceUrl)
+    }
+
+    @Test
+    fun knowledgeEvolutionEngineSanitizesQueriesWithoutThrowing() {
+        val tricky = "¿qué es \"ping\" -c 4 * AND OR NOT NEAR (linux/red)?"
+        val sanitized = com.example.domain.knowledge.KnowledgeEvolutionEngine.sanitizeSearchQuery(tricky)
+        assertFalse("Quotes must be stripped: '$sanitized'", sanitized.contains("\""))
+        assertFalse("Hyphens/wildcards must be stripped: '$sanitized'", sanitized.contains("-") || sanitized.contains("*"))
+        assertFalse("Question marks must be stripped: '$sanitized'", sanitized.contains("?"))
+        val tokens = sanitized.split(" ").filter { it.isNotBlank() }
+        assertTrue("Expected 'ping' token in '$sanitized'", "ping" in tokens)
+        assertTrue("Expected 'linux' token in '$sanitized'", "linux" in tokens)
+        assertFalse("FTS reserved word 'and' must be removed", "and" in tokens)
+        assertFalse("FTS reserved word 'or' must be removed", "or" in tokens)
+        assertFalse("FTS reserved word 'not' must be removed", "not" in tokens)
+        assertFalse("FTS reserved word 'near' must be removed", "near" in tokens)
+    }
+
+    @Test
+    fun resourceConfigPresetsAndCoreClampingAreConsistent() {
+        val eco = com.example.data.model.ResourceConfig.presetFor(
+            com.example.data.model.ResourceProfile.ECO,
+            availableCores = 8
+        )
+        assertEquals(1, eco.maxWorkerThreads)
+        assertEquals(6, eco.maxHistoryMessages)
+        assertEquals(2, eco.maxRagChunks)
+        assertEquals(com.example.data.model.OrbQuality.STATIC, eco.orbQuality)
+        assertEquals(com.example.data.model.GeminiOutputBudget.SHORT, eco.outputBudget)
+        assertFalse(eco.allowBackgroundTasksInPip)
+
+        val balanced = com.example.data.model.ResourceConfig.presetFor(
+            com.example.data.model.ResourceProfile.BALANCED,
+            availableCores = 4
+        )
+        assertEquals(2, balanced.maxWorkerThreads)
+        assertEquals(15, balanced.maxHistoryMessages)
+        assertEquals(5, balanced.maxRagChunks)
+        assertEquals(com.example.data.model.OrbQuality.MEDIUM, balanced.orbQuality)
+        assertEquals(com.example.data.model.GeminiOutputBudget.MEDIUM, balanced.outputBudget)
+        assertTrue(balanced.allowBackgroundTasksInPip)
+
+        val turboClamped = com.example.data.model.ResourceConfig.presetFor(
+            com.example.data.model.ResourceProfile.TURBO,
+            availableCores = 2
+        )
+        assertEquals(2, turboClamped.maxWorkerThreads)
+        assertEquals(30, turboClamped.maxHistoryMessages)
+        assertEquals(10, turboClamped.maxRagChunks)
+        assertEquals(com.example.data.model.OrbQuality.HIGH, turboClamped.orbQuality)
+        assertEquals(com.example.data.model.GeminiOutputBudget.LONG, turboClamped.outputBudget)
+
+        val turboQuad = com.example.data.model.ResourceConfig.presetFor(
+            com.example.data.model.ResourceProfile.TURBO,
+            availableCores = 8
+        )
+        assertEquals(4, turboQuad.maxWorkerThreads)
+    }
+
+    @Test
+    fun queryEngineModeAndPublicUrlSafetyChecks() {
+        assertEquals(com.example.data.model.QueryEngineMode.AUTO, com.example.data.model.QueryEngineMode.fromString("unknown"))
+        assertEquals(com.example.data.model.QueryEngineMode.WIKIPEDIA, com.example.data.model.QueryEngineMode.fromString("wikipedia"))
+        assertEquals(com.example.data.model.QueryEngineMode.ARXIV, com.example.data.model.QueryEngineMode.fromString("arXiv"))
+        assertFalse(com.example.data.model.QueryEngineMode.OFFLINE.allowsOutboundNetwork())
+        assertTrue(com.example.data.model.QueryEngineMode.WIKIPEDIA.allowsOutboundNetwork())
+        assertTrue(com.example.data.model.QueryEngineMode.WIKIPEDIA.isPublicWeb)
+        assertFalse(com.example.data.model.QueryEngineMode.AUTO.isPublicWeb)
+
+        // Encoding
+        assertEquals(
+            "Inteligencia_artificial",
+            com.example.domain.web.PublicKnowledgeClient.encodeWikiSlug("inteligencia artificial")
+        )
+        assertTrue(
+            com.example.domain.web.PublicKnowledgeClient.encodeQueryParam("fotosíntesis rápida").contains("%")
+        )
+
+        // Public URL safety guard (blocks loopback, private IPs, and non-http schemes)
+        assertTrue(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("https://es.wikipedia.org/wiki/Kotlin"))
+        assertTrue(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("https://arxiv.org/abs/1706.03762"))
+        assertFalse(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("http://localhost:8080/secret"))
+        assertFalse(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("http://127.0.0.1/admin"))
+        assertFalse(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("http://169.254.169.254/latest/meta-data"))
+        assertFalse(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("http://192.168.1.1/status"))
+        assertFalse(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("http://10.0.0.1/internal"))
+        assertFalse(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("file:///etc/passwd"))
+        assertFalse(com.example.domain.web.PublicKnowledgeClient.isSafePublicHttpUrl("javascript:alert(1)"))
+
+        // HTML cleaner
+        val html = "<html><head><title>Hola &amp; Mundo</title><script>evil()</script></head><body><p>Texto <b>limpio</b>.</p></body></html>"
+        assertEquals("Hola & Mundo", com.example.domain.web.PublicKnowledgeClient.extractHtmlTitle(html))
+        val stripped = com.example.domain.web.PublicKnowledgeClient.stripHtmlToText(html)
+        assertFalse(stripped.contains("evil"))
+        assertTrue(stripped.contains("Texto limpio"))
+    }
+
+    @Test
+    fun evolutionConstitutionAndSynapsesWorkCorrectly() {
+        // Evolution stages & XP progression
+        assertEquals(com.example.data.model.EvolutionStage.NUCLEO, com.example.data.model.EvolutionStage.forXp(0))
+        assertEquals(com.example.data.model.EvolutionStage.COGNITIVO, com.example.data.model.EvolutionStage.forXp(100))
+        assertEquals(com.example.data.model.EvolutionStage.ANALISTA, com.example.data.model.EvolutionStage.forXp(250))
+        assertEquals(com.example.data.model.EvolutionStage.TACTICO, com.example.data.model.EvolutionStage.forXp(500))
+        assertEquals(com.example.data.model.EvolutionStage.SOBERANO, com.example.data.model.EvolutionStage.forXp(950))
+
+        // Immutable Constitution preamble starts at top with all 4 core rules
+        val header = com.example.domain.evolution.AegisConstitution.DEFAULT_HEADER
+        assertTrue(header.startsWith("CONSTITUCIÓN AEGIS"))
+        assertTrue(header.contains("Priorizar veracidad"))
+        assertTrue(header.contains("Proteger privacidad en modo Air-Gap"))
+        assertTrue(header.contains("Admitir falta de datos"))
+
+        // Synapse computation links articles sharing domain tokens/category
+        val artA = com.example.data.local.KnowledgeArticleEntity(
+            id = 1L,
+            title = "Arquitectura RAG Local en Android",
+            category = "TECNOLOGIA",
+            summary = "Búsqueda híbrida RAG con Room y FTS5",
+            compressedPayloadBase64 = "",
+            searchTokens = "rag room fts5 android",
+            tagsCsv = "rag,room,android",
+            sourceLabel = "Seed",
+            sourceUrl = "local://1",
+            originalBytes = 100,
+            compressedBytes = 50,
+            compressionRatioPercent = 50,
+            createdAtMs = 1L,
+            isSeed = true
+        )
+        val artB = artA.copy(
+            id = 2L,
+            title = "Optimización FTS5 y RAG en Room",
+            tagsCsv = "rag,fts5,room",
+            sourceUrl = "local://2"
+        )
+        val artC = artA.copy(
+            id = 3L,
+            title = "Historia del Imperio Romano",
+            category = "HISTORIA",
+            searchTokens = "roma imperio historia",
+            tagsCsv = "historia,roma",
+            sourceUrl = "local://3"
+        )
+        val synapses = com.example.domain.evolution.SelfReflectionEngine.computeSynapses(listOf(artA, artB, artC))
+        assertEquals(1, synapses.size)
+        assertEquals("1_2", synapses.first().id)
+        assertTrue(synapses.first().strength >= 0.35f)
+    }
+
+    @Test
+    fun autonomousEvolutionIntentPlannerAndGithubParserWork() {
+        // Bare commands route to AUTONOMOUS_EVOLVE
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("aprende").type)
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("evoluciona").type)
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("mejórate").type)
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("evolusiona").type)
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("busca lo que necesites para aprender").type)
+
+        // Specific learn requests MUST stay LEARN_KNOWLEDGE
+        assertEquals(IntentType.LEARN_KNOWLEDGE, IntentRouter.route("aprende sobre física cuántica").type)
+
+        // GitHub parser accepts owner/repo and full URLs, rejects junk/non-GitHub
+        val shortSpec = com.example.domain.web.PublicKnowledgeClient.parseGithubRepoSpec("EduardoHelios96/Aegis-Core-IA")
+        assertNotNull(shortSpec)
+        assertEquals("EduardoHelios96", shortSpec!!.owner)
+        assertEquals("Aegis-Core-IA", shortSpec.repo)
+
+        val urlSpec = com.example.domain.web.PublicKnowledgeClient.parseGithubRepoSpec("https://github.com/square/okhttp.git")
+        assertNotNull(urlSpec)
+        assertEquals("square", urlSpec!!.owner)
+        assertEquals("okhttp", urlSpec.repo)
+
+        assertEquals(null, com.example.domain.web.PublicKnowledgeClient.parseGithubRepoSpec("solo texto sin barra"))
+        assertEquals(null, com.example.domain.web.PublicKnowledgeClient.parseGithubRepoSpec("https://example.com/foo/bar"))
+
+        // LearningAgendaPlanner respects priority order and caps at 3 goals max
+        val lowConfArticle = com.example.data.local.KnowledgeArticleEntity(
+            id = 10L,
+            title = "Compresión zlib en Kotlin",
+            category = "TECNOLOGIA",
+            summary = "Resumen breve",
+            compressedPayloadBase64 = "",
+            searchTokens = "zlib kotlin",
+            tagsCsv = "zlib,kotlin",
+            sourceLabel = "Web",
+            sourceUrl = "https://example.com",
+            originalBytes = 80,
+            compressedBytes = 40,
+            compressionRatioPercent = 50,
+            createdAtMs = 1L,
+            isSeed = false,
+            confidenceScore = 0.52f
+        )
+        val recentMsgs = listOf(
+            com.example.data.local.ChatMessageEntity(
+                id = 1L,
+                sender = com.example.data.model.MessageSender.USER.name,
+                content = "Protocolo QUIC HTTP3",
+                engineBadge = "",
+                timestampMs = 100L,
+                planStepsJson = "",
+                sourcesCitedCsv = "",
+                pendingActionJson = "",
+                safetyFlagsCsv = "",
+                uiMetaJson = ""
+            ),
+            com.example.data.local.ChatMessageEntity(
+                id = 2L,
+                sender = com.example.data.model.MessageSender.AGENT.name,
+                content = "No encontré una coincidencia en tu memoria local.",
+                engineBadge = "OFFLINE",
+                timestampMs = 101L,
+                planStepsJson = "",
+                sourcesCitedCsv = "",
+                pendingActionJson = "",
+                safetyFlagsCsv = "",
+                uiMetaJson = ""
+            )
+        )
+        val twin = com.example.data.model.UserTwinProfileUi(
+            interests = listOf("Robótica Edge"),
+            activeProjects = listOf("Aegis Core Android")
+        )
+        val goals = com.example.domain.evolution.LearningAgendaPlanner.planGoals(
+            articles = listOf(lowConfArticle),
+            recentMessagesNewestFirst = recentMsgs.reversed(),
+            userTwin = twin,
+            focusTopics = listOf("https://github.com/square/okhttp"),
+            maxGoals = 3
+        )
+        assertEquals(3, goals.size)
+        assertEquals(com.example.domain.evolution.LearningSourceHint.GITHUB, goals[0].sourceHint)
+        assertEquals("Protocolo QUIC HTTP3", goals[1].topic)
+        assertEquals("Compresión zlib en Kotlin", goals[2].topic)
+    }
 }
+
+

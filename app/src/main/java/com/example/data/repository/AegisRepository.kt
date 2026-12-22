@@ -6,11 +6,16 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import com.example.data.local.AegisDatabase
+import com.example.data.local.BackgroundLearningConfig
+import com.example.data.local.BackgroundLearningPrefs
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.CustomToolEntity
+import com.example.data.local.EpisodicMemoryEntity
 import com.example.data.local.InfiniteBrainStore
 import com.example.data.local.KnowledgeArticleEntity
 import com.example.data.local.LocalNoteEntity
+import com.example.data.local.MacroEntity
+import com.example.data.local.PendingSyncTaskEntity
 import com.example.data.local.PreferencesManager
 import com.example.data.local.SeedKnowledge
 import com.example.data.model.AttachedFileSummary
@@ -25,36 +30,76 @@ import com.example.data.model.ConnectorStateUi
 import com.example.data.model.ConnectorType
 import com.example.data.model.CustomToolDefinition
 import com.example.data.model.DeviceDiagnostics
+import com.example.data.model.EpisodicCategory
+import com.example.data.model.EpisodicMemoryUi
 import com.example.data.model.ExecutionMode
 import com.example.data.model.HarvestProgressSummary
 import com.example.data.model.InlineActionType
 import com.example.data.model.KnowledgeArticleUi
 import com.example.data.model.KnowledgeCategory
+import com.example.data.model.KnowledgeSourceType
 import com.example.data.model.KnowledgeStats
 import com.example.data.model.LearnedCardSummary
 import com.example.data.model.LocalUtilityCardSummary
+import com.example.data.model.MacroActionType
+import com.example.data.model.MacroDefinitionUi
 import com.example.data.model.MessageSender
 import com.example.data.model.PendingCustomToolProposal
 import com.example.data.model.PendingPermissionChange
+import com.example.data.model.PendingSyncTaskUi
 import com.example.data.model.PendingWriteAction
 import com.example.data.model.PermissionMode
 import com.example.data.model.PermissionTargetKind
 import com.example.data.model.PlanStep
 import com.example.data.model.PlanStepStatus
+import com.example.data.model.QueryEngineMode
+import com.example.data.model.RagTelemetry
+import com.example.data.model.SyncTaskKind
 import com.example.domain.agent.AgentOrchestrator
+import com.example.domain.agent.AgentResponseEnvelope
 import com.example.domain.agent.ModeCommand
 import com.example.domain.ai.GeminiEngine
+import com.example.domain.ai.GeminiErrorDiagnostics
 import com.example.domain.ai.SynthesizedKnowledge
 import com.example.domain.connectors.ConnectorsManager
 import com.example.domain.device.DeviceControlBridge
 import com.example.domain.files.FileReaderEngine
 import com.example.domain.knowledge.CompressionUtil
+import com.example.domain.knowledge.KnowledgeEvolutionEngine
 import com.example.domain.knowledge.KnowledgeHarvester
+import com.example.domain.knowledge.KnowledgeSeeder
+import com.example.domain.macros.MacrosEngine
+import com.example.domain.memory.EpisodicCommandKind
+import com.example.domain.memory.EpisodicCommandRequest
+import com.example.domain.memory.EpisodicMemoryEngine
+import com.example.domain.perf.ResourceGovernor
 import com.example.domain.security.SafetyEngine
+import com.example.domain.tools.LocalToolKind
+import com.example.domain.tools.LocalToolRequest
 import com.example.domain.tools.LocalToolsCoordinator
 import com.example.domain.tools.ToolForgeEngine
+import com.example.data.model.ConstitutionRuleUi
+import com.example.data.model.EvolutionProposalUi
+import com.example.data.model.EvolutionStateUi
+import com.example.data.model.KnowledgeSynapseUi
+import com.example.data.model.LevelUpEvent
+import com.example.data.model.ReflectionReportUi
+import com.example.data.model.UserTwinProfileUi
+import com.example.data.model.XpEvent
+import com.example.domain.evolution.AegisConstitution
+import com.example.domain.evolution.AutonomousEvolutionRunner
+import com.example.domain.evolution.BackgroundEvolutionScheduler
+import com.example.domain.evolution.EvolutionEngine
+import com.example.domain.evolution.LearningAgendaPlanner
+import com.example.domain.evolution.SelfReflectionEngine
+import com.example.domain.evolution.UserTwinManager
+import com.example.domain.web.PublicKnowledgeClient
+import com.example.domain.web.WebKnowledgeResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -84,21 +129,72 @@ class AegisRepository(private val context: Context) {
         knowledgeDao = knowledgeDao,
         customToolDao = customToolDao,
         localNoteDao = localNoteDao,
-        auditLogDao = auditLogDao
+        auditLogDao = auditLogDao,
+        episodicMemoryDao = db.episodicMemoryDao(),
+        pendingSyncDao = db.pendingSyncDao(),
+        macroDao = db.macroDao()
     )
 
     val prefs = PreferencesManager(context)
+    val backgroundLearningPrefs = BackgroundLearningPrefs(context)
+    val resourceGovernor = ResourceGovernor(context)
     val safetyEngine = SafetyEngine()
-    val geminiEngine = GeminiEngine()
+    val publicKnowledgeClient = PublicKnowledgeClient(
+        resourceGovernor = resourceGovernor,
+        safetyEngine = safetyEngine,
+        isOutboundBlocked = {
+            prefs.airGappedMode.value || prefs.queryEngineMode.value == QueryEngineMode.OFFLINE
+        }
+    )
+    private val _levelUpEvents = MutableSharedFlow<LevelUpEvent>(extraBufferCapacity = 8)
+    val levelUpEvents: SharedFlow<LevelUpEvent> = _levelUpEvents.asSharedFlow()
+
+    @Volatile
+    private var cachedConstitutionHeader: String = AegisConstitution.DEFAULT_HEADER
+
+    val evolutionEngine = EvolutionEngine(
+        evolutionDao = db.evolutionDao(),
+        resourceGovernor = resourceGovernor
+    )
+    val userTwinManager = UserTwinManager(
+        userTwinDao = db.userTwinDao(),
+        resourceGovernor = resourceGovernor
+    )
+    val aegisConstitution = AegisConstitution(
+        constitutionDao = db.constitutionDao(),
+        resourceGovernor = resourceGovernor
+    )
+
+    val geminiEngine = GeminiEngine().also { engine ->
+        engine.setConstitutionHeaderProvider { cachedConstitutionHeader }
+    }
+    val selfReflectionEngine = SelfReflectionEngine(
+        knowledgeDao = knowledgeDao,
+        synapseDao = db.synapseDao(),
+        proposalDao = db.evolutionProposalDao(),
+        userTwinManager = userTwinManager,
+        geminiEngine = geminiEngine,
+        constitution = aegisConstitution,
+        resourceGovernor = resourceGovernor
+    )
     val connectorsManager = ConnectorsManager(connectorDao, auditLogDao, safetyEngine)
     val deviceControlBridge = DeviceControlBridge(connectorsManager)
     val fileReaderEngine = FileReaderEngine(context, safetyEngine)
+    val knowledgeSeeder = KnowledgeSeeder(
+        context = context,
+        knowledgeDao = knowledgeDao,
+        prefs = prefs
+    )
     val knowledgeHarvester = KnowledgeHarvester(
         knowledgeDao = knowledgeDao,
         geminiEngine = geminiEngine,
         safetyEngine = safetyEngine,
         connectorsManager = connectorsManager,
-        deviceFreeBytesProvider = { infiniteBrainStore.getRealDeviceStorageTelemetry().freeDeviceBytes }
+        deviceFreeBytesProvider = { infiniteBrainStore.getRealDeviceStorageTelemetry().freeDeviceBytes },
+        onKnowledgeUpserted = { res ->
+            val event = if (res.merged) XpEvent.KNOWLEDGE_MERGED else XpEvent.KNOWLEDGE_CREATED
+            awardXp(event, res.title)
+        }
     )
     val localToolsCoordinator = LocalToolsCoordinator(
         localNoteDao = localNoteDao,
@@ -108,6 +204,62 @@ class AegisRepository(private val context: Context) {
         customToolsCountProvider = { infiniteBrainStore.getAllCustomToolsOnce().size }
     )
     private val agentOrchestrator = AgentOrchestrator(safetyEngine, connectorsManager, geminiEngine, deviceControlBridge)
+
+    val evolutionStateFlow: Flow<EvolutionStateUi> = evolutionEngine.stateFlow
+    val backgroundLearningConfigFlow: Flow<BackgroundLearningConfig> = backgroundLearningPrefs.config
+    val userTwinFlow: Flow<UserTwinProfileUi> = userTwinManager.profileFlow
+    val constitutionRulesFlow: Flow<List<ConstitutionRuleUi>> = aegisConstitution.rulesFlow
+    val proposalsFlow: Flow<List<EvolutionProposalUi>> = selfReflectionEngine.proposalsFlow
+    val lastReflectionReportFlow: Flow<ReflectionReportUi?> = selfReflectionEngine.lastReport
+    val synapsesFlow: Flow<List<KnowledgeSynapseUi>> = combine(
+        selfReflectionEngine.synapsesFlow,
+        knowledgeDao.observeAllArticles()
+    ) { synapses, articles ->
+        val titleMap = articles.associate { it.id to it.title }
+        synapses.flatMap { syn ->
+            val titleA = titleMap[syn.sourceArticleId]
+            val titleB = titleMap[syn.targetArticleId]
+            buildList {
+                if (titleB != null) {
+                    add(
+                        KnowledgeSynapseUi(
+                            id = syn.id,
+                            sourceArticleId = syn.sourceArticleId,
+                            targetArticleId = syn.targetArticleId,
+                            targetTitle = titleB,
+                            strength = syn.strength,
+                            reasonLabel = syn.reasonLabel,
+                            updatedAtMs = syn.updatedAtMs
+                        )
+                    )
+                }
+                if (titleA != null) {
+                    add(
+                        KnowledgeSynapseUi(
+                            id = "${syn.id}_rev",
+                            sourceArticleId = syn.targetArticleId,
+                            targetArticleId = syn.sourceArticleId,
+                            targetTitle = titleA,
+                            strength = syn.strength,
+                            reasonLabel = syn.reasonLabel,
+                            updatedAtMs = syn.updatedAtMs
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun awardXp(event: XpEvent, detail: String = "") {
+        val levelUp = evolutionEngine.recordEvent(event, detail)
+        if (levelUp != null) {
+            _levelUpEvents.tryEmit(levelUp)
+        }
+    }
+
+    private suspend fun refreshConstitutionHeaderCache() {
+        cachedConstitutionHeader = aegisConstitution.getActiveHeaderText()
+    }
 
     val articlesFlow: Flow<List<KnowledgeArticleUi>> = infiniteBrainStore.observeKnowledgeEntries().map { rows ->
         rows.map { it.toUi() }
@@ -122,7 +274,42 @@ class AegisRepository(private val context: Context) {
         }
     }
 
-    val knowledgeStatsFlow: Flow<KnowledgeStats> = combine(articlesFlow, customToolsFlow) { list, tools ->
+    val episodicMemoriesFlow: Flow<List<EpisodicMemoryUi>> = infiniteBrainStore.observeEpisodicMemories().map { rows ->
+        rows.map {
+            EpisodicMemoryUi(
+                id = it.id,
+                keyLabel = it.keyLabel,
+                factText = it.factText,
+                category = EpisodicCategory.fromString(it.category),
+                updatedAtMs = it.updatedAtMs
+            )
+        }
+    }
+
+    val pendingSyncTasksFlow: Flow<List<PendingSyncTaskUi>> = infiniteBrainStore.observePendingSyncTasks().map { rows ->
+        rows.map {
+            PendingSyncTaskUi(
+                id = it.id,
+                prompt = it.prompt,
+                kind = SyncTaskKind.fromString(it.kind),
+                contextText = it.contextText,
+                status = it.status,
+                createdAtMs = it.createdAtMs,
+                resultSummary = it.resultSummary
+            )
+        }
+    }
+
+    val macrosFlow: Flow<List<MacroDefinitionUi>> = infiniteBrainStore.observeMacros().map { rows ->
+        rows.map(MacrosEngine::toUi)
+    }
+
+    val knowledgeStatsFlow: Flow<KnowledgeStats> = combine(
+        articlesFlow,
+        customToolsFlow,
+        episodicMemoriesFlow,
+        pendingSyncTasksFlow
+    ) { list, tools, memories, syncTasks ->
         val orig = list.sumOf { it.originalBytes.toLong() }
         val comp = list.sumOf { it.compressedBytes.toLong() }
         val avg = if (orig > 0L) (((orig - comp).toDouble() / orig.toDouble()) * 100.0).toInt().coerceIn(0, 95) else 0
@@ -134,7 +321,12 @@ class AegisRepository(private val context: Context) {
             averageRatioPercent = avg,
             seedCount = list.count { it.isSeed },
             learnedCount = list.count { !it.isSeed },
+            categoryCount = list.map { it.category }.distinct().size,
+            seedVersion = prefs.seedKnowledgeVersion.value.coerceAtLeast(2),
+            evolvedCount = list.count { it.version > 1 || it.accessCount > 0 },
             customToolsCount = tools.size,
+            episodicCount = memories.size,
+            pendingSyncCount = syncTasks.count { it.status == "PENDING" },
             deviceFreeBytes = storage.freeDeviceBytes,
             deviceTotalBytes = storage.totalDeviceBytes,
             dbFileBytes = storage.dbFileBytes,
@@ -192,7 +384,9 @@ class AegisRepository(private val context: Context) {
         return when (command) {
             ModeCommand.ENABLE_AIR_GAPPED -> {
                 prefs.setAirGappedMode(true)
-                true to "Modo **Air-Gapped** activado. Todo tráfico online queda bloqueado."
+                backgroundLearningPrefs.forceDisableForAirGap()
+                BackgroundEvolutionScheduler.cancelAll(context)
+                true to "Modo **Air-Gapped** activado. Todo tráfico online y el trabajo en segundo plano quedan bloqueados."
             }
             ModeCommand.DISABLE_AIR_GAPPED -> {
                 prefs.setAirGappedMode(false)
@@ -203,6 +397,9 @@ class AegisRepository(private val context: Context) {
                     false to "No puedo activar el modo Online mientras **Air-Gapped** esté encendido en Seguridad."
                 } else {
                     prefs.setPreferOnlineGemini(true)
+                    if (prefs.queryEngineMode.value == QueryEngineMode.OFFLINE) {
+                        prefs.setQueryEngineMode(QueryEngineMode.AUTO)
+                    }
                     if (isNetworkAvailable()) {
                         true to "Listo, modo **ONLINE · GEMINI** activado."
                     } else {
@@ -211,16 +408,25 @@ class AegisRepository(private val context: Context) {
                 }
             }
             ModeCommand.ENABLE_OFFLINE -> {
-                prefs.setPreferOnlineGemini(false)
+                prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
                 true to "Listo, volvimos a **OFFLINE LOCAL**."
             }
         }
     }
 
-    suspend fun initializeIfNeeded() = withContext(Dispatchers.IO) {
-        // Additive seed sync: upgrades existing 18-doc installs to 66+ docs WITHOUT deleting notes, files, or learned entries!
+    suspend fun initializeIfNeeded() = withContext(resourceGovernor.ioDispatcher()) {
+        // Additive seed sync: upgrades existing installs with 66 Kotlin seeds + 30 JSON asset seeds (v2)
+        // WITHOUT deleting or overwriting user notes, files, or evolved entries!
         seedKnowledgeInternal()
+        knowledgeSeeder.seedFromAssetsIfNeeded()
         connectorsManager.ensureSeeded()
+        if (infiniteBrainStore.countMacros() == 0) {
+            infiniteBrainStore.insertAllMacros(MacrosEngine.defaultMacros().map(MacrosEngine::toEntity))
+        }
+        evolutionEngine.ensureInitialized()
+        userTwinManager.ensureInitialized()
+        aegisConstitution.ensureSeeded()
+        refreshConstitutionHeaderCache()
         if (chatDao.count() == 0) {
             insertWelcomeMessage()
         }
@@ -251,7 +457,12 @@ class AegisRepository(private val context: Context) {
                 compressedBytes = bundle.compressedBytes,
                 compressionRatioPercent = bundle.ratioPercent,
                 createdAtMs = now - (idx * 10_000L),
-                isSeed = true
+                isSeed = true,
+                sourceType = KnowledgeSourceType.SEED.name,
+                confidenceScore = 0.92f,
+                accessCount = 0,
+                version = 1,
+                updatedAtMs = now
             )
         }
         knowledgeDao.insertAll(entities)
@@ -303,11 +514,14 @@ class AegisRepository(private val context: Context) {
     }
 
     suspend fun searchOffline(query: String, allOverride: List<KnowledgeArticleEntity>? = null): List<KnowledgeArticleUi> =
-        withContext(Dispatchers.IO) {
+        withContext(resourceGovernor.ioDispatcher()) {
             val all = allOverride ?: knowledgeDao.getAllArticlesOnce()
             if (query.isBlank()) return@withContext all.map { it.toUi() }
 
-            val queryTokens = CompressionUtil.tokenize(query).distinct()
+            val sanitizedQuery = KnowledgeEvolutionEngine.sanitizeSearchQuery(query)
+            if (sanitizedQuery.isBlank()) return@withContext emptyList()
+
+            val queryTokens = CompressionUtil.tokenize(sanitizedQuery).distinct()
             if (queryTokens.isEmpty()) return@withContext emptyList()
 
             val dfCache = queryTokens.associateWith { qt ->
@@ -317,9 +531,9 @@ class AegisRepository(private val context: Context) {
                 }
             }
 
-            all.map { entity ->
+            val ranked = all.map { entity ->
                 val score = CompressionUtil.scoreBm25(
-                    query = query,
+                    query = sanitizedQuery,
                     title = entity.title,
                     tagsCsv = entity.tagsCsv,
                     indexTokens = entity.searchTokens,
@@ -330,12 +544,17 @@ class AegisRepository(private val context: Context) {
                 entity.toUi(relevanceScore = score)
             }.filter { it.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD }
                 .sortedByDescending { it.relevanceScore }
+
+            if (allOverride == null && ranked.isNotEmpty() && ranked.first().id > 0L) {
+                runCatching { knowledgeDao.incrementAccessCount(ranked.first().id) }
+            }
+            ranked
         }
 
     suspend fun sendAgentPrompt(
         rawText: String,
         onModeMayHaveChanged: () -> Unit = {}
-    ): Pair<String, Boolean> = withContext(Dispatchers.IO) {
+    ): Pair<String, Boolean> = withContext(resourceGovernor.ioDispatcher()) {
         val now = System.currentTimeMillis()
         chatDao.insert(
             ChatMessageEntity(
@@ -351,6 +570,14 @@ class AegisRepository(private val context: Context) {
             )
         )
 
+        val resCfg = resourceGovernor.effectiveConfig.value
+        val pauseBg = resourceGovernor.shouldPauseBackgroundTasks()
+        val capturedArticleIds = mutableListOf<Long>()
+
+        // Refresh constitution cache & observe User Twin locally on IO
+        refreshConstitutionHeaderCache()
+        userTwinManager.observeUserPrompt(rawText)
+
         val response = agentOrchestrator.processUserGoal(
             rawInput = rawText.trim(),
             strictShield = prefs.strictPromptShield.value,
@@ -364,7 +591,15 @@ class AegisRepository(private val context: Context) {
                 onModeMayHaveChanged()
                 res
             },
-            searchOfflineKnowledge = { q -> searchOffline(q) },
+            searchOfflineKnowledge = { q ->
+                val found = searchOffline(q)
+                found.take(3).forEach { art ->
+                    if (art.id > 0L && art.id !in capturedArticleIds) {
+                        capturedArticleIds.add(art.id)
+                    }
+                }
+                found
+            },
             learnFromSource = { topic ->
                 learnFromSource(topic, null).map { lr ->
                     LearnedCardSummary(
@@ -378,7 +613,14 @@ class AegisRepository(private val context: Context) {
                 }
             },
             harvestTopicLive = { topic -> harvestTopicIntoLiveChatMessage(topic) },
-            synthesizeCustomTool = { reqText -> runCatching { geminiEngine.synthesizeCustomTool(reqText) } },
+            synthesizeCustomTool = { reqText ->
+                runCatching {
+                    geminiEngine.synthesizeCustomTool(
+                        requestText = reqText,
+                        maxOutputTokens = resCfg.outputBudget.maxOutputTokens
+                    )
+                }
+            },
             findCustomToolByQuery = { q ->
                 val saved = infiniteBrainStore.getAllCustomToolsOnce()
                     .mapNotNull { ToolForgeEngine.fromJson(it.definitionJson)?.copy(usageCount = it.usageCount, createdAtMs = it.createdAtMs) }
@@ -386,7 +628,28 @@ class AegisRepository(private val context: Context) {
             },
             autoCacheAnswer = { query, answer, engineLabel -> autoCacheOnlineAnswer(query, answer, engineLabel) },
             buildCapabilitiesSnapshot = { localToolsCoordinator.buildCapabilitiesSnapshot() },
-            executeLocalTool = { toolReq -> localToolsCoordinator.execute(toolReq) }
+            executeLocalTool = { toolReq -> localToolsCoordinator.execute(toolReq) },
+            getEpisodicMemories = {
+                val twin = userTwinManager.getProfileOnce()
+                val twinItem = EpisodicMemoryUi(
+                    id = -1L,
+                    keyLabel = "Perfil User Twin",
+                    factText = twin.formatForPrompt(),
+                    category = EpisodicCategory.PREFERENCIA,
+                    updatedAtMs = twin.updatedAtMs
+                )
+                listOf(twinItem) + getAllEpisodicUiOnce()
+            },
+            executeEpisodicCommand = { cmd -> executeEpisodicCommand(cmd) },
+            maxRagChunks = resCfg.maxRagChunks,
+            maxOutputTokens = resCfg.outputBudget.maxOutputTokens,
+            maxContextChars = resCfg.outputBudget.maxContextChars,
+            pauseBackgroundLearning = pauseBg,
+            queryEngineMode = if (prefs.airGappedMode.value) QueryEngineMode.OFFLINE else prefs.queryEngineMode.value,
+            hasNetworkConnection = isNetworkAvailable(),
+            publicKnowledgeClient = publicKnowledgeClient,
+            saveWebKnowledge = { webRes -> saveWebKnowledgeResult(webRes) },
+            runAutonomousEvolution = { handleAutonomousEvolutionFromChat() }
         )
 
         if (!response.alreadyInsertedInChat) {
@@ -412,12 +675,696 @@ class AegisRepository(private val context: Context) {
                         utilityCard = response.utilityCard,
                         pendingPermissionChange = response.pendingPermissionChange,
                         harvestProgress = response.harvestProgress,
-                        pendingToolProposal = response.pendingToolProposal
+                        pendingToolProposal = response.pendingToolProposal,
+                        ragTelemetry = response.ragTelemetry,
+                        userFeedback = 0,
+                        citedArticleIds = capturedArticleIds.toList()
                     )
                 )
             )
         }
+
+        // Award real XP based on execution path
+        if (!response.isSecurityBlocked && !response.compactSocial) {
+            val badgeUpper = response.engineBadge.uppercase()
+            val isOfflineSuccess = badgeUpper.contains("OFFLINE") || badgeUpper.contains("AIR-GAP") || badgeUpper.contains("LOCAL")
+            val isNoMatch = response.content.contains("No encontré una coincidencia", ignoreCase = true)
+            if (isOfflineSuccess && !isNoMatch) {
+                awardXp(XpEvent.OFFLINE_HIT, response.engineBadge.take(28))
+            } else if (badgeUpper.contains("ONLINE") || badgeUpper.contains("WEB ·") || badgeUpper.contains("GEMINI")) {
+                awardXp(XpEvent.ONLINE_ASSIST, response.engineBadge.take(28))
+            }
+        }
         response.content to response.openLiveModeRequested
+    }
+
+    // --- Evolutionary Companion, Feedback, User Twin, Constitution & Self-Reflection ---
+    suspend fun submitMessageFeedback(message: ChatMessageUi, feedback: Int) =
+        withContext(resourceGovernor.ioDispatcher()) {
+            val clamped = feedback.coerceIn(-1, 1)
+            val prev = message.userFeedback
+            if (clamped == prev) return@withContext
+
+            val updatedMeta = encodeUiMeta(
+                showBadge = message.showEngineBadge,
+                defaultPlanExpanded = message.defaultPlanExpanded,
+                compactSocial = message.compactSocial,
+                inlineAction = message.inlineAction,
+                learnedCard = message.learnedCard,
+                attachedFile = message.attachedFile,
+                secondaryActions = message.secondaryActions,
+                capabilitiesCard = message.capabilitiesCard,
+                utilityCard = message.utilityCard,
+                pendingPermissionChange = message.pendingPermissionChange,
+                harvestProgress = message.harvestProgress,
+                pendingToolProposal = message.pendingToolProposal,
+                ragTelemetry = message.ragTelemetry,
+                userFeedback = clamped,
+                citedArticleIds = message.citedArticleIds
+            )
+            chatDao.updateUiMetaJson(message.id, updatedMeta)
+
+            // Tune confidence of RAG articles cited in this reply
+            val delta = when {
+                clamped > 0 -> 0.05f
+                clamped < 0 -> -0.06f
+                else -> 0f
+            }
+            if (delta != 0f) {
+                message.citedArticleIds.forEach { artId ->
+                    val art = knowledgeDao.getById(artId) ?: return@forEach
+                    val nextConf = (art.confidenceScore + delta).coerceIn(0.25f, 1.0f)
+                    knowledgeDao.update(art.copy(confidenceScore = nextConf, updatedAtMs = System.currentTimeMillis()))
+                }
+            }
+
+            if (clamped > 0 && prev <= 0) {
+                userTwinManager.applyFeedbackSignal(positive = true, replyContent = message.content)
+                awardXp(XpEvent.POSITIVE_FEEDBACK)
+            } else if (clamped < 0 && prev >= 0) {
+                userTwinManager.applyFeedbackSignal(positive = false, replyContent = message.content)
+                awardXp(XpEvent.NEGATIVE_FEEDBACK)
+            }
+        }
+
+    suspend fun saveUserTwinProfile(profile: UserTwinProfileUi) =
+        withContext(resourceGovernor.ioDispatcher()) {
+            userTwinManager.saveProfile(profile)
+            connectorsManager.logAudit(
+                service = "User Twin",
+                operation = AuditOperation.KNOWLEDGE,
+                decision = AuditDecision.ALLOWED,
+                reason = "Perfil personal actualizado localmente",
+                detail = "${profile.stylePreference.label} · ${profile.tonePreference.label}"
+            )
+        }
+
+    suspend fun resetUserTwinProfile() = withContext(resourceGovernor.ioDispatcher()) {
+        userTwinManager.resetProfile()
+    }
+
+    suspend fun addConstitutionRule(text: String): Result<ConstitutionRuleUi> =
+        withContext(resourceGovernor.ioDispatcher()) {
+            val res = aegisConstitution.addCustomRule(text)
+            if (res.isSuccess) {
+                refreshConstitutionHeaderCache()
+                connectorsManager.logAudit(
+                    service = "Constitución Aegis",
+                    operation = AuditOperation.SECURITY,
+                    decision = AuditDecision.ALLOWED,
+                    reason = "Regla constitucional añadida",
+                    detail = text.take(80)
+                )
+            }
+            res
+        }
+
+    suspend fun updateConstitutionRule(rule: ConstitutionRuleUi, newText: String): Result<Unit> =
+        withContext(resourceGovernor.ioDispatcher()) {
+            val res = aegisConstitution.updateRule(rule, newText)
+            if (res.isSuccess) refreshConstitutionHeaderCache()
+            res
+        }
+
+    suspend fun toggleConstitutionRule(rule: ConstitutionRuleUi, enabled: Boolean) =
+        withContext(resourceGovernor.ioDispatcher()) {
+            aegisConstitution.toggleRule(rule, enabled)
+            refreshConstitutionHeaderCache()
+        }
+
+    suspend fun deleteCustomConstitutionRule(ruleId: String) =
+        withContext(resourceGovernor.ioDispatcher()) {
+            aegisConstitution.deleteCustomRule(ruleId)
+            refreshConstitutionHeaderCache()
+        }
+
+    suspend fun runMindConsolidation(recentMessages: List<ChatMessageUi>): ReflectionReportUi =
+        withContext(resourceGovernor.ioDispatcher()) {
+            refreshConstitutionHeaderCache()
+            val allowOnline = !prefs.airGappedMode.value &&
+                prefs.queryEngineMode.value != QueryEngineMode.OFFLINE &&
+                isNetworkAvailable() &&
+                (prefs.queryEngineMode.value == QueryEngineMode.AUTO || prefs.queryEngineMode.value == QueryEngineMode.GEMINI)
+            val report = selfReflectionEngine.runConsolidation(
+                recentMessages = recentMessages,
+                allowOnlineGemini = allowOnline
+            )
+            awardXp(XpEvent.REFLECTION_COMPLETED, "${report.synapsesCreated} sinapsis")
+            connectorsManager.logAudit(
+                service = "Auto-Reflexión",
+                operation = AuditOperation.KNOWLEDGE,
+                decision = AuditDecision.ALLOWED,
+                reason = "Consolidación completada (${report.modeLabel})",
+                detail = "${report.analyzedArticles} fichas · ${report.synapsesCreated} sinapsis · ${report.proposalsCreated} propuestas"
+            )
+            report
+        }
+
+    suspend fun approveEvolutionProposal(proposalId: String): Result<String> =
+        withContext(resourceGovernor.ioDispatcher()) {
+            val res = selfReflectionEngine.approveProposal(proposalId)
+            res.onSuccess { msg ->
+                connectorsManager.logAudit(
+                    service = "Evolución Controlada",
+                    operation = AuditOperation.SECURITY,
+                    decision = AuditDecision.ALLOWED,
+                    reason = "Propuesta aprobada por el usuario",
+                    detail = msg
+                )
+            }
+            res
+        }
+
+    suspend fun rejectEvolutionProposal(proposalId: String) =
+        withContext(resourceGovernor.ioDispatcher()) {
+            selfReflectionEngine.rejectProposal(proposalId)
+        }
+
+    suspend fun rollbackEvolutionProposal(proposalId: String): Result<String> =
+        withContext(resourceGovernor.ioDispatcher()) {
+            val res = selfReflectionEngine.rollbackProposal(proposalId)
+            res.onSuccess { msg ->
+                connectorsManager.logAudit(
+                    service = "Evolución Controlada",
+                    operation = AuditOperation.SECURITY,
+                    decision = AuditDecision.ALLOWED,
+                    reason = "Rollback aplicado por el usuario",
+                    detail = msg
+                )
+            }
+            res
+        }
+
+    // --- Two-Tier Episodic Memory ---
+    private suspend fun getAllEpisodicUiOnce(): List<EpisodicMemoryUi> {
+        return infiniteBrainStore.getAllEpisodicOnce().map {
+            EpisodicMemoryUi(
+                id = it.id,
+                keyLabel = it.keyLabel,
+                factText = it.factText,
+                category = EpisodicCategory.fromString(it.category),
+                updatedAtMs = it.updatedAtMs
+            )
+        }
+    }
+
+    suspend fun saveEpisodicMemory(
+        factText: String,
+        category: EpisodicCategory? = null,
+        keyLabel: String? = null
+    ): Long = withContext(Dispatchers.IO) {
+        val clean = factText.trim()
+        val resolvedCat = category ?: EpisodicMemoryEngine.classifyCategory(clean)
+        val resolvedKey = keyLabel?.trim().takeIf { !it.isNullOrBlank() } ?: EpisodicMemoryEngine.deriveKeyLabel(clean)
+        val id = infiniteBrainStore.insertEpisodic(
+            EpisodicMemoryEntity(
+                keyLabel = resolvedKey,
+                factText = clean,
+                category = resolvedCat.name,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+        connectorsManager.logAudit(
+            service = "Memoria Episódica",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Recuerdo guardado (${resolvedCat.displayName})",
+            detail = "$resolvedKey: ${clean.take(60)}"
+        )
+        id
+    }
+
+    suspend fun updateEpisodicMemory(memory: EpisodicMemoryUi) = withContext(Dispatchers.IO) {
+        infiniteBrainStore.updateEpisodic(
+            EpisodicMemoryEntity(
+                id = memory.id,
+                keyLabel = memory.keyLabel.trim().ifBlank { EpisodicMemoryEngine.deriveKeyLabel(memory.factText) },
+                factText = memory.factText.trim(),
+                category = memory.category.name,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+        connectorsManager.logAudit(
+            service = "Memoria Episódica",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Recuerdo actualizado",
+            detail = memory.keyLabel
+        )
+    }
+
+    suspend fun deleteEpisodicMemory(id: Long) = withContext(Dispatchers.IO) {
+        infiniteBrainStore.deleteEpisodic(id)
+        connectorsManager.logAudit(
+            service = "Memoria Episódica",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Recuerdo eliminado",
+            detail = "ID #$id"
+        )
+    }
+
+    private suspend fun executeEpisodicCommand(cmd: EpisodicCommandRequest): AgentResponseEnvelope {
+        return when (cmd.kind) {
+            EpisodicCommandKind.REMEMBER -> {
+                val safe = safetyEngine.evaluateInput(cmd.factText, strictShield = prefs.strictPromptShield.value, redactPii = prefs.piiRedactionEnabled.value)
+                if (!safe.isAllowed) {
+                    return AgentResponseEnvelope(
+                        content = "No guardé ese recuerdo por seguridad: ${safe.reason}",
+                        engineBadge = "Guardrail",
+                        isSecurityBlocked = true,
+                        compactSocial = true
+                    )
+                }
+                val id = saveEpisodicMemory(safe.sanitizedText, cmd.category)
+                val key = EpisodicMemoryEngine.deriveKeyLabel(safe.sanitizedText)
+                AgentResponseEnvelope(
+                    content = "Anotado en mi memoria episódica offline (**#${id}**). Lo aplicaré tanto en **Offline** como en **Gemini Online**.",
+                    engineBadge = "Memoria Episódica",
+                    utilityCard = LocalUtilityCardSummary(
+                        toolKind = "EPISODIC",
+                        title = "Recuerdo guardado",
+                        primaryValue = key,
+                        subtitle = cmd.category.displayName,
+                        bullets = listOf(safe.sanitizedText)
+                    ),
+                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Gestionar en Cerebro"),
+                    compactSocial = true
+                )
+            }
+
+            EpisodicCommandKind.RECALL -> {
+                val all = getAllEpisodicUiOnce()
+                if (all.isEmpty()) {
+                    AgentResponseEnvelope(
+                        content = "Aún no tengo recuerdos episódicos tuyos. Prueba decirme: *«recuerda que prefiero respuestas cortas»*.",
+                        engineBadge = "Memoria Episódica",
+                        inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Abrir Cerebro"),
+                        compactSocial = true
+                    )
+                } else {
+                    val bullets = all.mapIndexed { idx, mem ->
+                        "${idx + 1}. [${mem.category.displayName}] ${mem.factText}"
+                    }
+                    AgentResponseEnvelope(
+                        content = "Esto es lo que recuerdo de ti (**${all.size}** dato${if (all.size == 1) "" else "s"}):",
+                        engineBadge = "Memoria Episódica",
+                        utilityCard = LocalUtilityCardSummary(
+                            toolKind = "EPISODIC",
+                            title = "Memoria Episódica Activa",
+                            primaryValue = "${all.size} recuerdo${if (all.size == 1) "" else "s"}",
+                            subtitle = "Editable en Cerebro",
+                            bullets = bullets.take(10)
+                        ),
+                        inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Editar recuerdos"),
+                        compactSocial = true
+                    )
+                }
+            }
+
+            EpisodicCommandKind.FORGET -> {
+                val all = getAllEpisodicUiOnce()
+                val match = EpisodicMemoryEngine.findBestMatchToForget(all, cmd.queryOrId)
+                if (match == null) {
+                    AgentResponseEnvelope(
+                        content = "No encontré un recuerdo que coincida con «${cmd.queryOrId}». Escribe *«¿qué recuerdas de mí?»* para ver la lista numerada.",
+                        engineBadge = "Memoria Episódica",
+                        compactSocial = true
+                    )
+                } else {
+                    deleteEpisodicMemory(match.id)
+                    AgentResponseEnvelope(
+                        content = "Listo, olvidé este recuerdo: **«${match.factText}»**.",
+                        engineBadge = "Memoria Episódica",
+                        compactSocial = true
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Differential Sync Queue (Delta Sync) ---
+    suspend fun enqueuePendingSync(
+        prompt: String,
+        kind: SyncTaskKind,
+        contextText: String = ""
+    ): Long = withContext(Dispatchers.IO) {
+        val cleanPrompt = prompt.trim()
+        val id = infiniteBrainStore.enqueueSyncTask(
+            PendingSyncTaskEntity(
+                prompt = cleanPrompt,
+                kind = kind.name,
+                contextText = contextText.take(2500),
+                status = "PENDING",
+                createdAtMs = System.currentTimeMillis()
+            )
+        )
+        connectorsManager.logAudit(
+            service = "Delta Sync",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Tarea encolada para modo Online (${kind.displayName})",
+            detail = cleanPrompt.take(70)
+        )
+        id
+    }
+
+    suspend fun deleteSyncTask(id: Long) = withContext(Dispatchers.IO) {
+        infiniteBrainStore.deleteSyncTask(id)
+    }
+
+    suspend fun processPendingSyncQueue(): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
+        val mode = currentExecutionMode()
+        if (!mode.canUseCloud()) {
+            return@withContext Result.failure(
+                IllegalStateException("Activa ONLINE · GEMINI con conexión para procesar la cola.")
+            )
+        }
+        val pending = infiniteBrainStore.getPendingSyncOnce()
+        if (pending.isEmpty()) {
+            return@withContext Result.success(0 to 0)
+        }
+        val memories = getAllEpisodicUiOnce()
+        val episodicCtx = EpisodicMemoryEngine.formatRelevantContext(memories, pending.joinToString(" ") { it.prompt })
+        var okCount = 0
+        var failCount = 0
+        val completedTitles = mutableListOf<String>()
+
+        for (task in pending) {
+            infiniteBrainStore.updateSyncTaskStatus(task.id, "PROCESSING", "Ejecutando en Online...")
+            val kind = SyncTaskKind.fromString(task.kind)
+            try {
+                when (kind) {
+                    SyncTaskKind.LEARN -> {
+                        val lr = learnFromSource(task.prompt, null).getOrThrow()
+                        completedTitles.add("✓ ${lr.articleTitle} (${lr.ratioPercent}% ahorro)")
+                        infiniteBrainStore.updateSyncTaskStatus(task.id, "DONE", lr.articleTitle)
+                        okCount++
+                    }
+                    SyncTaskKind.QUERY -> {
+                        val (reply, engineLabel) = geminiEngine.answerWithContext(
+                            sanitizedPrompt = task.prompt,
+                            localRagContext = "",
+                            episodicMemoryContext = episodicCtx
+                        )
+                        autoCacheOnlineAnswer(task.prompt, reply, engineLabel)
+                        completedTitles.add("✓ Consulta: ${task.prompt.take(40)}")
+                        infiniteBrainStore.updateSyncTaskStatus(task.id, "DONE", reply.take(100))
+                        okCount++
+                    }
+                    SyncTaskKind.FILE -> {
+                        val promptWithFile = "Resume y extrae puntos clave accionables del archivo «${task.prompt}»:\n${task.contextText.take(1800)}"
+                        val (reply, engineLabel) = geminiEngine.answerWithContext(
+                            sanitizedPrompt = promptWithFile,
+                            localRagContext = "",
+                            episodicMemoryContext = episodicCtx
+                        )
+                        autoCacheOnlineAnswer("Resumen: ${task.prompt}", reply, engineLabel)
+                        completedTitles.add("✓ Archivo: ${task.prompt.take(36)}")
+                        infiniteBrainStore.updateSyncTaskStatus(task.id, "DONE", reply.take(100))
+                        okCount++
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failCount++
+                completedTitles.add("✗ ${task.prompt.take(32)} (${e.localizedMessage?.take(36) ?: "error"})")
+                infiniteBrainStore.updateSyncTaskStatus(task.id, "ERROR", e.localizedMessage ?: "Error")
+            }
+        }
+
+        infiniteBrainStore.clearDoneSyncTasks()
+        connectorsManager.logAudit(
+            service = "Delta Sync",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = if (okCount > 0) AuditDecision.ALLOWED else AuditDecision.BLOCKED,
+            reason = "Cola diferencial procesada ($okCount OK · $failCount err)",
+            detail = completedTitles.joinToString(" | ").take(120)
+        )
+        chatDao.insert(
+            ChatMessageEntity(
+                sender = MessageSender.AGENT.name,
+                content = "Cola **Delta Sync** procesada (**$okCount** completada${if (okCount == 1) "" else "s"}${if (failCount > 0) ", $failCount con error" else ""}). Los resultados fueron comprimidos en tu **Cerebro Offline**.",
+                engineBadge = "DELTA SYNC · DONE",
+                timestampMs = System.currentTimeMillis(),
+                planStepsJson = "",
+                sourcesCitedCsv = "",
+                pendingActionJson = "",
+                safetyFlagsCsv = "",
+                uiMetaJson = encodeUiMeta(
+                    showBadge = true,
+                    defaultPlanExpanded = false,
+                    compactSocial = false,
+                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver en Cerebro"),
+                    learnedCard = null,
+                    utilityCard = LocalUtilityCardSummary(
+                        toolKind = "DELTA_SYNC",
+                        title = "Sincronización Diferencial",
+                        primaryValue = "$okCount / ${pending.size} OK",
+                        subtitle = "Comprimido en Cerebro Offline",
+                        bullets = completedTitles
+                    )
+                )
+            )
+        )
+        Result.success(okCount to failCount)
+    }
+
+    // --- One-Tap Macros ---
+    suspend fun saveMacro(macro: MacroDefinitionUi) = withContext(Dispatchers.IO) {
+        infiniteBrainStore.upsertMacro(MacrosEngine.toEntity(macro.copy(updatedAtMs = System.currentTimeMillis())))
+        connectorsManager.logAudit(
+            service = "Macros",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Macro guardada",
+            detail = macro.name
+        )
+    }
+
+    suspend fun deleteMacro(id: String) = withContext(Dispatchers.IO) {
+        infiniteBrainStore.deleteMacro(id)
+        connectorsManager.logAudit(
+            service = "Macros",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Macro eliminada",
+            detail = id
+        )
+    }
+
+    suspend fun executeMacro(macro: MacroDefinitionUi, onModeChanged: () -> Unit = {}): String =
+        withContext(Dispatchers.IO) {
+            connectorsManager.logAudit(
+                service = "Macros",
+                operation = AuditOperation.READ,
+                decision = AuditDecision.ALLOWED,
+                reason = "Macro ejecutada: ${macro.name}",
+                detail = "${macro.steps.size} paso(s)"
+            )
+            var lastSummary = "Macro «${macro.name}» ejecutada."
+            for (step in macro.steps) {
+                when (step.type) {
+                    MacroActionType.SET_OFFLINE -> {
+                        prefs.setPreferOnlineGemini(false)
+                        onModeChanged()
+                        lastSummary = "Modo Offline local activado."
+                    }
+                    MacroActionType.SHOW_NOTES_GLOSSARY -> {
+                        val notes = infiniteBrainStore.getAllNotesOnce()
+                        val notesBullets = notes.takeLast(4).map { n ->
+                            val prefix = if (n.isTask) (if (n.isDone) "[x]" else "[ ]") else "•"
+                            "$prefix ${n.content}"
+                        }
+                        val glossaryBullets = listOf(
+                            "BM25: ranking léxico offline ultra rápido.",
+                            "Deflater: compresión zlib integrada en Android.",
+                            "HITL: confirmación humana obligatoria para escribir.",
+                            "Delta Sync: cola offline para procesar al reconectar."
+                        )
+                        chatDao.insert(
+                            ChatMessageEntity(
+                                sender = MessageSender.AGENT.name,
+                                content = "Macro **${macro.name}** lista: estás en **OFFLINE LOCAL** con tus notas y glosario rápido.",
+                                engineBadge = "MACRO · ESTUDIO",
+                                timestampMs = System.currentTimeMillis(),
+                                planStepsJson = "",
+                                sourcesCitedCsv = "",
+                                pendingActionJson = "",
+                                safetyFlagsCsv = "",
+                                uiMetaJson = encodeUiMeta(
+                                    showBadge = true,
+                                    defaultPlanExpanded = false,
+                                    compactSocial = false,
+                                    inlineAction = ChatInlineAction(InlineActionType.OPEN_NOTES, "Ver todas mis notas"),
+                                    learnedCard = null,
+                                    utilityCard = LocalUtilityCardSummary(
+                                        toolKind = "MACRO",
+                                        title = "Notas + Glosario Rápido",
+                                        primaryValue = "${notes.size} nota${if (notes.size == 1) "" else "s"}",
+                                        subtitle = "100% Offline",
+                                        bullets = (if (notesBullets.isNotEmpty()) notesBullets else listOf("Sin notas guardadas aún.")) + glossaryBullets
+                                    )
+                                )
+                            )
+                        )
+                        lastSummary = "Modo Estudio activado."
+                    }
+                    MacroActionType.SHOW_STATUS_SUMMARY -> {
+                        val articles = knowledgeDao.getAllArticlesOnce()
+                        val tools = infiniteBrainStore.getAllCustomToolsOnce()
+                        val memories = infiniteBrainStore.getAllEpisodicOnce()
+                        val syncPending = infiniteBrainStore.getPendingSyncOnce()
+                        val notes = infiniteBrainStore.getAllNotesOnce()
+                        val connSummary = ConnectorType.entries.map { ct ->
+                            val c = connectorsManager.getConfig(ct)
+                            "${ct.displayName}: ${PermissionMode.fromString(c.permissionMode).shortLabel}"
+                        }.joinToString(" · ")
+                        val bullets = listOf(
+                            "Cerebro Offline: ${articles.size} fichas indexadas",
+                            "Herramientas propias: ${tools.size} | Recuerdos: ${memories.size}",
+                            "Cola Delta Sync: ${syncPending.size} tarea(s) pendiente(s)",
+                            "Modo actual: ${currentExecutionMode().badgeLabel}",
+                            "Conectores: $connSummary",
+                            "Últimas notas: ${notes.size} guardada(s)"
+                        )
+                        chatDao.insert(
+                            ChatMessageEntity(
+                                sender = MessageSender.AGENT.name,
+                                content = "Resumen instantáneo de **Aegis Core** (**${macro.name}**):",
+                                engineBadge = "MACRO · ESTADO",
+                                timestampMs = System.currentTimeMillis(),
+                                planStepsJson = "",
+                                sourcesCitedCsv = "",
+                                pendingActionJson = "",
+                                safetyFlagsCsv = "",
+                                uiMetaJson = encodeUiMeta(
+                                    showBadge = true,
+                                    defaultPlanExpanded = false,
+                                    compactSocial = false,
+                                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Abrir Cerebro"),
+                                    learnedCard = null,
+                                    utilityCard = LocalUtilityCardSummary(
+                                        toolKind = "MACRO",
+                                        title = "Resumen de Estado HUD",
+                                        primaryValue = "${articles.size} fichas · ${syncPending.size} cola",
+                                        subtitle = currentExecutionMode().badgeLabel,
+                                        bullets = bullets
+                                    )
+                                )
+                            )
+                        )
+                        lastSummary = "Resumen de Estado generado."
+                    }
+                    MacroActionType.RUN_SECURITY_AUDIT -> {
+                        val writeEnabled = ConnectorType.entries.filter {
+                            val c = connectorsManager.getConfig(it)
+                            c.isConnected && PermissionMode.fromString(c.permissionMode).allowsWrite()
+                        }.map { it.displayName }
+                        val activeHw = mutableListOf<String>()
+                        if (prefs.cameraAccessEnabled.value) activeHw.add("Cámara")
+                        if (prefs.screenReadEnabled.value) activeHw.add("Pantalla")
+                        if (prefs.accessibilityControlEnabled.value) activeHw.add("Accesibilidad")
+                        if (prefs.backgroundWakeWordEnabled.value) activeHw.add("Wake Word")
+                        if (prefs.toolForgeEnabled.value) activeHw.add("ToolForge")
+
+                        val riskLevel = when {
+                            writeEnabled.isNotEmpty() || activeHw.size >= 3 -> "ATENCIÓN"
+                            activeHw.isNotEmpty() -> "MODERADO"
+                            else -> "BLINDADO"
+                        }
+                        val bullets = listOf(
+                            "Air-Gapped: ${if (prefs.airGappedMode.value) "ON (aislado)" else "OFF"}",
+                            "Escritura activa en conectores: ${if (writeEnabled.isEmpty()) "Ninguno" else writeEnabled.joinToString(", ")}",
+                            "Hardware/control ON: ${if (activeHw.isEmpty()) "Todo en OFF" else activeHw.joinToString(", ")}",
+                            "Anti-Prompt Injection: ${if (prefs.strictPromptShield.value) "Estricto ON" else "Estándar"}",
+                            "Redacción PII: ${if (prefs.piiRedactionEnabled.value) "ON" else "OFF"}"
+                        )
+                        chatDao.insert(
+                            ChatMessageEntity(
+                                sender = MessageSender.AGENT.name,
+                                content = "Auditoría rápida completada (**${macro.name}**). Estado global: **$riskLevel**.",
+                                engineBadge = "MACRO · AUDITORÍA",
+                                timestampMs = System.currentTimeMillis(),
+                                planStepsJson = "",
+                                sourcesCitedCsv = "",
+                                pendingActionJson = "",
+                                safetyFlagsCsv = "",
+                                uiMetaJson = encodeUiMeta(
+                                    showBadge = true,
+                                    defaultPlanExpanded = false,
+                                    compactSocial = false,
+                                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Revisar en Seguridad"),
+                                    learnedCard = null,
+                                    utilityCard = LocalUtilityCardSummary(
+                                        toolKind = "MACRO",
+                                        title = "Auditoría de Seguridad",
+                                        primaryValue = riskLevel,
+                                        subtitle = if (activeHw.isEmpty() && writeEnabled.isEmpty()) "Menor privilegio OK" else "Permisos activos detectados",
+                                        bullets = bullets
+                                    )
+                                )
+                            )
+                        )
+                        lastSummary = "Auditoría Rápida: $riskLevel."
+                    }
+                    MacroActionType.SEND_PROMPT -> {
+                        if (step.param.isNotBlank()) {
+                            sendAgentPrompt(step.param, onModeMayHaveChanged = onModeChanged)
+                            lastSummary = "Orden de macro enviada."
+                        }
+                    }
+                }
+            }
+            lastSummary
+        }
+
+    // --- One-Tap Panic Button: AIR-GAP TOTAL ---
+    suspend fun activateAirGapTotal() = withContext(Dispatchers.IO) {
+        prefs.setAirGappedMode(true)
+        prefs.setPreferOnlineGemini(false)
+        prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
+        backgroundLearningPrefs.forceDisableForAirGap()
+        BackgroundEvolutionScheduler.cancelAll(context)
+        prefs.setCameraAccessEnabled(false)
+        prefs.setScreenReadEnabled(false)
+        prefs.setAccessibilityControlEnabled(false)
+        prefs.setBackgroundWakeWordEnabled(false)
+        prefs.setToolForgeEnabled(false)
+
+        for (type in ConnectorType.entries) {
+            connectorsManager.setConnected(type, false)
+            connectorsManager.setPermissionMode(type, PermissionMode.NONE)
+        }
+
+        connectorsManager.logAudit(
+            service = "AIR-GAP TOTAL",
+            operation = AuditOperation.SECURITY,
+            decision = AuditDecision.BLOCKED,
+            reason = "Botón de pánico activado: aislamiento completo",
+            detail = "Online OFF · Cámara/Pantalla/Accesibilidad/WakeWord/ToolForge OFF · WhatsApp/Gmail/Drive desconectados (NONE)"
+        )
+
+        chatDao.insert(
+            ChatMessageEntity(
+                sender = MessageSender.SYSTEM_SECURITY.name,
+                content = "**AIR-GAP TOTAL ACTIVADO.** Red online bloqueada, Cámara/Pantalla/Accesibilidad/Wake Word/ToolForge en **OFF**, y todos los conectores (**WhatsApp, Gmail, Drive**) desconectados con permiso **Ninguno**.",
+                engineBadge = "AIR-GAP TOTAL",
+                timestampMs = System.currentTimeMillis(),
+                planStepsJson = "",
+                sourcesCitedCsv = "",
+                pendingActionJson = "",
+                safetyFlagsCsv = "Aislamiento total|Auditado",
+                uiMetaJson = encodeUiMeta(
+                    showBadge = true,
+                    defaultPlanExpanded = false,
+                    compactSocial = false,
+                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Ver estado en Seguridad"),
+                    learnedCard = null
+                )
+            )
+        )
     }
 
     private suspend fun harvestTopicIntoLiveChatMessage(topic: String): HarvestProgressSummary {
@@ -469,27 +1416,197 @@ class AegisRepository(private val context: Context) {
         )
     }
 
-    private suspend fun autoCacheOnlineAnswer(query: String, answer: String, engineLabel: String): Boolean {
-        val cleanTitle = query.trim().trim('¿', '?', '¡', '!', ' ').replaceFirstChar { it.uppercase() }.take(72)
-        if (cleanTitle.length < 4) return false
-        val postSafety = safetyEngine.evaluateInput(answer, strictShield = prefs.strictPromptShield.value, redactPii = true)
-        if (!postSafety.isAllowed) return false
-        val tags = CompressionUtil.tokenize("$cleanTitle ${postSafety.sanitizedText}").distinct().take(6)
-        val synth = SynthesizedKnowledge(
-            title = cleanTitle,
-            category = inferCategoryFromText("$cleanTitle ${postSafety.sanitizedText}"),
-            summary = postSafety.sanitizedText.replace('\n', ' ').take(150).trim(),
-            body = postSafety.sanitizedText.take(2500).trim(),
-            tags = tags.ifEmpty { listOf("cache", "online") },
-            engineUsed = engineLabel
+    fun syncBackgroundEvolutionSchedule() {
+        BackgroundEvolutionScheduler.syncSchedule(
+            context = context,
+            config = backgroundLearningPrefs.current,
+            airGapped = prefs.airGappedMode.value
         )
-        val result = knowledgeHarvester.upsertDeduplicated(
-            synthesized = synth,
-            sourceLabel = "Caché Online · Auto",
-            sourceUrl = "cache://online/${System.currentTimeMillis()}"
-        )
-        return result.isSuccess
     }
+
+    fun enqueueBackgroundEvolutionNow() {
+        BackgroundEvolutionScheduler.enqueueImmediate(
+            context = context,
+            onlyOnWifi = backgroundLearningPrefs.current.onlyOnWifi
+        )
+    }
+
+    private suspend fun handleAutonomousEvolutionFromChat(): AgentResponseEnvelope {
+        if (prefs.airGappedMode.value) {
+            return AgentResponseEnvelope(
+                content = "El modo **Air-Gapped** está activo, así que no puedo salir a buscar conocimiento para evolucionar.\nDesactívalo en **Seguridad** si deseas autorizar la auto-evolución.",
+                engineBadge = ExecutionMode.AIR_GAPPED.badgeLabel,
+                isSecurityBlocked = true,
+                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Ir a Seguridad")
+            )
+        }
+        val queryMode = prefs.queryEngineMode.value
+        if (queryMode == QueryEngineMode.OFFLINE) {
+            return AgentResponseEnvelope(
+                content = "El motor actual está en **OFFLINE LOCAL**. Cambia el selector superior a **Auto**, **Wikipedia**, **DuckDuckGo** o **arXiv** para que pueda buscar y aprender.",
+                engineBadge = QueryEngineMode.OFFLINE.badgeLabel,
+                compactSocial = true
+            )
+        }
+        if (resourceGovernor.refreshTelemetry().effectiveProfile == com.example.data.model.ResourceProfile.ECO) {
+            return AgentResponseEnvelope(
+                content = "El **Gobernador de Recursos** está en modo **ECO** para ahorrar batería/RAM. Cambia a **BALANCEADO** o **TURBO** para ejecutar la evolución autónoma.",
+                engineBadge = "ECO · PAUSA",
+                compactSocial = true,
+                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Ajustar en Seguridad")
+            )
+        }
+        if (!isNetworkAvailable()) {
+            return AgentResponseEnvelope(
+                content = "No detecto conexión a internet ahora mismo. Activa Wi-Fi o datos para iniciar un ciclo de auto-evolución.",
+                engineBadge = "SIN RED",
+                compactSocial = true
+            )
+        }
+
+        val articles = knowledgeDao.getAllArticlesOnce()
+        val recent = chatDao.getRecentMessagesOnce(limit = 40)
+        val twin = userTwinManager.getProfileOnce()
+        val bgConfig = backgroundLearningPrefs.current
+        val goals = LearningAgendaPlanner.planGoals(
+            articles = articles,
+            recentMessagesNewestFirst = recent,
+            userTwin = twin,
+            focusTopics = bgConfig.autoFocusTopics,
+            maxGoals = 3
+        )
+
+        if (bgConfig.backgroundLearningEnabled) {
+            BackgroundEvolutionScheduler.enqueueImmediate(context = context, onlyOnWifi = bgConfig.onlyOnWifi)
+            val goalBullets = goals.joinToString("\n") { "• **${it.topic}** — ${it.reason} (${it.sourceHint.label})" }
+            return AgentResponseEnvelope(
+                content = "Agenda lista (**${goals.size}** meta(s)). Lancé el ciclo de **Auto-Evolución** en segundo plano con WorkManager:\n\n$goalBullets\n\nTe avisaré con una notificación discreta cuando termine.",
+                engineBadge = "AUTO-EVOLUCIÓN · BG",
+                planSteps = goals.mapIndexed { idx, g ->
+                    PlanStep(idx + 1, g.topic, g.sourceHint.label, PlanStepStatus.RUNNING, g.reason)
+                },
+                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver Cerebro")
+            )
+        }
+
+        // Background mode is OFF -> execute foreground cycle with live progress card in chat
+        val initProgress = HarvestProgressSummary(
+            topic = "Auto-Evolución Autónoma",
+            totalSteps = goals.size.coerceAtLeast(1),
+            completedSteps = 0,
+            currentLabel = "Ejecutando agenda (${goals.joinToString { it.topic }})..."
+        )
+        val msgId = chatDao.insert(
+            ChatMessageEntity(
+                sender = MessageSender.AGENT.name,
+                content = "Iniciando ciclo de **Auto-Evolución** en primer plano (**${goals.size}** meta(s) detectada(s)):",
+                engineBadge = "AUTO-EVOLUCIÓN",
+                timestampMs = System.currentTimeMillis(),
+                planStepsJson = "",
+                sourcesCitedCsv = "",
+                pendingActionJson = "",
+                safetyFlagsCsv = "",
+                uiMetaJson = encodeUiMeta(
+                    showBadge = true,
+                    defaultPlanExpanded = false,
+                    compactSocial = false,
+                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver en Cerebro"),
+                    learnedCard = null,
+                    harvestProgress = initProgress
+                )
+            )
+        )
+
+        val outcome = AutonomousEvolutionRunner.runCycle(
+            context = context,
+            triggerSource = "chat",
+            isManualOverride = true
+        )
+        val finalProgress = HarvestProgressSummary(
+            topic = "Auto-Evolución Autónoma",
+            totalSteps = outcome.goalsPlanned.size.coerceAtLeast(1),
+            completedSteps = outcome.goalsPlanned.size.coerceAtLeast(1),
+            currentLabel = outcome.summary.ifBlank { outcome.skippedReason },
+            addedCount = outcome.addedCount,
+            mergedCount = outcome.mergedCount,
+            isFinished = true,
+            hasError = !outcome.executed,
+            completedTitles = outcome.learnedTitles
+        )
+        chatDao.updateUiMetaJson(
+            messageId = msgId,
+            uiMetaJson = encodeUiMeta(
+                showBadge = true,
+                defaultPlanExpanded = false,
+                compactSocial = false,
+                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver en Cerebro"),
+                learnedCard = null,
+                harvestProgress = finalProgress
+            )
+        )
+        return AgentResponseEnvelope(
+            content = outcome.summary.ifBlank { outcome.skippedReason },
+            engineBadge = "AUTO-EVOLUCIÓN",
+            harvestProgress = finalProgress,
+            alreadyInsertedInChat = true
+        )
+    }
+
+    private suspend fun autoCacheOnlineAnswer(query: String, answer: String, engineLabel: String): Boolean =
+        withContext(resourceGovernor.ioDispatcher()) {
+            if (resourceGovernor.shouldPauseBackgroundTasks()) return@withContext false
+            val cleanTitle = query.trim().trim('¿', '?', '¡', '!', ' ').replaceFirstChar { it.uppercase() }.take(72)
+            if (cleanTitle.length < 4) return@withContext false
+            val postSafety = safetyEngine.evaluateInput(answer, strictShield = prefs.strictPromptShield.value, redactPii = true)
+            if (!postSafety.isAllowed) return@withContext false
+            val tags = CompressionUtil.tokenize("$cleanTitle ${postSafety.sanitizedText}").distinct().take(6)
+            val synth = SynthesizedKnowledge(
+                title = cleanTitle,
+                category = inferCategoryFromText("$cleanTitle ${postSafety.sanitizedText}"),
+                summary = postSafety.sanitizedText.replace('\n', ' ').take(150).trim(),
+                body = postSafety.sanitizedText.take(2500).trim(),
+                tags = tags.ifEmpty { listOf("cache", "online") },
+                engineUsed = engineLabel
+            )
+            val result = knowledgeHarvester.upsertDeduplicated(
+                synthesized = synth,
+                sourceLabel = "Caché Online · Auto",
+                sourceUrl = "cache://online/${System.currentTimeMillis()}",
+                sourceType = KnowledgeSourceType.GEMINI_ONLINE,
+                confidenceScore = 0.85f
+            )
+            return@withContext result.isSuccess
+        }
+
+    suspend fun saveWebKnowledgeResult(result: WebKnowledgeResult): Boolean =
+        withContext(resourceGovernor.ioDispatcher()) {
+            if (resourceGovernor.shouldPauseBackgroundTasks()) return@withContext false
+            val synth = SynthesizedKnowledge(
+                title = result.title.take(120),
+                category = result.suggestedCategory,
+                summary = result.summary.take(220),
+                body = result.body.take(3500),
+                tags = result.tags.ifEmpty { listOf("web", "public") },
+                engineUsed = result.badgeLabel
+            )
+            val upsert = knowledgeHarvester.upsertDeduplicated(
+                synthesized = synth,
+                sourceLabel = result.sourceLabel,
+                sourceUrl = result.sourceUrl,
+                sourceType = KnowledgeSourceType.URL,
+                confidenceScore = 0.84f
+            )
+            upsert.onSuccess { res ->
+                connectorsManager.logAudit(
+                    service = result.sourceLabel,
+                    operation = AuditOperation.KNOWLEDGE,
+                    decision = AuditDecision.ALLOWED,
+                    reason = if (res.merged) "Ficha web fusionada (${res.ratioPercent}% ahorro)" else "Ficha web indexada (${res.ratioPercent}% ahorro)",
+                    detail = res.title
+                )
+            }
+            return@withContext upsert.isSuccess
+        }
 
     private fun inferCategoryFromText(text: String): KnowledgeCategory {
         val norm = CompressionUtil.normalizeText(text)
@@ -533,6 +1650,13 @@ class AegisRepository(private val context: Context) {
                                 label = "Guardar en Cerebro Offline",
                                 payload = summary.fileName
                             ),
+                            secondaryActions = listOf(
+                                ChatInlineAction(
+                                    type = InlineActionType.QUEUE_FOR_ONLINE,
+                                    label = "Guardar en cola para cuando esté Online",
+                                    payload = "FILE|${summary.fileName}|${summary.extractedText.take(1200)}"
+                                )
+                            ),
                             learnedCard = null,
                             attachedFile = summary
                         )
@@ -573,7 +1697,12 @@ class AegisRepository(private val context: Context) {
                 compressedBytes = bundle.compressedBytes,
                 compressionRatioPercent = bundle.ratioPercent,
                 createdAtMs = System.currentTimeMillis(),
-                isSeed = false
+                isSeed = false,
+                sourceType = KnowledgeSourceType.USER_NOTE.name,
+                confidenceScore = 1.0f,
+                accessCount = 0,
+                version = 1,
+                updatedAtMs = System.currentTimeMillis()
             )
         )
         connectorsManager.logAudit(
@@ -869,7 +1998,7 @@ class AegisRepository(private val context: Context) {
     suspend fun learnFromSource(
         sourceOrUrl: String,
         preferredCategory: KnowledgeCategory?
-    ): Result<LearnResult> = withContext(Dispatchers.IO) {
+    ): Result<LearnResult> = withContext(resourceGovernor.ioDispatcher()) {
         val safety = safetyEngine.evaluateExternalSource(
             sourceOrUrl = sourceOrUrl,
             strictShield = prefs.strictPromptShield.value
@@ -905,9 +2034,38 @@ class AegisRepository(private val context: Context) {
         }
 
         return@withContext try {
+            val trimmedInput = safety.sanitizedText.trim()
+            val isUrl = trimmedInput.startsWith("http://", ignoreCase = true) ||
+                trimmedInput.startsWith("https://", ignoreCase = true)
+
+            val extractedPageText = if (isUrl) {
+                val fetchResult = fileReaderEngine.fetchUrlContent(
+                    url = trimmedInput,
+                    strictShield = prefs.strictPromptShield.value
+                )
+                fetchResult.getOrElse { fetchErr ->
+                    val reason = GeminiErrorDiagnostics.format(fetchErr)
+                    connectorsManager.logAudit(
+                        service = "Adquisición Online (URL)",
+                        operation = AuditOperation.KNOWLEDGE,
+                        decision = AuditDecision.BLOCKED,
+                        reason = "No se pudo descargar/leer la URL",
+                        detail = reason
+                    )
+                    return@withContext Result.failure(IllegalStateException("Error leyendo URL: $reason", fetchErr))
+                }
+            } else {
+                ""
+            }
+
+            // Plain-text topics bypass the URL reader and go straight to GeminiEngine synthesis
+            val resCfg = resourceGovernor.effectiveConfig.value
             val synthesized = geminiEngine.synthesizeKnowledgeEntry(
-                sourceOrTopic = safety.sanitizedText,
-                preferredCategory = preferredCategory
+                sourceOrTopic = trimmedInput,
+                preferredCategory = preferredCategory,
+                extractedContent = extractedPageText,
+                maxOutputTokens = resCfg.outputBudget.maxOutputTokens,
+                maxContextChars = resCfg.outputBudget.maxContextChars
             )
             val postSafety = safetyEngine.evaluateInput(
                 rawText = "${synthesized.title}\n${synthesized.body}",
@@ -925,56 +2083,49 @@ class AegisRepository(private val context: Context) {
                 return@withContext Result.failure(IllegalStateException(postSafety.reason))
             }
 
-            val bundle = CompressionUtil.compress(synthesized.body)
-            val entity = KnowledgeArticleEntity(
-                title = synthesized.title,
-                category = synthesized.category.name,
-                summary = synthesized.summary,
-                compressedPayloadBase64 = bundle.base64Data,
-                searchTokens = CompressionUtil.buildIndexString(
-                    synthesized.title,
-                    synthesized.summary,
-                    synthesized.body,
-                    synthesized.tags
-                ),
-                tagsCsv = synthesized.tags.joinToString(","),
-                sourceLabel = "Aprendido Online · ${synthesized.engineUsed}",
-                sourceUrl = if (sourceOrUrl.trim().startsWith("http")) sourceOrUrl.trim() else "topic://${sourceOrUrl.trim()}",
-                originalBytes = bundle.originalBytes,
-                compressedBytes = bundle.compressedBytes,
-                compressionRatioPercent = bundle.ratioPercent,
-                createdAtMs = System.currentTimeMillis(),
-                isSeed = false
-            )
-            knowledgeDao.insert(entity)
+            val upsert = knowledgeHarvester.upsertDeduplicated(
+                synthesized = synthesized,
+                sourceLabel = if (isUrl) "URL Online · ${synthesized.engineUsed}" else "Aprendido Online · ${synthesized.engineUsed}",
+                sourceUrl = if (isUrl) trimmedInput else "topic://$trimmedInput",
+                sourceType = if (isUrl) KnowledgeSourceType.URL else KnowledgeSourceType.GEMINI_ONLINE,
+                confidenceScore = if (isUrl) 0.90f else 0.88f
+            ).getOrElse { err ->
+                val reason = GeminiErrorDiagnostics.format(err)
+                return@withContext Result.failure(IllegalStateException(reason, err))
+            }
             connectorsManager.logAudit(
                 service = "Adquisición Online",
                 operation = AuditOperation.KNOWLEDGE,
                 decision = AuditDecision.ALLOWED,
-                reason = "Fuente comprimida e indexada (${bundle.ratioPercent}%)",
-                detail = synthesized.title
+                reason = if (upsert.merged) {
+                    "Ficha evolucionada y fusionada (${upsert.ratioPercent}% ahorro)"
+                } else {
+                    "Fuente comprimida e indexada (${upsert.ratioPercent}%)"
+                },
+                detail = upsert.title
             )
             Result.success(
                 LearnResult(
-                    articleTitle = synthesized.title,
+                    articleTitle = upsert.title,
                     category = synthesized.category.displayName,
-                    originalBytes = bundle.originalBytes,
-                    compressedBytes = bundle.compressedBytes,
-                    ratioPercent = bundle.ratioPercent,
+                    originalBytes = upsert.originalBytes,
+                    compressedBytes = upsert.compressedBytes,
+                    ratioPercent = upsert.ratioPercent,
                     engineUsed = synthesized.engineUsed
                 )
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            val diag = GeminiErrorDiagnostics.format(e)
             connectorsManager.logAudit(
                 service = "Adquisición Online",
                 operation = AuditOperation.KNOWLEDGE,
                 decision = AuditDecision.BLOCKED,
                 reason = "Fallo de adquisición online",
-                detail = e.localizedMessage ?: "Error desconocido"
+                detail = diag
             )
-            Result.failure(e)
+            Result.failure(IllegalStateException(diag, e))
         }
     }
 
@@ -1013,10 +2164,13 @@ class AegisRepository(private val context: Context) {
         val articles = knowledgeDao.getAllArticlesOnce()
         val tools = infiniteBrainStore.getAllCustomToolsOnce()
         val notes = infiniteBrainStore.getAllNotesOnce()
+        val episodic = infiniteBrainStore.getAllEpisodicOnce()
+        val macros = infiniteBrainStore.getAllMacrosOnce()
         val logs = auditLogDao.getAllOnce()
         val root = JSONObject()
         root.put("app", "Aegis Core")
-        root.put("version", 4)
+        root.put("version", 7)
+        root.put("seedVersion", prefs.seedKnowledgeVersion.value.coerceAtLeast(2))
         root.put("storageBackend", if (infiniteBrainStore.isUsingFallback) "memory-fallback" else "room-sqlite-unlimited")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("airGapped", prefs.airGappedMode.value)
@@ -1035,6 +2189,11 @@ class AegisRepository(private val context: Context) {
                     .put("ratioPercent", a.compressionRatioPercent)
                     .put("sourceLabel", a.sourceLabel)
                     .put("sourceUrl", a.sourceUrl)
+                    .put("sourceType", a.sourceType)
+                    .put("confidenceScore", a.confidenceScore.toDouble())
+                    .put("accessCount", a.accessCount)
+                    .put("version", a.version)
+                    .put("updatedAtMs", a.updatedAtMs)
             )
         }
         root.put("knowledgeIndex", arr)
@@ -1057,6 +2216,35 @@ class AegisRepository(private val context: Context) {
             )
         }
         root.put("userNotes", notesArr)
+        val episodicArr = JSONArray()
+        for (m in episodic) {
+            episodicArr.put(
+                JSONObject()
+                    .put("keyLabel", m.keyLabel)
+                    .put("factText", m.factText)
+                    .put("category", m.category)
+                    .put("updatedAtMs", m.updatedAtMs)
+            )
+        }
+        root.put("episodicMemories", episodicArr)
+        val macrosArr = JSONArray()
+        for (mc in macros) {
+            macrosArr.put(
+                JSONObject()
+                    .put("id", mc.id)
+                    .put("name", mc.name)
+                    .put("description", mc.description)
+                    .put("iconKey", mc.iconKey)
+                    .put("stepsJson", mc.stepsJson)
+                    .put("isBuiltIn", mc.isBuiltIn)
+            )
+        }
+        root.put("macros", macrosArr)
+        root.put("evolution_state", evolutionEngine.exportJson())
+        root.put("user_twin", userTwinManager.exportJson())
+        root.put("constitution", aegisConstitution.exportJson())
+        root.put("knowledge_synapses", selfReflectionEngine.exportSynapsesJson())
+        root.put("evolution_proposals", selfReflectionEngine.exportProposalsJson())
         root.put("auditEventsCount", logs.size)
         root.toString(2)
     }
@@ -1077,6 +2265,9 @@ class AegisRepository(private val context: Context) {
                 val safety = safetyEngine.evaluateInput("$title\n$body", strictShield = prefs.strictPromptShield.value, redactPii = true)
                 if (!safety.isAllowed) continue
                 val tags = obj.optString("tags").split(",").map { it.trim() }.filter { it.isNotBlank() }
+                val rawSourceType = obj.optString("sourceType", KnowledgeSourceType.GEMINI_ONLINE.name)
+                val parsedSourceType = KnowledgeSourceType.fromString(rawSourceType)
+                val parsedConfidence = obj.optDouble("confidenceScore", 0.88).toFloat().coerceIn(0.1f, 1.0f)
                 val res = knowledgeHarvester.upsertDeduplicated(
                     synthesized = SynthesizedKnowledge(
                         title = title,
@@ -1087,7 +2278,9 @@ class AegisRepository(private val context: Context) {
                         engineUsed = "Respaldo JSON"
                     ),
                     sourceLabel = obj.optString("sourceLabel").ifBlank { "Respaldo JSON" },
-                    sourceUrl = obj.optString("sourceUrl").ifBlank { "local://backup" }
+                    sourceUrl = obj.optString("sourceUrl").ifBlank { "local://backup" },
+                    sourceType = parsedSourceType,
+                    confidenceScore = parsedConfidence
                 )
                 res.onSuccess { if (it.merged) merged++ else added++ }
             }
@@ -1136,12 +2329,21 @@ class AegisRepository(private val context: Context) {
                 }
             }
 
+            root.optJSONObject("evolution_state")?.let { evolutionEngine.importJson(it) }
+            root.optJSONObject("user_twin")?.let { userTwinManager.importJson(it) }
+            root.optJSONArray("constitution")?.let {
+                aegisConstitution.importJson(it)
+                refreshConstitutionHeaderCache()
+            }
+            root.optJSONArray("knowledge_synapses")?.let { selfReflectionEngine.importSynapsesJson(it) }
+            root.optJSONArray("evolution_proposals")?.let { selfReflectionEngine.importProposalsJson(it) }
+
             connectorsManager.logAudit(
                 service = "Cerebro Offline",
                 operation = AuditOperation.KNOWLEDGE,
                 decision = AuditDecision.ALLOWED,
-                reason = "Respaldo JSON completo importado",
-                detail = "+$added fichas · $merged fusionadas · +$importedTools herramientas"
+                reason = "Respaldo JSON completo v7 importado",
+                detail = "+$added fichas · $merged fusionadas · +$importedTools herramientas · evolución restaurada"
             )
             Triple(added, merged, importedTools)
         }
@@ -1150,16 +2352,22 @@ class AegisRepository(private val context: Context) {
     suspend fun wipeAndReseedMemory() = withContext(Dispatchers.IO) {
         knowledgeDao.clearAll()
         infiniteBrainStore.clearCustomTools()
+        infiniteBrainStore.clearEpisodic()
+        infiniteBrainStore.clearAllSyncTasks()
+        infiniteBrainStore.clearMacros()
         chatDao.clearAll()
         auditLogDao.clearAll()
         seedKnowledgeInternal()
+        prefs.setSeedKnowledgeVersion(0)
+        knowledgeSeeder.seedFromAssetsIfNeeded()
+        infiniteBrainStore.insertAllMacros(MacrosEngine.defaultMacros().map(MacrosEngine::toEntity))
         insertWelcomeMessage()
         connectorsManager.logAudit(
             service = "Sistema Local",
             operation = AuditOperation.SECURITY,
             decision = AuditDecision.ALLOWED,
             reason = "Memoria local purgada y reinicializada",
-            detail = "Paquete enciclopédico semilla restaurado."
+            detail = "Paquete enciclopédico semilla y macros restaurados."
         )
     }
 
@@ -1178,6 +2386,11 @@ class AegisRepository(private val context: Context) {
             compressionRatioPercent = compressionRatioPercent,
             createdAtMs = createdAtMs,
             isSeed = isSeed,
+            sourceType = sourceType,
+            confidenceScore = confidenceScore,
+            accessCount = accessCount,
+            version = version,
+            updatedAtMs = updatedAtMs,
             relevanceScore = relevanceScore
         )
     }
@@ -1205,7 +2418,10 @@ class AegisRepository(private val context: Context) {
             utilityCard = meta.utilityCard,
             pendingPermissionChange = meta.pendingPermissionChange,
             harvestProgress = meta.harvestProgress,
-            pendingToolProposal = meta.pendingToolProposal
+            pendingToolProposal = meta.pendingToolProposal,
+            ragTelemetry = meta.ragTelemetry,
+            userFeedback = meta.userFeedback,
+            citedArticleIds = meta.citedArticleIds
         )
     }
 
@@ -1221,7 +2437,10 @@ class AegisRepository(private val context: Context) {
         val utilityCard: LocalUtilityCardSummary? = null,
         val pendingPermissionChange: PendingPermissionChange? = null,
         val harvestProgress: HarvestProgressSummary? = null,
-        val pendingToolProposal: PendingCustomToolProposal? = null
+        val pendingToolProposal: PendingCustomToolProposal? = null,
+        val ragTelemetry: RagTelemetry? = null,
+        val userFeedback: Int = 0,
+        val citedArticleIds: List<Long> = emptyList()
     )
 
     private fun encodeUiMeta(
@@ -1236,12 +2455,19 @@ class AegisRepository(private val context: Context) {
         utilityCard: LocalUtilityCardSummary? = null,
         pendingPermissionChange: PendingPermissionChange? = null,
         harvestProgress: HarvestProgressSummary? = null,
-        pendingToolProposal: PendingCustomToolProposal? = null
+        pendingToolProposal: PendingCustomToolProposal? = null,
+        ragTelemetry: RagTelemetry? = null,
+        userFeedback: Int = 0,
+        citedArticleIds: List<Long> = emptyList()
     ): String {
         val o = JSONObject()
             .put("sb", showBadge)
             .put("dp", defaultPlanExpanded)
             .put("cs", compactSocial)
+            .put("uf", userFeedback)
+        if (citedArticleIds.isNotEmpty()) {
+            o.put("ca", JSONArray(citedArticleIds))
+        }
         if (inlineAction != null) {
             o.put(
                 "ia",
@@ -1357,6 +2583,18 @@ class AegisRepository(private val context: Context) {
                     .put("rs", pendingToolProposal.resolved)
                     .put("ap", pendingToolProposal.approved)
                     .put("def", ToolForgeEngine.toJson(pendingToolProposal.tool))
+            )
+        }
+        if (ragTelemetry != null) {
+            o.put(
+                "rt",
+                JSONObject()
+                    .put("cp", ragTelemetry.confidencePercent)
+                    .put("sl", ragTelemetry.sourceLabel)
+                    .put("et", ragTelemetry.engineTag)
+                    .put("lm", ragTelemetry.latencyMs)
+                    .put("sn", ragTelemetry.snippet.take(300))
+                    .put("ia", ragTelemetry.indexedAtMs)
             )
         }
         return o.toString()
@@ -1492,6 +2730,21 @@ class AegisRepository(private val context: Context) {
                     )
                 } else null
             } else null
+            val rtObj = o.optJSONObject("rt")
+            val ragTel = if (rtObj != null) {
+                RagTelemetry(
+                    confidencePercent = rtObj.optInt("cp", 0),
+                    sourceLabel = rtObj.optString("sl"),
+                    engineTag = rtObj.optString("et"),
+                    latencyMs = rtObj.optLong("lm", 0L),
+                    snippet = rtObj.optString("sn"),
+                    indexedAtMs = rtObj.optLong("ia", 0L)
+                )
+            } else null
+            val caArr = o.optJSONArray("ca")
+            val citedIds = if (caArr != null) {
+                (0 until caArr.length()).mapNotNull { idx -> caArr.optLong(idx, -1L).takeIf { it > 0L } }
+            } else emptyList()
             UiMeta(
                 showBadge = o.optBoolean("sb", true),
                 defaultPlanExpanded = o.optBoolean("dp", false),
@@ -1504,7 +2757,10 @@ class AegisRepository(private val context: Context) {
                 utilityCard = utility,
                 pendingPermissionChange = pendingPerm,
                 harvestProgress = harvestProg,
-                pendingToolProposal = toolProposal
+                pendingToolProposal = toolProposal,
+                ragTelemetry = ragTel,
+                userFeedback = o.optInt("uf", 0),
+                citedArticleIds = citedIds
             )
         }.getOrDefault(UiMeta())
     }
