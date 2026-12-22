@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.AirplanemodeActive
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.FileDownload
@@ -104,6 +105,7 @@ fun SecurityScreen(
     onToggleScreenPerm: (Boolean) -> Unit,
     onToggleAccessibilityPerm: (Boolean) -> Unit,
     onToggleWakeWordPerm: (Boolean) -> Unit,
+    onToggleToolForgePerm: (Boolean) -> Unit,
     onUpdateWakeWord: (String) -> Unit,
     onRunSafetyTest: (String) -> Unit,
     onExportJson: suspend () -> String,
@@ -297,6 +299,14 @@ fun SecurityScreen(
                             checked = devicePermissions.backgroundWakeWord,
                             onCheckedChange = onToggleWakeWordPerm,
                             testTag = "perm_wake_word_switch"
+                        )
+                        DevicePermRow(
+                            icon = Icons.Rounded.AutoFixHigh,
+                            title = "Auto-generar herramientas",
+                            desc = "ToolForge declarativo seguro (sin eval). Requiere aprobación HITL.",
+                            checked = devicePermissions.toolForgeEnabled,
+                            onCheckedChange = onToggleToolForgePerm,
+                            testTag = "perm_tool_forge_switch"
                         )
 
                         Row(

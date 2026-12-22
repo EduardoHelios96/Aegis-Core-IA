@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.CapabilitiesCardSummary
 import com.example.data.model.HarvestProgressSummary
 import com.example.data.model.LocalUtilityCardSummary
+import com.example.data.model.PendingCustomToolProposal
 import com.example.data.model.PendingPermissionChange
 import com.example.domain.knowledge.CompressionUtil
 import com.example.ui.theme.AegisCyan
@@ -88,6 +90,7 @@ fun CapabilitiesHudCard(card: CapabilitiesCardSummary) {
             card.sections.forEachIndexed { idx, sec ->
                 val icon = when (sec.iconKey) {
                     "brain" -> Icons.Rounded.MenuBook
+                    "tool_forge" -> Icons.Rounded.AutoFixHigh
                     "files" -> Icons.Rounded.AttachFile
                     "connectors" -> Icons.Rounded.Hub
                     "live" -> Icons.Rounded.GraphicEq
@@ -194,11 +197,12 @@ fun LocalUtilityHudCard(card: LocalUtilityCardSummary) {
         "CONVERTER" -> Icons.Rounded.SwapHoriz
         "GLOSSARY" -> Icons.Rounded.Translate
         "PERMISSIONS" -> Icons.Rounded.Security
+        "CUSTOM_TOOL" -> Icons.Rounded.AutoFixHigh
         else -> Icons.Rounded.Build
     }
     val accent = when (card.toolKind) {
         "PERMISSIONS" -> GuardAmber
-        "CALCULATOR", "CONVERTER" -> NeuralEmerald
+        "CALCULATOR", "CONVERTER", "CUSTOM_TOOL" -> NeuralEmerald
         else -> AegisCyan
     }
 
@@ -504,3 +508,217 @@ fun HarvestProgressHudCard(progress: HarvestProgressSummary) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ToolProposalPreviewCard(
+    proposal: PendingCustomToolProposal,
+    onApprove: () -> Unit,
+    onReject: () -> Unit
+) {
+    val tool = proposal.tool
+    val headerAccent = when {
+        proposal.resolved && proposal.approved -> NeuralEmerald
+        proposal.resolved -> ThreatCrimson
+        else -> AegisCyan
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("tool_proposal_preview_card"),
+        shape = RoundedCornerShape(14.dp),
+        color = headerAccent.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, headerAccent.copy(alpha = 0.55f))
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoFixHigh,
+                        contentDescription = "Propuesta ToolForge",
+                        tint = headerAccent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = when {
+                            proposal.resolved && proposal.approved -> "HERRAMIENTA GUARDADA OFFLINE"
+                            proposal.resolved -> "PROPUESTA CANCELADA"
+                            else -> "VISTA PREVIA · SIN EVAL()"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = headerAccent,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                StatusPill(label = tool.kind.displayName.uppercase(), accent = AegisCyan, showDot = false)
+            }
+
+            Text(
+                text = tool.name,
+                style = MaterialTheme.typography.titleSmall,
+                color = TextPrimary,
+                fontWeight = FontWeight.Bold
+            )
+            if (tool.description.isNotBlank()) {
+                Text(
+                    text = tool.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+            }
+
+            if (tool.inputs.isNotEmpty()) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    tool.inputs.forEach { field ->
+                        val unitStr = if (field.unit.isNotBlank()) " (${field.unit})" else ""
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = ObsidianSurface.copy(alpha = 0.75f),
+                            border = BorderStroke(0.7.dp, StructuralBorder)
+                        ) {
+                            Text(
+                                text = "${field.label}$unitStr",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextPrimary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (tool.formulaOrRules.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ObsidianSurface.copy(alpha = 0.78f))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "REGLA / FÓRMULA VALIDADA",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NeuralEmerald
+                    )
+                    Text(
+                        text = tool.formulaOrRules,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary
+                    )
+                }
+            }
+
+            if (tool.checklistItems.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ObsidianSurface.copy(alpha = 0.78f))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    tool.checklistItems.forEach { item ->
+                        Text(
+                            text = "[ ] $item",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary
+                        )
+                    }
+                }
+            }
+
+            if (tool.outputTemplate.isNotBlank()) {
+                Text(
+                    text = "Salida: ${tool.outputTemplate}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+            }
+
+            if (!proposal.resolved) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onReject)
+                            .testTag("reject_tool_proposal_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = GraphiteElevated,
+                        border = BorderStroke(1.dp, StructuralBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cancelar herramienta",
+                                tint = ThreatCrimson,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = " Cancelar",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onApprove)
+                            .testTag("approve_tool_proposal_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = NeuralEmerald,
+                        border = BorderStroke(1.dp, NeuralEmerald)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = "Guardar herramienta offline",
+                                tint = VoidBlack,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = " Guardar herramienta offline",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = VoidBlack,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

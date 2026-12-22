@@ -16,17 +16,18 @@ import kotlinx.coroutines.CancellationException
  * Batch Knowledge Harvester & Smart Deduplication Engine (Online -> Offline).
  * - Plans 5 essential subtopics for a topic/category (or synthesizes a URL entry)
  * - Validates every input and synthesized ficha through SafetyEngine
- * - Compresses payloads with Deflater (zlib) and checks local storage quota (25 MB)
+ * - Compresses payloads with Deflater (zlib) with NO artificial document or 5/25 MB cap
  * - Deduplicates & merges against existing encyclopedia articles (NEVER modifies user files or notes!)
  */
 class KnowledgeHarvester(
     private val knowledgeDao: KnowledgeDao,
     private val geminiEngine: GeminiEngine,
     private val safetyEngine: SafetyEngine,
-    private val connectorsManager: ConnectorsManager
+    private val connectorsManager: ConnectorsManager,
+    private val deviceFreeBytesProvider: () -> Long = { Long.MAX_VALUE }
 ) {
     companion object {
-        const val MAX_COMPRESSED_QUOTA_BYTES = 25L * 1024L * 1024L // Honest 25 MB compressed quota
+        const val MIN_OS_FREE_SAFETY_BYTES = 20L * 1024L * 1024L // OS safety cushion only, NOT an app cap
         const val DEDUP_JACCARD_THRESHOLD = 0.62
         const val FILE_SOURCE_PREFIX = "Archivo Local"
     }
@@ -44,11 +45,11 @@ class KnowledgeHarvester(
         sourceLabel: String,
         sourceUrl: String
     ): Result<UpsertResult> {
-        val currentTotalCompressed = knowledgeDao.getAllArticlesOnce().sumOf { it.compressedBytes.toLong() }
         val bundle = CompressionUtil.compress(synthesized.body)
-        if (currentTotalCompressed + bundle.compressedBytes > MAX_COMPRESSED_QUOTA_BYTES) {
+        val freeBytes = deviceFreeBytesProvider()
+        if (freeBytes < MIN_OS_FREE_SAFETY_BYTES + bundle.compressedBytes) {
             return Result.failure(
-                IllegalStateException("Cuota segura alcanzada (${CompressionUtil.formatBytes(MAX_COMPRESSED_QUOTA_BYTES)}). Exporta un respaldo .json y libera fichas antiguas.")
+                IllegalStateException("Espacio físico insuficiente en el dispositivo (${CompressionUtil.formatBytes(freeBytes)} libres). Libera almacenamiento del teléfono.")
             )
         }
 

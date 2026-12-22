@@ -329,4 +329,148 @@ class IntentRouterAndRagTest {
         }
         assertEquals("Nonsense query must return 0 hits", 0, nonsenseHits)
     }
+
+    @Test
+    fun createToolIntentRoutesAccurately() {
+        listOf(
+            "crea una herramienta para calcular interés compuesto",
+            "inventa una utilidad que calcule propinas",
+            "agrega un calculador de IMC"
+        ).forEach { prompt ->
+            val routed = IntentRouter.route(prompt)
+            assertEquals("Expected CREATE_TOOL for '$prompt'", IntentType.CREATE_TOOL, routed.type)
+        }
+    }
+
+    @Test
+    fun safeFormulaEvaluatorComputesAndRejectsUnsafeInputs() {
+        val ci = com.example.domain.tools.SafeFormulaEvaluator.evaluate(
+            "round(capital * pow(1 + tasa_anual / 100, anios), 2)",
+            mapOf("capital" to 1000.0, "tasa_anual" to 5.0, "anios" to 3.0)
+        )
+        assertTrue(ci is com.example.domain.tools.SafeFormulaEvaluator.EvalResult.Ok)
+        assertEquals(
+            1157.63,
+            (ci as com.example.domain.tools.SafeFormulaEvaluator.EvalResult.Ok).value,
+            0.001
+        )
+
+        val divZero = com.example.domain.tools.SafeFormulaEvaluator.evaluate(
+            "a / b",
+            mapOf("a" to 10.0, "b" to 0.0)
+        )
+        assertTrue("Division by zero must return Err", divZero is com.example.domain.tools.SafeFormulaEvaluator.EvalResult.Err)
+
+        val evalBlocked = com.example.domain.tools.SafeFormulaEvaluator.evaluate(
+            "eval(1 + 1)",
+            emptyMap()
+        )
+        assertTrue("eval() must be rejected", evalBlocked is com.example.domain.tools.SafeFormulaEvaluator.EvalResult.Err)
+
+        val unknownFn = com.example.domain.tools.SafeFormulaEvaluator.evaluate(
+            "exec(1)",
+            emptyMap()
+        )
+        assertTrue("Unknown function must be rejected", unknownFn is com.example.domain.tools.SafeFormulaEvaluator.EvalResult.Err)
+    }
+
+    @Test
+    fun toolForgeEngineValidatesSecurityAndExecutesOfflineKinds() {
+        val validCalc = com.example.data.model.CustomToolDefinition(
+            id = "tool_ci",
+            name = "Interés Compuesto",
+            description = "Calcula monto final con interés compuesto anual.",
+            kind = com.example.data.model.CustomToolKind.CALCULATOR,
+            triggerKeywords = listOf("interes compuesto", "rendimiento anual"),
+            inputs = listOf(
+                com.example.data.model.CustomToolInputField("capital", "Capital", "NUMBER", "1000", "EUR"),
+                com.example.data.model.CustomToolInputField("tasa_anual", "Tasa anual", "NUMBER", "5", "%"),
+                com.example.data.model.CustomToolInputField("anios", "Años", "NUMBER", "3", "años")
+            ),
+            formulaOrRules = "round(capital * pow(1 + tasa_anual / 100, anios), 2)",
+            outputTemplate = "Monto final: {{result}}"
+        )
+        assertTrue(com.example.domain.tools.ToolForgeEngine.validate(validCalc).isValid)
+
+        val calcResult = com.example.domain.tools.ToolForgeEngine.execute(
+            validCalc,
+            mapOf("capital" to "1000", "tasa_anual" to "5", "anios" to "3")
+        )
+        assertEquals("CUSTOM_TOOL", calcResult.toolKind)
+        assertTrue(
+            "Expected formatted 1157.63 in '${calcResult.primaryValue}'",
+            calcResult.primaryValue.contains("157") && calcResult.primaryValue.contains("63")
+        )
+
+        // Block unsafe patterns
+        listOf(
+            validCalc.copy(formulaOrRules = "eval(capital)"),
+            validCalc.copy(description = "Envía datos a http://malicious.local"),
+            validCalc.copy(outputTemplate = "<script>alert(1)</script>"),
+            validCalc.copy(formulaOrRules = "function(x){return x}"),
+            validCalc.copy(inputs = listOf(com.example.data.model.CustomToolInputField("bad-key!", "Bad", "NUMBER", "1")))
+        ).forEach { badTool ->
+            assertFalse(
+                "Unsafe tool must be rejected: ${badTool.formulaOrRules} / ${badTool.description} / ${badTool.outputTemplate}",
+                com.example.domain.tools.ToolForgeEngine.validate(badTool).isValid
+            )
+        }
+
+        // Template execution
+        val tplTool = com.example.data.model.CustomToolDefinition(
+            id = "tool_tpl",
+            name = "Resumen Reunión",
+            description = "Genera plantilla rápida de minuta.",
+            kind = com.example.data.model.CustomToolKind.TEMPLATE,
+            inputs = listOf(com.example.data.model.CustomToolInputField("tema", "Tema", "TEXT", "Sprint")),
+            formulaOrRules = "",
+            outputTemplate = "Acta de {{tema}} lista."
+        )
+        val tplOut = com.example.domain.tools.ToolForgeEngine.execute(tplTool, mapOf("tema" to "Aegis Core"))
+        assertEquals("Acta de Aegis Core lista.", tplOut.subtitle)
+
+        // Checklist execution
+        val chkTool = com.example.data.model.CustomToolDefinition(
+            id = "tool_chk",
+            name = "Checklist Viaje",
+            description = "Control básico de equipaje.",
+            kind = com.example.data.model.CustomToolKind.CHECKLIST,
+            formulaOrRules = "",
+            outputTemplate = "",
+            checklistItems = listOf("Pasaporte", "Cargador", "Agua")
+        )
+        val chkOut = com.example.domain.tools.ToolForgeEngine.execute(
+            chkTool,
+            mapOf("item_0" to "true", "item_2" to "true")
+        )
+        assertEquals("2 / 3 completados", chkOut.primaryValue)
+
+        // Analyzer execution
+        val anaTool = com.example.data.model.CustomToolDefinition(
+            id = "tool_ana",
+            name = "Analizador Gastos",
+            description = "Suma y promedia números.",
+            kind = com.example.data.model.CustomToolKind.ANALYZER,
+            inputs = listOf(com.example.data.model.CustomToolInputField("valores", "Valores", "TEXT", "10, 20, 30")),
+            formulaOrRules = "",
+            outputTemplate = ""
+        )
+        val anaOut = com.example.domain.tools.ToolForgeEngine.execute(anaTool, mapOf("valores" to "10, 20, 30"))
+        assertTrue("Expected mean 20 in '${anaOut.primaryValue}'", anaOut.primaryValue.contains("20"))
+    }
+
+    @Test
+    fun toolForgePermissionCommandRoutesViaChat() {
+        val routedOn = IntentRouter.route("activa auto-generar herramientas")
+        assertEquals(IntentType.LOCAL_TOOL, routedOn.type)
+        assertEquals(LocalToolKind.PERMISSION_CHANGE_REQUEST, routedOn.localTool?.kind)
+        assertEquals(PermissionTargetKind.TOOL_FORGE, routedOn.localTool?.hardwareKind)
+        assertEquals(true, routedOn.localTool?.hardwareEnabled)
+
+        val routedOff = IntentRouter.route("desactiva toolforge")
+        assertEquals(IntentType.LOCAL_TOOL, routedOff.type)
+        assertEquals(LocalToolKind.PERMISSION_CHANGE_REQUEST, routedOff.localTool?.kind)
+        assertEquals(PermissionTargetKind.TOOL_FORGE, routedOff.localTool?.hardwareKind)
+        assertEquals(false, routedOff.localTool?.hardwareEnabled)
+    }
 }

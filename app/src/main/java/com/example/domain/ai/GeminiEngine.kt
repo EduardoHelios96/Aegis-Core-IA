@@ -1,7 +1,11 @@
 package com.example.domain.ai
 
 import android.util.Log
+import com.example.data.model.CustomToolDefinition
+import com.example.data.model.CustomToolInputField
+import com.example.data.model.CustomToolKind
 import com.example.data.model.KnowledgeCategory
+import com.example.domain.tools.ToolForgeEngine
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -87,10 +91,57 @@ class GeminiEngine {
         }
     }
 
+    private val customToolSchema = Schema.obj(
+        properties = mapOf(
+            "id" to Schema.string(description = "Identificador corto snake_case único en minúsculas"),
+            "name" to Schema.string(description = "Nombre claro de la herramienta en español (ej. Calculadora de Interés Compuesto)"),
+            "description" to Schema.string(description = "Descripción breve de qué calcula o hace (1 frase)"),
+            "kind" to Schema.enumeration(
+                values = listOf("CALCULATOR", "CONVERTER", "TEMPLATE", "CHECKLIST", "ANALYZER"),
+                description = "Tipo declarativo de utilidad offline"
+            ),
+            "triggerKeywords" to Schema.array(
+                items = Schema.string(),
+                description = "3 a 5 palabras clave en minúsculas para invocarla desde el chat"
+            ),
+            "inputs" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "key" to Schema.string(description = "Identificador snake_case solo letras, números y guion bajo"),
+                        "label" to Schema.string(description = "Etiqueta visible en español"),
+                        "type" to Schema.enumeration(values = listOf("NUMBER", "TEXT", "CHECK")),
+                        "defaultValue" to Schema.string(description = "Valor numérico o texto por defecto"),
+                        "unit" to Schema.string(description = "Unidad opcional ej. %, €, años, kg")
+                    )
+                ),
+                description = "Lista de entradas declarativas"
+            ),
+            "formulaOrRules" to Schema.string(
+                description = "Fórmula matemática segura usando SOLO + - * / % ^ ( ) < > <= >= == != pow() sqrt() abs() round() floor() ceil() min() max() clamp() if() log() ln() exp() y las keys de inputs. Sin código ni eval."
+            ),
+            "outputTemplate" to Schema.string(
+                description = "Plantilla de salida usando {{result}} y {{key}} para interpolar valores de forma segura."
+            ),
+            "checklistItems" to Schema.array(
+                items = Schema.string(),
+                description = "Si kind es CHECKLIST, lista de pasos; si no, lista vacía."
+            )
+        )
+    )
+
     private fun planConfig(level: ThinkingLevel) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = subtopicPlanSchema
         maxOutputTokens = 1024
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private fun toolForgeConfig(level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = customToolSchema
+        maxOutputTokens = 4096
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
@@ -154,6 +205,20 @@ class GeminiEngine {
         Firebase.ai.generativeModel(
             modelName = "gemini-3.5-flash-lite",
             generationConfig = planConfig(ThinkingLevel.MINIMAL)
+        )
+    }
+
+    private val primaryToolForgeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = toolForgeConfig(ThinkingLevel.LOW)
+        )
+    }
+
+    private val fallbackToolForgeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = toolForgeConfig(ThinkingLevel.MINIMAL)
         )
     }
 
@@ -287,6 +352,79 @@ class GeminiEngine {
                 }.distinct().take(maxSubtopics.coerceIn(3, 8))
             } else emptyList()
             cat to items.ifEmpty { listOf(topicOrCategory) }
+        }
+    }
+
+    suspend fun synthesizeCustomTool(requestText: String): CustomToolDefinition {
+        val prompt = buildString {
+            appendLine("Diseña una herramienta offline declarativa, segura y práctica en español según la solicitud del usuario.")
+            appendLine("Solicitud: $requestText")
+            appendLine("REGLAS ESTRICTAS DE SEGURIDAD:")
+            appendLine("- PROHIBIDO generar código JavaScript, Kotlin, Python, HTML, scripts, URLs o eval().")
+            appendLine("- Si es CALCULATOR o CONVERTER, `formulaOrRules` DEBE usar únicamente números, las `key` exactas de `inputs` (ASCII sin tildes ni espacios), operadores (+ - * / % ^) y funciones seguras: pow(a,b), sqrt(a), abs(a), round(a,dec), floor(a), ceil(a), min(a,b), max(a,b), clamp(x,lo,hi), if(cond,a,b), log(a), ln(a), exp(a).")
+            appendLine("- Incluye valores por defecto realistas en `defaultValue` para que se pueda probar al instante.")
+            appendLine("- Usa `{{result}}` y `{{key}}` dentro de `outputTemplate`.")
+            appendLine("Ejemplo para interés compuesto: inputs=[capital, tasa_anual, anios], formulaOrRules='round(capital * pow(1 + tasa_anual / 100, anios), 2)', outputTemplate='Monto final: {{result}} (Capital {{capital}} al {{tasa_anual}}% durante {{anios}} años)'.")
+        }
+
+        return runWithFallback(primaryToolForgeModel, fallbackToolForgeModel) { model, engineLabel ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            val rawJson = buffer.toString()
+            if (rawJson.isBlank()) {
+                throw IllegalStateException("El modelo no devolvió la definición JSON de la herramienta.")
+            }
+            val json = JSONObject(rawJson)
+            val inputsArr = json.optJSONArray("inputs")
+            val inputs = if (inputsArr != null) {
+                (0 until inputsArr.length()).mapNotNull { idx ->
+                    val f = inputsArr.optJSONObject(idx) ?: return@mapNotNull null
+                    val rawKey = f.optString("key").trim().lowercase().replace(Regex("[^a-z0-9_]"), "_")
+                    if (rawKey.isBlank()) return@mapNotNull null
+                    CustomToolInputField(
+                        key = rawKey,
+                        label = f.optString("label", rawKey).trim(),
+                        type = f.optString("type", "NUMBER").uppercase(),
+                        defaultValue = f.optString("defaultValue", "0").trim(),
+                        unit = f.optString("unit", "").trim()
+                    )
+                }
+            } else emptyList()
+
+            val kwArr = json.optJSONArray("triggerKeywords")
+            val keywords = if (kwArr != null) {
+                (0 until kwArr.length()).mapNotNull { kwArr.optString(it).trim().lowercase().takeIf { s -> s.isNotBlank() } }
+            } else emptyList()
+
+            val chkArr = json.optJSONArray("checklistItems")
+            val checklist = if (chkArr != null) {
+                (0 until chkArr.length()).mapNotNull { chkArr.optString(it).trim().takeIf { s -> s.isNotBlank() } }
+            } else emptyList()
+
+            val safeId = json.optString("id", "tool_${System.currentTimeMillis()}")
+                .lowercase()
+                .replace(Regex("[^a-z0-9_]"), "_")
+                .ifBlank { "tool_${System.currentTimeMillis()}" }
+
+            val tool = CustomToolDefinition(
+                id = "${safeId}_${System.currentTimeMillis() % 10000}",
+                name = json.getString("name").trim(),
+                description = json.optString("description", "").trim(),
+                kind = CustomToolKind.fromString(json.optString("kind", "CALCULATOR")),
+                triggerKeywords = keywords,
+                inputs = inputs,
+                formulaOrRules = json.optString("formulaOrRules", "").trim(),
+                outputTemplate = json.optString("outputTemplate", "Resultado: {{result}}").trim(),
+                checklistItems = checklist,
+                engineUsed = engineLabel
+            )
+            val validation = ToolForgeEngine.validate(tool)
+            if (!validation.isValid) {
+                throw IllegalStateException(validation.error ?: "La herramienta generada no superó la validación de seguridad.")
+            }
+            tool
         }
     }
 }

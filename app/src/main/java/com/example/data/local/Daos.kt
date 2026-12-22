@@ -108,3 +108,26 @@ interface LocalNoteDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface CustomToolDao {
+    @Query("SELECT * FROM custom_tools ORDER BY createdAtMs DESC")
+    fun observeAll(): Flow<List<CustomToolEntity>>
+
+    @Query("SELECT * FROM custom_tools ORDER BY createdAtMs DESC")
+    suspend fun getAllOnce(): List<CustomToolEntity>
+
+    @Query("SELECT COUNT(*) FROM custom_tools")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(tool: CustomToolEntity)
+
+    @Query("UPDATE custom_tools SET usageCount = usageCount + 1 WHERE id = :id")
+    suspend fun incrementUsage(id: String)
+
+    @Query("DELETE FROM custom_tools WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM custom_tools")
+    suspend fun clearAll()
+}

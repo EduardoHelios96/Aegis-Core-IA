@@ -41,6 +41,10 @@ class PreferencesManager(context: Context) {
     private val _autoCacheOnlineAnswers = MutableStateFlow(prefs.getBoolean(KEY_AUTO_CACHE_ONLINE, false))
     val autoCacheOnlineAnswers: StateFlow<Boolean> = _autoCacheOnlineAnswers.asStateFlow()
 
+    // ToolForge dynamic custom tool synthesis permission (STRICTLY OFF by default!)
+    private val _toolForgeEnabled = MutableStateFlow(prefs.getBoolean(KEY_TOOL_FORGE, false))
+    val toolForgeEnabled: StateFlow<Boolean> = _toolForgeEnabled.asStateFlow()
+
     fun setAirGappedMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AIR_GAPPED, enabled).apply()
         _airGappedMode.value = enabled
@@ -96,6 +100,11 @@ class PreferencesManager(context: Context) {
         _autoCacheOnlineAnswers.value = enabled
     }
 
+    fun setToolForgeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TOOL_FORGE, enabled).apply()
+        _toolForgeEnabled.value = enabled
+    }
+
     companion object {
         private const val KEY_AIR_GAPPED = "air_gapped_mode"
         private const val KEY_PREFER_ONLINE = "prefer_online_gemini"
@@ -107,5 +116,6 @@ class PreferencesManager(context: Context) {
         private const val KEY_BG_WAKE_WORD = "perm_bg_wake_word"
         private const val KEY_WAKE_WORD = "custom_wake_word"
         private const val KEY_AUTO_CACHE_ONLINE = "auto_cache_online_answers"
+        private const val KEY_TOOL_FORGE = "perm_tool_forge_enabled"
     }
 }

@@ -7,7 +7,10 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import com.example.data.local.AegisDatabase
 import com.example.data.local.ChatMessageEntity
+import com.example.data.local.CustomToolEntity
+import com.example.data.local.InfiniteBrainStore
 import com.example.data.local.KnowledgeArticleEntity
+import com.example.data.local.LocalNoteEntity
 import com.example.data.local.PreferencesManager
 import com.example.data.local.SeedKnowledge
 import com.example.data.model.AttachedFileSummary
@@ -20,6 +23,7 @@ import com.example.data.model.ChatInlineAction
 import com.example.data.model.ChatMessageUi
 import com.example.data.model.ConnectorStateUi
 import com.example.data.model.ConnectorType
+import com.example.data.model.CustomToolDefinition
 import com.example.data.model.DeviceDiagnostics
 import com.example.data.model.ExecutionMode
 import com.example.data.model.HarvestProgressSummary
@@ -30,6 +34,7 @@ import com.example.data.model.KnowledgeStats
 import com.example.data.model.LearnedCardSummary
 import com.example.data.model.LocalUtilityCardSummary
 import com.example.data.model.MessageSender
+import com.example.data.model.PendingCustomToolProposal
 import com.example.data.model.PendingPermissionChange
 import com.example.data.model.PendingWriteAction
 import com.example.data.model.PermissionMode
@@ -47,8 +52,10 @@ import com.example.domain.knowledge.CompressionUtil
 import com.example.domain.knowledge.KnowledgeHarvester
 import com.example.domain.security.SafetyEngine
 import com.example.domain.tools.LocalToolsCoordinator
+import com.example.domain.tools.ToolForgeEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -70,6 +77,15 @@ class AegisRepository(private val context: Context) {
     private val auditLogDao = db.auditLogDao()
     private val chatDao = db.chatDao()
     private val localNoteDao = db.localNoteDao()
+    private val customToolDao = db.customToolDao()
+
+    val infiniteBrainStore = InfiniteBrainStore(
+        context = context,
+        knowledgeDao = knowledgeDao,
+        customToolDao = customToolDao,
+        localNoteDao = localNoteDao,
+        auditLogDao = auditLogDao
+    )
 
     val prefs = PreferencesManager(context)
     val safetyEngine = SafetyEngine()
@@ -77,25 +93,52 @@ class AegisRepository(private val context: Context) {
     val connectorsManager = ConnectorsManager(connectorDao, auditLogDao, safetyEngine)
     val deviceControlBridge = DeviceControlBridge(connectorsManager)
     val fileReaderEngine = FileReaderEngine(context, safetyEngine)
-    val knowledgeHarvester = KnowledgeHarvester(knowledgeDao, geminiEngine, safetyEngine, connectorsManager)
-    val localToolsCoordinator = LocalToolsCoordinator(localNoteDao, knowledgeDao, connectorsManager, prefs)
+    val knowledgeHarvester = KnowledgeHarvester(
+        knowledgeDao = knowledgeDao,
+        geminiEngine = geminiEngine,
+        safetyEngine = safetyEngine,
+        connectorsManager = connectorsManager,
+        deviceFreeBytesProvider = { infiniteBrainStore.getRealDeviceStorageTelemetry().freeDeviceBytes }
+    )
+    val localToolsCoordinator = LocalToolsCoordinator(
+        localNoteDao = localNoteDao,
+        knowledgeDao = knowledgeDao,
+        connectorsManager = connectorsManager,
+        prefs = prefs,
+        customToolsCountProvider = { infiniteBrainStore.getAllCustomToolsOnce().size }
+    )
     private val agentOrchestrator = AgentOrchestrator(safetyEngine, connectorsManager, geminiEngine, deviceControlBridge)
 
-    val articlesFlow: Flow<List<KnowledgeArticleUi>> = knowledgeDao.observeAllArticles().map { rows ->
+    val articlesFlow: Flow<List<KnowledgeArticleUi>> = infiniteBrainStore.observeKnowledgeEntries().map { rows ->
         rows.map { it.toUi() }
     }
 
-    val knowledgeStatsFlow: Flow<KnowledgeStats> = articlesFlow.map { list ->
+    val customToolsFlow: Flow<List<CustomToolDefinition>> = infiniteBrainStore.observeCustomTools().map { rows ->
+        rows.mapNotNull { entity ->
+            ToolForgeEngine.fromJson(entity.definitionJson)?.copy(
+                usageCount = entity.usageCount,
+                createdAtMs = entity.createdAtMs
+            )
+        }
+    }
+
+    val knowledgeStatsFlow: Flow<KnowledgeStats> = combine(articlesFlow, customToolsFlow) { list, tools ->
         val orig = list.sumOf { it.originalBytes.toLong() }
         val comp = list.sumOf { it.compressedBytes.toLong() }
         val avg = if (orig > 0L) (((orig - comp).toDouble() / orig.toDouble()) * 100.0).toInt().coerceIn(0, 95) else 0
+        val storage = infiniteBrainStore.getRealDeviceStorageTelemetry()
         KnowledgeStats(
             articleCount = list.size,
             totalOriginalBytes = orig,
             totalCompressedBytes = comp,
             averageRatioPercent = avg,
             seedCount = list.count { it.isSeed },
-            learnedCount = list.count { !it.isSeed }
+            learnedCount = list.count { !it.isSeed },
+            customToolsCount = tools.size,
+            deviceFreeBytes = storage.freeDeviceBytes,
+            deviceTotalBytes = storage.totalDeviceBytes,
+            dbFileBytes = storage.dbFileBytes,
+            usingInMemoryFallback = storage.usingInMemoryFallback
         )
     }
 
@@ -313,6 +356,7 @@ class AegisRepository(private val context: Context) {
             strictShield = prefs.strictPromptShield.value,
             redactPii = prefs.piiRedactionEnabled.value,
             accessibilityPermissionEnabled = prefs.accessibilityControlEnabled.value,
+            toolForgeEnabled = prefs.toolForgeEnabled.value,
             autoCacheOnlineAnswers = prefs.autoCacheOnlineAnswers.value,
             getCurrentMode = { currentExecutionMode() },
             applyModeCommand = { cmd ->
@@ -334,6 +378,12 @@ class AegisRepository(private val context: Context) {
                 }
             },
             harvestTopicLive = { topic -> harvestTopicIntoLiveChatMessage(topic) },
+            synthesizeCustomTool = { reqText -> runCatching { geminiEngine.synthesizeCustomTool(reqText) } },
+            findCustomToolByQuery = { q ->
+                val saved = infiniteBrainStore.getAllCustomToolsOnce()
+                    .mapNotNull { ToolForgeEngine.fromJson(it.definitionJson)?.copy(usageCount = it.usageCount, createdAtMs = it.createdAtMs) }
+                ToolForgeEngine.matchCustomToolByPrompt(q, saved)
+            },
             autoCacheAnswer = { query, answer, engineLabel -> autoCacheOnlineAnswer(query, answer, engineLabel) },
             buildCapabilitiesSnapshot = { localToolsCoordinator.buildCapabilitiesSnapshot() },
             executeLocalTool = { toolReq -> localToolsCoordinator.execute(toolReq) }
@@ -361,7 +411,8 @@ class AegisRepository(private val context: Context) {
                         capabilitiesCard = response.capabilitiesCard,
                         utilityCard = response.utilityCard,
                         pendingPermissionChange = response.pendingPermissionChange,
-                        harvestProgress = response.harvestProgress
+                        harvestProgress = response.harvestProgress,
+                        pendingToolProposal = response.pendingToolProposal
                     )
                 )
             )
@@ -713,6 +764,108 @@ class AegisRepository(private val context: Context) {
         }
     }
 
+    suspend fun resolveToolProposal(message: ChatMessageUi, approve: Boolean): Result<String> = withContext(Dispatchers.IO) {
+        val proposal = message.pendingToolProposal ?: return@withContext Result.failure(IllegalStateException("Propuesta no encontrada."))
+        val updatedProposal = proposal.copy(resolved = true, approved = approve)
+        val updatedMeta = encodeUiMeta(
+            showBadge = message.showEngineBadge,
+            defaultPlanExpanded = message.defaultPlanExpanded,
+            compactSocial = message.compactSocial,
+            inlineAction = message.inlineAction,
+            learnedCard = message.learnedCard,
+            attachedFile = message.attachedFile,
+            secondaryActions = message.secondaryActions,
+            capabilitiesCard = message.capabilitiesCard,
+            utilityCard = message.utilityCard,
+            pendingPermissionChange = message.pendingPermissionChange,
+            harvestProgress = message.harvestProgress,
+            pendingToolProposal = updatedProposal
+        )
+        chatDao.updateUiMetaJson(message.id, updatedMeta)
+
+        if (!approve) {
+            connectorsManager.logAudit(
+                service = "ToolForge",
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Propuesta de herramienta rechazada (HITL)",
+                detail = proposal.tool.name
+            )
+            chatDao.insert(
+                ChatMessageEntity(
+                    sender = MessageSender.SYSTEM_SECURITY.name,
+                    content = "Herramienta **${proposal.tool.name}** cancelada. No se guardó nada.",
+                    engineBadge = "ToolForge · Cancelado",
+                    timestampMs = System.currentTimeMillis(),
+                    planStepsJson = "",
+                    sourcesCitedCsv = "",
+                    pendingActionJson = "",
+                    safetyFlagsCsv = "",
+                    uiMetaJson = encodeUiMeta(showBadge = true, defaultPlanExpanded = false, compactSocial = true, inlineAction = null, learnedCard = null)
+                )
+            )
+            return@withContext Result.success("Herramienta cancelada.")
+        }
+
+        val validation = ToolForgeEngine.validate(proposal.tool)
+        if (!validation.isValid) {
+            return@withContext Result.failure(IllegalStateException(validation.error ?: "Herramienta inválida."))
+        }
+        val entity = CustomToolEntity(
+            id = proposal.tool.id,
+            name = proposal.tool.name,
+            description = proposal.tool.description,
+            kind = proposal.tool.kind.name,
+            triggerKeywordsCsv = proposal.tool.triggerKeywords.joinToString(","),
+            definitionJson = ToolForgeEngine.toJson(proposal.tool),
+            usageCount = 0,
+            createdAtMs = System.currentTimeMillis()
+        )
+        infiniteBrainStore.upsertCustomTool(entity)
+        connectorsManager.logAudit(
+            service = "ToolForge",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Herramienta propia guardada offline (HITL aprobado)",
+            detail = "${proposal.tool.name} (${proposal.tool.kind.displayName})"
+        )
+        chatDao.insert(
+            ChatMessageEntity(
+                sender = MessageSender.AGENT.name,
+                content = "✅ **${proposal.tool.name}** guardada en **Cerebro → Herramientas Propias**. Ya puedes usarla **100% offline**.",
+                engineBadge = "ToolForge · Guardado",
+                timestampMs = System.currentTimeMillis(),
+                planStepsJson = "",
+                sourcesCitedCsv = "",
+                pendingActionJson = "",
+                safetyFlagsCsv = "",
+                uiMetaJson = encodeUiMeta(
+                    showBadge = true,
+                    defaultPlanExpanded = false,
+                    compactSocial = true,
+                    inlineAction = ChatInlineAction(InlineActionType.OPEN_CUSTOM_TOOLS, "Abrir Herramientas Propias"),
+                    learnedCard = null
+                )
+            )
+        )
+        Result.success("Herramienta «${proposal.tool.name}» guardada offline.")
+    }
+
+    suspend fun deleteCustomTool(id: String) = withContext(Dispatchers.IO) {
+        infiniteBrainStore.deleteCustomTool(id)
+        connectorsManager.logAudit(
+            service = "ToolForge",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Herramienta propia eliminada",
+            detail = id
+        )
+    }
+
+    suspend fun recordCustomToolUsage(id: String) = withContext(Dispatchers.IO) {
+        infiniteBrainStore.incrementToolUsage(id)
+    }
+
     suspend fun learnFromSource(
         sourceOrUrl: String,
         preferredCategory: KnowledgeCategory?
@@ -858,10 +1011,13 @@ class AegisRepository(private val context: Context) {
 
     suspend fun exportLocalMemoryJson(): String = withContext(Dispatchers.IO) {
         val articles = knowledgeDao.getAllArticlesOnce()
+        val tools = infiniteBrainStore.getAllCustomToolsOnce()
+        val notes = infiniteBrainStore.getAllNotesOnce()
         val logs = auditLogDao.getAllOnce()
         val root = JSONObject()
         root.put("app", "Aegis Core")
-        root.put("version", 3)
+        root.put("version", 4)
+        root.put("storageBackend", if (infiniteBrainStore.isUsingFallback) "memory-fallback" else "room-sqlite-unlimited")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("airGapped", prefs.airGappedMode.value)
         root.put("articlesCount", articles.size)
@@ -882,16 +1038,36 @@ class AegisRepository(private val context: Context) {
             )
         }
         root.put("knowledgeIndex", arr)
+
+        val toolsArr = JSONArray()
+        for (t in tools) {
+            runCatching { JSONObject(t.definitionJson) }.onSuccess { toolsArr.put(it) }
+        }
+        root.put("customToolsCount", toolsArr.length())
+        root.put("customTools", toolsArr)
+
+        val notesArr = JSONArray()
+        for (n in notes) {
+            notesArr.put(
+                JSONObject()
+                    .put("content", n.content)
+                    .put("isTask", n.isTask)
+                    .put("isDone", n.isDone)
+                    .put("createdAtMs", n.createdAtMs)
+            )
+        }
+        root.put("userNotes", notesArr)
         root.put("auditEventsCount", logs.size)
         root.toString(2)
     }
 
-    suspend fun importLocalMemoryJson(rawJson: String): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
+    suspend fun importLocalMemoryJson(rawJson: String): Result<Triple<Int, Int, Int>> = withContext(Dispatchers.IO) {
         runCatching {
             val root = JSONObject(rawJson)
-            val arr = root.getJSONArray("knowledgeIndex")
+            val arr = root.optJSONArray("knowledgeIndex") ?: JSONArray()
             var added = 0
             var merged = 0
+            var importedTools = 0
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val title = obj.optString("title").trim()
@@ -915,19 +1091,65 @@ class AegisRepository(private val context: Context) {
                 )
                 res.onSuccess { if (it.merged) merged++ else added++ }
             }
+
+            // Restore validated declarative custom tools
+            val toolsArr = root.optJSONArray("customTools")
+            if (toolsArr != null) {
+                for (i in 0 until toolsArr.length()) {
+                    val toolObj = toolsArr.optJSONObject(i) ?: continue
+                    val def = ToolForgeEngine.fromJson(toolObj.toString()) ?: continue
+                    if (ToolForgeEngine.validate(def).isValid) {
+                        infiniteBrainStore.upsertCustomTool(
+                            CustomToolEntity(
+                                id = def.id,
+                                name = def.name,
+                                description = def.description,
+                                kind = def.kind.name,
+                                triggerKeywordsCsv = def.triggerKeywords.joinToString(","),
+                                definitionJson = ToolForgeEngine.toJson(def),
+                                usageCount = def.usageCount,
+                                createdAtMs = def.createdAtMs
+                            )
+                        )
+                        importedTools++
+                    }
+                }
+            }
+
+            // Restore user notes non-destructively (skip exact duplicate text)
+            val notesArr = root.optJSONArray("userNotes")
+            if (notesArr != null) {
+                val existingTexts = infiniteBrainStore.getAllNotesOnce().map { it.content.trim().lowercase() }.toMutableSet()
+                for (i in 0 until notesArr.length()) {
+                    val nObj = notesArr.optJSONObject(i) ?: continue
+                    val content = nObj.optString("content").trim()
+                    if (content.isNotBlank() && existingTexts.add(content.lowercase())) {
+                        infiniteBrainStore.insertNote(
+                            LocalNoteEntity(
+                                content = content,
+                                isTask = nObj.optBoolean("isTask", false),
+                                isDone = nObj.optBoolean("isDone", false),
+                                createdAtMs = nObj.optLong("createdAtMs", System.currentTimeMillis())
+                            )
+                        )
+                    }
+                }
+            }
+
             connectorsManager.logAudit(
                 service = "Cerebro Offline",
                 operation = AuditOperation.KNOWLEDGE,
                 decision = AuditDecision.ALLOWED,
-                reason = "Respaldo JSON importado",
-                detail = "+$added nuevas · $merged fusionadas"
+                reason = "Respaldo JSON completo importado",
+                detail = "+$added fichas · $merged fusionadas · +$importedTools herramientas"
             )
-            added to merged
+            Triple(added, merged, importedTools)
         }
     }
 
     suspend fun wipeAndReseedMemory() = withContext(Dispatchers.IO) {
         knowledgeDao.clearAll()
+        infiniteBrainStore.clearCustomTools()
         chatDao.clearAll()
         auditLogDao.clearAll()
         seedKnowledgeInternal()
@@ -982,7 +1204,8 @@ class AegisRepository(private val context: Context) {
             capabilitiesCard = meta.capabilitiesCard,
             utilityCard = meta.utilityCard,
             pendingPermissionChange = meta.pendingPermissionChange,
-            harvestProgress = meta.harvestProgress
+            harvestProgress = meta.harvestProgress,
+            pendingToolProposal = meta.pendingToolProposal
         )
     }
 
@@ -997,7 +1220,8 @@ class AegisRepository(private val context: Context) {
         val capabilitiesCard: CapabilitiesCardSummary? = null,
         val utilityCard: LocalUtilityCardSummary? = null,
         val pendingPermissionChange: PendingPermissionChange? = null,
-        val harvestProgress: HarvestProgressSummary? = null
+        val harvestProgress: HarvestProgressSummary? = null,
+        val pendingToolProposal: PendingCustomToolProposal? = null
     )
 
     private fun encodeUiMeta(
@@ -1011,7 +1235,8 @@ class AegisRepository(private val context: Context) {
         capabilitiesCard: CapabilitiesCardSummary? = null,
         utilityCard: LocalUtilityCardSummary? = null,
         pendingPermissionChange: PendingPermissionChange? = null,
-        harvestProgress: HarvestProgressSummary? = null
+        harvestProgress: HarvestProgressSummary? = null,
+        pendingToolProposal: PendingCustomToolProposal? = null
     ): String {
         val o = JSONObject()
             .put("sb", showBadge)
@@ -1122,6 +1347,16 @@ class AegisRepository(private val context: Context) {
                     .put("fn", harvestProgress.isFinished)
                     .put("er", harvestProgress.hasError)
                     .put("ct", tArr)
+            )
+        }
+        if (pendingToolProposal != null) {
+            o.put(
+                "tp",
+                JSONObject()
+                    .put("id", pendingToolProposal.proposalId)
+                    .put("rs", pendingToolProposal.resolved)
+                    .put("ap", pendingToolProposal.approved)
+                    .put("def", ToolForgeEngine.toJson(pendingToolProposal.tool))
             )
         }
         return o.toString()
@@ -1245,6 +1480,18 @@ class AegisRepository(private val context: Context) {
                     completedTitles = titles
                 )
             } else null
+            val tpObj = o.optJSONObject("tp")
+            val toolProposal = if (tpObj != null) {
+                val def = ToolForgeEngine.fromJson(tpObj.optString("def"))
+                if (def != null) {
+                    PendingCustomToolProposal(
+                        proposalId = tpObj.optString("id"),
+                        tool = def,
+                        resolved = tpObj.optBoolean("rs", false),
+                        approved = tpObj.optBoolean("ap", false)
+                    )
+                } else null
+            } else null
             UiMeta(
                 showBadge = o.optBoolean("sb", true),
                 defaultPlanExpanded = o.optBoolean("dp", false),
@@ -1256,7 +1503,8 @@ class AegisRepository(private val context: Context) {
                 capabilitiesCard = capabilities,
                 utilityCard = utility,
                 pendingPermissionChange = pendingPerm,
-                harvestProgress = harvestProg
+                harvestProgress = harvestProg,
+                pendingToolProposal = toolProposal
             )
         }.getOrDefault(UiMeta())
     }

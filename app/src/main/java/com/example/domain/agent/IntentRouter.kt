@@ -78,6 +78,9 @@ object IntentRouter {
     private val harvestVerbsRegex = Regex(
         "\\b(?:busca(?:\\s+en\\s+internet)?\\s+y\\s+aprende|aprende\\s+todo|lo\\s+esencial\\s+sobre|lo\\s+mas\\s+importante\\s+de|actualiza\\s+(?:mi|tu)\\s+cerebro|agrega(?:lo)?\\s+comprimido|guarda(?:lo)?\\s+comprimido|cosecha\\s+(?:sobre|de)|aprende\\s+y\\s+guarda\\s+esta\\s+url)\\b"
     )
+    private val createToolRegex = Regex(
+        "\\b(?:crea|crear|inventa|inventar|agrega|agregar|disena|diseña|diseñar|genera|generar|construye|construir|fabrica|haz|hazme)\\s+(?:una?|un|otra?)\\s+(?:herramienta|utilidad|calculadora|calculador|conversor|plantilla|checklist|analizador|mini\\s*app|funcion\\s+offline)\\b"
+    )
 
     private val urlRegex = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)
 
@@ -230,9 +233,19 @@ object IntentRouter {
             norm.contains("desconecta internet") || norm.contains("sin conexion")) &&
             enableOfflineRegex.containsMatchIn(norm)
 
+        val hasCreateToolVerb = createToolRegex.containsMatchIn(norm)
         val hasHarvestVerb = harvestVerbsRegex.containsMatchIn(norm)
         val hasLearnVerb = learnVerbsRegex.containsMatchIn(norm)
         val foundUrl = urlRegex.find(trimmed)?.value
+
+        if (hasCreateToolVerb) {
+            return RoutedIntent(
+                type = IntentType.CREATE_TOOL,
+                autoSwitchOnlineBeforeLearn = wantsOnline,
+                learnTopic = trimmed,
+                cleanQuery = trimmed
+            )
+        }
 
         if (hasHarvestVerb) {
             val extractedTopic = extractHarvestTopic(trimmed, foundUrl)

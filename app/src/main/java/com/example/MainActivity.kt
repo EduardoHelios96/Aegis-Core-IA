@@ -109,6 +109,8 @@ private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
     val devicePermissions by viewModel.devicePermissions.collectAsStateWithLifecycle()
     val knowledgeStats by viewModel.knowledgeStats.collectAsStateWithLifecycle()
     val articles by viewModel.filteredArticles.collectAsStateWithLifecycle()
+    val customTools by viewModel.customTools.collectAsStateWithLifecycle()
+    val highlightCustomTools by viewModel.highlightCustomTools.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val learnState by viewModel.learnState.collectAsStateWithLifecycle()
@@ -245,6 +247,7 @@ private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
                             onSendMessage = { viewModel.sendMessage(it, speakInLive = false) },
                             onResolveHitl = viewModel::resolveHitl,
                             onResolvePermissionChange = viewModel::resolvePermissionChange,
+                            onResolveToolProposal = viewModel::resolveToolProposal,
                             onInlineAction = viewModel::handleInlineAction,
                             onNavigateTab = viewModel::selectTab,
                             onNotify = viewModel::showNotice
@@ -252,6 +255,9 @@ private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
                         AppTab.KNOWLEDGE -> KnowledgeScreen(
                             stats = knowledgeStats,
                             articles = articles,
+                            customTools = customTools,
+                            highlightCustomTools = highlightCustomTools,
+                            onConsumeHighlightCustomTools = viewModel::consumeHighlightCustomTools,
                             searchQuery = searchQuery,
                             selectedCategory = selectedCategory,
                             learnState = learnState,
@@ -264,6 +270,8 @@ private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
                             onLearnFromSource = viewModel::learnFromSource,
                             onResetLearnState = viewModel::resetLearnState,
                             onDeleteArticle = viewModel::deleteArticle,
+                            onDeleteCustomTool = viewModel::deleteCustomTool,
+                            onRecordCustomToolUsage = viewModel::recordCustomToolUsage,
                             onExportJson = viewModel::exportMemoryJson,
                             onImportJson = viewModel::importMemoryJson,
                             onNotify = viewModel::showNotice
@@ -292,6 +300,7 @@ private fun AegisCoreApp(viewModel: AegisViewModel = viewModel()) {
                             onToggleScreenPerm = viewModel::setScreenReadPermission,
                             onToggleAccessibilityPerm = viewModel::setAccessibilityPermission,
                             onToggleWakeWordPerm = viewModel::setBackgroundWakeWordPermission,
+                            onToggleToolForgePerm = viewModel::setToolForgePermission,
                             onUpdateWakeWord = viewModel::setWakeWord,
                             onRunSafetyTest = viewModel::runSafetyTest,
                             onExportJson = viewModel::exportMemoryJson,

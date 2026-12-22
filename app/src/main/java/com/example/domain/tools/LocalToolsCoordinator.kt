@@ -28,11 +28,13 @@ class LocalToolsCoordinator(
     private val localNoteDao: LocalNoteDao,
     private val knowledgeDao: KnowledgeDao,
     private val connectorsManager: ConnectorsManager,
-    private val prefs: PreferencesManager
+    private val prefs: PreferencesManager,
+    private val customToolsCountProvider: suspend () -> Int = { 0 }
 ) {
     suspend fun buildCapabilitiesSnapshot(): CapabilitiesCardSummary {
         val articles = knowledgeDao.getAllArticlesOnce()
         val notes = localNoteDao.getAllOnce()
+        val customToolsCount = customToolsCountProvider()
         val categoryCounts = articles.groupingBy { KnowledgeCategory.fromString(it.category).displayName }.eachCount()
         val categorySummary = if (categoryCounts.isEmpty()) {
             "Sin artículos indexados aún."
@@ -57,6 +59,7 @@ class LocalToolsCoordinator(
             prefs.accessibilityControlEnabled.value ||
             prefs.backgroundWakeWordEnabled.value
 
+        val toolForgeStatus = if (prefs.toolForgeEnabled.value) "ON" else "OFF"
         val sections = listOf(
             CapabilitiesSection(
                 iconKey = "brain",
@@ -64,6 +67,13 @@ class LocalToolsCoordinator(
                 detail = "${articles.size} artículos comprimidos · $categorySummary",
                 statusBadge = "${articles.size} DOCS",
                 isActive = articles.isNotEmpty()
+            ),
+            CapabilitiesSection(
+                iconKey = "tool_forge",
+                title = "Auto-generar herramientas",
+                detail = "Permiso: $toolForgeStatus · $customToolsCount herramienta(s) propia(s) guardada(s) offline (sin eval(), solo fórmulas/plantillas seguras).",
+                statusBadge = if (prefs.toolForgeEnabled.value) "$customToolsCount PROPIAS" else "OFF",
+                isActive = prefs.toolForgeEnabled.value
             ),
             CapabilitiesSection(
                 iconKey = "files",
@@ -279,7 +289,8 @@ class LocalToolsCoordinator(
             "Cámara: ${if (prefs.cameraAccessEnabled.value) "ON" else "OFF"}",
             "Lectura de pantalla: ${if (prefs.screenReadEnabled.value) "ON" else "OFF"}",
             "Accesibilidad/Control: ${if (prefs.accessibilityControlEnabled.value) "ON" else "OFF"}",
-            "Voz 2º plano: ${if (prefs.backgroundWakeWordEnabled.value) "ON (${prefs.wakeWord.value})" else "OFF"}"
+            "Voz 2º plano: ${if (prefs.backgroundWakeWordEnabled.value) "ON (${prefs.wakeWord.value})" else "OFF"}",
+            "Auto-generar herramientas: ${if (prefs.toolForgeEnabled.value) "ON" else "OFF"}"
         )
         return AgentResponseEnvelope(
             content = "Estado real actual de tus permisos locales:",
@@ -314,15 +325,16 @@ class LocalToolsCoordinator(
         prefs.setScreenReadEnabled(false)
         prefs.setAccessibilityControlEnabled(false)
         prefs.setBackgroundWakeWordEnabled(false)
+        prefs.setToolForgeEnabled(false)
         connectorsManager.logAudit(
             service = "Control de Permisos",
             operation = AuditOperation.SECURITY,
             decision = AuditDecision.BLOCKED,
             reason = "Bloqueo total solicitado por chat",
-            detail = "Conectores desconectados (Ninguno) y sensores/control apagados."
+            detail = "Conectores desconectados (Ninguno), sensores y ToolForge apagados."
         )
         return AgentResponseEnvelope(
-            content = "🔒 **Bloqueo total aplicado.** Desconecté WhatsApp, Gmail y Drive (**Ninguno**) y apagué Cámara, Pantalla, Accesibilidad y voz en segundo plano.",
+            content = "🔒 **Bloqueo total aplicado.** Desconecté WhatsApp, Gmail y Drive (**Ninguno**) y apagué Cámara, Pantalla, Accesibilidad, voz en segundo plano y Auto-generar herramientas.",
             engineBadge = "BLOQUEO TOTAL",
             utilityCard = LocalUtilityCardSummary(
                 toolKind = "PERMISSIONS",
@@ -331,7 +343,7 @@ class LocalToolsCoordinator(
                 subtitle = "Puedes reactivar permisos individualmente cuando lo decidas.",
                 bullets = listOf(
                     "WhatsApp / Gmail / Drive: Desconectado (Ninguno)",
-                    "Cámara / Pantalla / Accesibilidad / Voz 2º plano: OFF"
+                    "Cámara / Pantalla / Accesibilidad / Voz / ToolForge: OFF"
                 )
             ),
             inlineAction = ChatInlineAction(
@@ -403,6 +415,7 @@ class LocalToolsCoordinator(
                 PermissionTargetKind.SCREEN_READ -> "Lectura de Pantalla"
                 PermissionTargetKind.ACCESSIBILITY -> "Accesibilidad y Control de Apps"
                 PermissionTargetKind.WAKE_WORD -> "Activación por Voz en 2º Plano"
+                PermissionTargetKind.TOOL_FORGE -> "Auto-generar herramientas"
                 PermissionTargetKind.CONNECTOR -> "Conector"
             }
 
@@ -473,6 +486,7 @@ class LocalToolsCoordinator(
             PermissionTargetKind.SCREEN_READ -> prefs.setScreenReadEnabled(enabled)
             PermissionTargetKind.ACCESSIBILITY -> prefs.setAccessibilityControlEnabled(enabled)
             PermissionTargetKind.WAKE_WORD -> prefs.setBackgroundWakeWordEnabled(enabled)
+            PermissionTargetKind.TOOL_FORGE -> prefs.setToolForgeEnabled(enabled)
             PermissionTargetKind.CONNECTOR -> Unit
         }
     }

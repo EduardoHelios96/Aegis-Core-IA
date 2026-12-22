@@ -11,6 +11,7 @@ import com.example.data.model.ChatInlineAction
 import com.example.data.model.ChatMessageUi
 import com.example.data.model.ConnectorStateUi
 import com.example.data.model.ConnectorType
+import com.example.data.model.CustomToolDefinition
 import com.example.data.model.DeviceDiagnostics
 import com.example.data.model.DevicePermissionsState
 import com.example.data.model.ExecutionMode
@@ -87,17 +88,23 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     val autoCacheOnlineAnswers: StateFlow<Boolean> = repo.prefs.autoCacheOnlineAnswers
 
     val devicePermissions: StateFlow<DevicePermissionsState> = combine(
-        repo.prefs.cameraAccessEnabled,
-        repo.prefs.screenReadEnabled,
-        repo.prefs.accessibilityControlEnabled,
-        repo.prefs.backgroundWakeWordEnabled,
-        repo.prefs.wakeWord
-    ) { cam, screen, acc, bgVoice, wake ->
+        combine(
+            repo.prefs.cameraAccessEnabled,
+            repo.prefs.screenReadEnabled,
+            repo.prefs.accessibilityControlEnabled
+        ) { cam, screen, acc -> Triple(cam, screen, acc) },
+        combine(
+            repo.prefs.backgroundWakeWordEnabled,
+            repo.prefs.toolForgeEnabled,
+            repo.prefs.wakeWord
+        ) { bgVoice, toolForge, wake -> Triple(bgVoice, toolForge, wake) }
+    ) { (cam, screen, acc), (bgVoice, toolForge, wake) ->
         DevicePermissionsState(
             cameraAccess = cam,
             screenRead = screen,
             accessibilityControl = acc,
             backgroundWakeWord = bgVoice,
+            toolForgeEnabled = toolForge,
             wakeWord = wake
         )
     }.stateIn(
@@ -105,6 +112,19 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         started = SharingStarted.Eagerly,
         initialValue = DevicePermissionsState()
     )
+
+    val customTools: StateFlow<List<CustomToolDefinition>> = repo.customToolsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val _highlightCustomTools = MutableStateFlow(false)
+    val highlightCustomTools: StateFlow<Boolean> = _highlightCustomTools.asStateFlow()
+
+    fun consumeHighlightCustomTools() {
+        _highlightCustomTools.value = false
+    }
 
     val executionMode: StateFlow<ExecutionMode> = combine(
         airGappedMode,
@@ -319,6 +339,29 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     sendMessage("Activa el modo online y busca y aprende lo esencial sobre ${action.payload} y guárdalo comprimido")
                 }
             }
+            InlineActionType.ENABLE_TOOL_FORGE -> {
+                repo.prefs.setToolForgeEnabled(true)
+                _statusToast.value = "Permiso «Auto-generar herramientas» activado."
+                if (action.payload.isNotBlank()) {
+                    sendMessage(action.payload)
+                }
+            }
+            InlineActionType.ENABLE_ONLINE_AND_CREATE_TOOL -> {
+                if (airGappedMode.value) {
+                    _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+                    selectTab(AppTab.SECURITY)
+                    return
+                }
+                _isNetworkConnected.value = repo.isNetworkAvailable()
+                repo.prefs.setPreferOnlineGemini(true)
+                if (action.payload.isNotBlank()) {
+                    sendMessage(action.payload)
+                }
+            }
+            InlineActionType.OPEN_CUSTOM_TOOLS -> {
+                _highlightCustomTools.value = true
+                selectTab(AppTab.KNOWLEDGE)
+            }
             InlineActionType.ENABLE_ONLINE_AND_QUERY -> {
                 if (airGappedMode.value) {
                     _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
@@ -402,6 +445,39 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun setBackgroundWakeWordPermission(enabled: Boolean) {
         repo.prefs.setBackgroundWakeWordEnabled(enabled)
         _statusToast.value = if (enabled) "Wake word «${repo.prefs.wakeWord.value}» habilitado." else "Escucha en segundo plano desactivada."
+    }
+
+    fun setToolForgePermission(enabled: Boolean) {
+        repo.prefs.setToolForgeEnabled(enabled)
+        _statusToast.value = if (enabled) {
+            "Auto-generar herramientas activado (validación segura sin eval)."
+        } else {
+            "Auto-generar herramientas desactivado."
+        }
+    }
+
+    fun resolveToolProposal(message: ChatMessageUi, approve: Boolean) {
+        viewModelScope.launch {
+            val res = repo.resolveToolProposal(message, approve)
+            res.onSuccess { msg ->
+                _statusToast.value = msg
+            }.onFailure { err ->
+                _statusToast.value = err.localizedMessage ?: "No se pudo guardar la herramienta."
+            }
+        }
+    }
+
+    fun deleteCustomTool(id: String) {
+        viewModelScope.launch {
+            repo.deleteCustomTool(id)
+            _statusToast.value = "Herramienta propia eliminada."
+        }
+    }
+
+    fun recordCustomToolUsage(id: String) {
+        viewModelScope.launch {
+            repo.recordCustomToolUsage(id)
+        }
     }
 
     fun setWakeWord(word: String) {
@@ -548,8 +624,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun importMemoryJson(rawJson: String) {
         viewModelScope.launch {
             val res = repo.importLocalMemoryJson(rawJson)
-            res.onSuccess { (added, merged) ->
-                _statusToast.value = "Respaldo importado: +$added nuevas, $merged fusionadas."
+            res.onSuccess { (added, merged, tools) ->
+                val toolMsg = if (tools > 0) ", +$tools herramientas" else ""
+                _statusToast.value = "Respaldo importado: +$added fichas, $merged fusionadas$toolMsg."
             }.onFailure { err ->
                 _statusToast.value = "Error al importar JSON: ${err.localizedMessage ?: "formato inválido"}"
             }

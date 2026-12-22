@@ -133,6 +133,8 @@ enum class IntentType {
     MODE_CONTROL,
     LEARN_KNOWLEDGE,
     HARVEST_KNOWLEDGE,
+    CREATE_TOOL,
+    RUN_CUSTOM_TOOL,
     CONNECTOR_ACTION,
     DEVICE_CONTROL,
     ENCYCLOPEDIA_QUERY
@@ -157,6 +159,9 @@ enum class InlineActionType {
     ENABLE_ONLINE_AND_LEARN,
     ENABLE_ONLINE_AND_QUERY,
     ENABLE_ONLINE_AND_HARVEST,
+    ENABLE_ONLINE_AND_CREATE_TOOL,
+    ENABLE_TOOL_FORGE,
+    OPEN_CUSTOM_TOOLS,
     OPEN_TAB_CONNECTORS,
     OPEN_TAB_KNOWLEDGE,
     OPEN_TAB_SECURITY,
@@ -199,7 +204,8 @@ enum class PermissionTargetKind {
     CAMERA,
     SCREEN_READ,
     ACCESSIBILITY,
-    WAKE_WORD
+    WAKE_WORD,
+    TOOL_FORGE
 }
 
 data class PendingPermissionChange(
@@ -241,7 +247,55 @@ data class DevicePermissionsState(
     val screenRead: Boolean = false,
     val accessibilityControl: Boolean = false,
     val backgroundWakeWord: Boolean = false,
+    val toolForgeEnabled: Boolean = false,
     val wakeWord: String = "Oye Aegis"
+)
+
+enum class CustomToolKind(val displayName: String) {
+    CALCULATOR("Calculadora"),
+    CONVERTER("Conversor"),
+    TEMPLATE("Plantilla"),
+    CHECKLIST("Checklist"),
+    ANALYZER("Analizador");
+
+    companion object {
+        fun fromString(raw: String): CustomToolKind {
+            return entries.firstOrNull {
+                it.name.equals(raw, ignoreCase = true) ||
+                    it.displayName.equals(raw, ignoreCase = true)
+            } ?: CALCULATOR
+        }
+    }
+}
+
+data class CustomToolInputField(
+    val key: String,
+    val label: String,
+    val type: String = "NUMBER", // NUMBER, TEXT, CHECK
+    val defaultValue: String = "",
+    val unit: String = ""
+)
+
+data class CustomToolDefinition(
+    val id: String,
+    val name: String,
+    val description: String,
+    val kind: CustomToolKind,
+    val triggerKeywords: List<String> = emptyList(),
+    val inputs: List<CustomToolInputField> = emptyList(),
+    val formulaOrRules: String,
+    val outputTemplate: String,
+    val checklistItems: List<String> = emptyList(),
+    val engineUsed: String = "ToolForge",
+    val usageCount: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+data class PendingCustomToolProposal(
+    val proposalId: String,
+    val tool: CustomToolDefinition,
+    val resolved: Boolean = false,
+    val approved: Boolean = false
 )
 
 data class ChatMessageUi(
@@ -264,7 +318,8 @@ data class ChatMessageUi(
     val capabilitiesCard: CapabilitiesCardSummary? = null,
     val utilityCard: LocalUtilityCardSummary? = null,
     val pendingPermissionChange: PendingPermissionChange? = null,
-    val harvestProgress: HarvestProgressSummary? = null
+    val harvestProgress: HarvestProgressSummary? = null,
+    val pendingToolProposal: PendingCustomToolProposal? = null
 )
 
 data class KnowledgeArticleUi(
@@ -290,7 +345,12 @@ data class KnowledgeStats(
     val totalCompressedBytes: Long = 0L,
     val averageRatioPercent: Int = 0,
     val seedCount: Int = 0,
-    val learnedCount: Int = 0
+    val learnedCount: Int = 0,
+    val customToolsCount: Int = 0,
+    val deviceFreeBytes: Long = 0L,
+    val deviceTotalBytes: Long = 0L,
+    val dbFileBytes: Long = 0L,
+    val usingInMemoryFallback: Boolean = false
 )
 
 data class ConnectorStateUi(

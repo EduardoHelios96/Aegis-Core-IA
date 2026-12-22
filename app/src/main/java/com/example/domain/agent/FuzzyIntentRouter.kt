@@ -249,9 +249,17 @@ object FuzzyIntentRouter {
         if (normalizedText.isBlank()) return false
         val tokens = normalizedText.split(" ").filter { it.isNotBlank() }
 
-        // Avoid hijacking specific connector/tool/learn questions
-        val specificToolTerms = listOf("nota", "notas", "tarea", "tareas", "permiso", "permisos", "bm25", "aprende", "indexa")
-        if (tokens.any { it in specificToolTerms } && !fuzzyContainsToken(tokens, "ayuda", 1)) {
+        // Avoid hijacking specific connector/tool/learn/ToolForge questions
+        val specificToolTerms = listOf(
+            "nota", "notas", "tarea", "tareas", "permiso", "permisos", "bm25", "aprende", "indexa",
+            "toolforge", "crea", "crear", "inventa", "inventar", "activa", "activar", "desactiva", "desactivar", "habilita", "apaga"
+        )
+        if ((tokens.any { it in specificToolTerms } ||
+                normalizedText.contains("auto-generar") ||
+                normalizedText.contains("generar herramientas") ||
+                normalizedText.contains("tool forge")
+            ) && !fuzzyContainsToken(tokens, "ayuda", 1)
+        ) {
             return false
         }
 

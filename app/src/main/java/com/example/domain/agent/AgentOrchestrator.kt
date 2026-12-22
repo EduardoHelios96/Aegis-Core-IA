@@ -6,6 +6,7 @@ import com.example.data.model.AuditOperation
 import com.example.data.model.CapabilitiesCardSummary
 import com.example.data.model.ChatInlineAction
 import com.example.data.model.ConnectorType
+import com.example.data.model.CustomToolDefinition
 import com.example.data.model.ExecutionMode
 import com.example.data.model.HarvestProgressSummary
 import com.example.data.model.InlineActionType
@@ -13,6 +14,7 @@ import com.example.data.model.IntentType
 import com.example.data.model.KnowledgeArticleUi
 import com.example.data.model.LearnedCardSummary
 import com.example.data.model.LocalUtilityCardSummary
+import com.example.data.model.PendingCustomToolProposal
 import com.example.data.model.PendingPermissionChange
 import com.example.data.model.PendingWriteAction
 import com.example.data.model.PermissionMode
@@ -26,6 +28,7 @@ import com.example.domain.device.DeviceControlBridge
 import com.example.domain.knowledge.CompressionUtil
 import com.example.domain.security.SafetyEngine
 import com.example.domain.tools.LocalToolRequest
+import com.example.domain.tools.ToolForgeEngine
 import java.util.UUID
 
 data class AgentResponseEnvelope(
@@ -47,6 +50,7 @@ data class AgentResponseEnvelope(
     val utilityCard: LocalUtilityCardSummary? = null,
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
+    val pendingToolProposal: PendingCustomToolProposal? = null,
     val openLiveModeRequested: Boolean = false,
     val alreadyInsertedInChat: Boolean = false
 )
@@ -62,12 +66,15 @@ class AgentOrchestrator(
         strictShield: Boolean,
         redactPii: Boolean,
         accessibilityPermissionEnabled: Boolean,
+        toolForgeEnabled: Boolean,
         autoCacheOnlineAnswers: Boolean,
         getCurrentMode: () -> ExecutionMode,
         applyModeCommand: (ModeCommand) -> Pair<Boolean, String>,
         searchOfflineKnowledge: suspend (String) -> List<KnowledgeArticleUi>,
         learnFromSource: suspend (String) -> Result<LearnedCardSummary>,
         harvestTopicLive: suspend (String) -> HarvestProgressSummary,
+        synthesizeCustomTool: suspend (String) -> Result<CustomToolDefinition>,
+        findCustomToolByQuery: suspend (String) -> CustomToolDefinition?,
         autoCacheAnswer: suspend (String, String, String) -> Boolean,
         buildCapabilitiesSnapshot: suspend () -> CapabilitiesCardSummary,
         executeLocalTool: suspend (LocalToolRequest) -> AgentResponseEnvelope
@@ -253,6 +260,37 @@ class AgentOrchestrator(
                 harvestTopicLive = harvestTopicLive
             )
 
+            IntentType.CREATE_TOOL -> handleCreateTool(
+                requestText = routed.cleanQuery.ifBlank { safety.sanitizedText },
+                autoSwitchOnline = routed.autoSwitchOnlineBeforeLearn,
+                toolForgeEnabled = toolForgeEnabled,
+                safetyFlags = safety.flags,
+                getCurrentMode = getCurrentMode,
+                applyModeCommand = applyModeCommand,
+                synthesizeCustomTool = synthesizeCustomTool
+            )
+
+            IntentType.RUN_CUSTOM_TOOL -> {
+                val matched = findCustomToolByQuery(routed.cleanQuery.ifBlank { rawInput })
+                if (matched != null) {
+                    val previewCard = ToolForgeEngine.execute(matched, emptyMap())
+                    AgentResponseEnvelope(
+                        content = "Herramienta propia **${matched.name}** lista (ejecutada con valores por defecto). Puedes editar los valores en **Cerebro → Herramientas Propias**.",
+                        engineBadge = "ToolForge · Offline",
+                        utilityCard = previewCard,
+                        inlineAction = ChatInlineAction(InlineActionType.OPEN_CUSTOM_TOOLS, "Abrir Herramientas Propias"),
+                        compactSocial = true
+                    )
+                } else {
+                    AgentResponseEnvelope(
+                        content = "No encontré esa herramienta propia todavía. Puedes ver o crear herramientas en **Cerebro → Herramientas Propias**.",
+                        engineBadge = "ToolForge · Offline",
+                        inlineAction = ChatInlineAction(InlineActionType.OPEN_CUSTOM_TOOLS, "Ver Herramientas Propias"),
+                        compactSocial = true
+                    )
+                }
+            }
+
             IntentType.CONNECTOR_ACTION -> handleConnectorAction(
                 connector = routed.connectorType ?: ConnectorType.GMAIL,
                 op = routed.connectorOp ?: ConnectorOpType.STATUS,
@@ -262,17 +300,137 @@ class AgentOrchestrator(
                 safetyFlags = safety.flags
             )
 
-            IntentType.ENCYCLOPEDIA_QUERY -> handleEncyclopediaQuery(
-                query = routed.cleanQuery.ifBlank { safety.sanitizedText },
-                sanitizedText = safety.sanitizedText,
-                asksForRelated = routed.asksForRelated,
-                currentMode = initialMode,
-                autoCacheOnlineAnswers = autoCacheOnlineAnswers,
-                safetyFlags = safety.flags,
-                searchOfflineKnowledge = searchOfflineKnowledge,
-                autoCacheAnswer = autoCacheAnswer
+            IntentType.ENCYCLOPEDIA_QUERY -> {
+                val matchedCustomTool = findCustomToolByQuery(routed.cleanQuery.ifBlank { rawInput })
+                if (matchedCustomTool != null && !routed.asksForRelated) {
+                    val resultCard = ToolForgeEngine.execute(matchedCustomTool, emptyMap())
+                    AgentResponseEnvelope(
+                        content = "Encontré tu herramienta propia **${matchedCustomTool.name}** y la ejecuté offline con sus valores base:",
+                        engineBadge = "ToolForge · Offline",
+                        utilityCard = resultCard,
+                        inlineAction = ChatInlineAction(InlineActionType.OPEN_CUSTOM_TOOLS, "Abrir en Herramientas Propias"),
+                        compactSocial = true
+                    )
+                } else {
+                    handleEncyclopediaQuery(
+                        query = routed.cleanQuery.ifBlank { safety.sanitizedText },
+                        sanitizedText = safety.sanitizedText,
+                        asksForRelated = routed.asksForRelated,
+                        currentMode = initialMode,
+                        autoCacheOnlineAnswers = autoCacheOnlineAnswers,
+                        safetyFlags = safety.flags,
+                        searchOfflineKnowledge = searchOfflineKnowledge,
+                        autoCacheAnswer = autoCacheAnswer
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun handleCreateTool(
+        requestText: String,
+        autoSwitchOnline: Boolean,
+        toolForgeEnabled: Boolean,
+        safetyFlags: List<String>,
+        getCurrentMode: () -> ExecutionMode,
+        applyModeCommand: (ModeCommand) -> Pair<Boolean, String>,
+        synthesizeCustomTool: suspend (String) -> Result<CustomToolDefinition>
+    ): AgentResponseEnvelope {
+        // Step 1: Strictly enforce explicit `Auto-generar herramientas` permission (OFF by default)
+        if (!toolForgeEnabled) {
+            connectorsManager.logAudit(
+                service = "ToolForge",
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Permiso Auto-generar herramientas en OFF",
+                detail = requestText.take(90)
+            )
+            return AgentResponseEnvelope(
+                content = "La creación de herramientas propias está bloqueada porque el permiso **Auto-generar herramientas** está en **OFF**.\nActívalo primero para diseñar utilidades seguras (sin `eval()` ni código arbitrario).",
+                engineBadge = "ToolForge · Bloqueado",
+                safetyFlags = safetyFlags,
+                isSecurityBlocked = true,
+                inlineAction = ChatInlineAction(
+                    type = InlineActionType.ENABLE_TOOL_FORGE,
+                    label = "Activar permiso",
+                    payload = requestText
+                ),
+                secondaryActions = listOf(
+                    ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Ir a Seguridad")
+                )
             )
         }
+
+        // Step 2: Check Air-Gapped & Online status
+        var mode = getCurrentMode()
+        if (mode == ExecutionMode.AIR_GAPPED) {
+            return AgentResponseEnvelope(
+                content = "El modo **Air-Gapped** está activo. Desactívalo en Seguridad para que Gemini pueda diseñar la estructura declarativa de esta herramienta.",
+                engineBadge = ExecutionMode.AIR_GAPPED.badgeLabel,
+                safetyFlags = safetyFlags,
+                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Abrir Seguridad")
+            )
+        }
+        if (autoSwitchOnline && mode != ExecutionMode.ONLINE_GEMINI) {
+            applyModeCommand(ModeCommand.ENABLE_ONLINE)
+            mode = getCurrentMode()
+        }
+        if (!mode.canUseCloud()) {
+            return AgentResponseEnvelope(
+                content = if (mode == ExecutionMode.ONLINE_NO_NETWORK) {
+                    "No detecto red para diseñar la nueva herramienta con Gemini en este momento."
+                } else {
+                    "Para diseñar una herramienta personalizada necesito activar **Gemini Online** una sola vez. Después funcionará **100% offline**."
+                },
+                engineBadge = mode.badgeLabel,
+                safetyFlags = safetyFlags,
+                inlineAction = if (mode == ExecutionMode.OFFLINE_LOCAL) {
+                    ChatInlineAction(
+                        type = InlineActionType.ENABLE_ONLINE_AND_CREATE_TOOL,
+                        label = "Activar Online y Diseñar",
+                        payload = requestText
+                    )
+                } else null
+            )
+        }
+
+        // Step 3: Synthesize validated declarative JSON tool (NEVER auto-saves without HITL approval!)
+        val result = synthesizeCustomTool(requestText)
+        return result.fold(
+            onSuccess = { tool ->
+                connectorsManager.logAudit(
+                    service = "ToolForge",
+                    operation = AuditOperation.SECURITY,
+                    decision = AuditDecision.PENDING_HITL,
+                    reason = "Propuesta de herramienta validada (esperando HITL)",
+                    detail = "${tool.name} (${tool.kind.displayName})"
+                )
+                AgentResponseEnvelope(
+                    content = "Diseñé **${tool.name}** usando un esquema declarativo seguro (cero `eval()` ni código ejecutable). Revísala y confirma si deseas guardarla offline:",
+                    engineBadge = "${tool.engineUsed} · HITL",
+                    safetyFlags = safetyFlags,
+                    pendingToolProposal = PendingCustomToolProposal(
+                        proposalId = UUID.randomUUID().toString(),
+                        tool = tool
+                    )
+                )
+            },
+            onFailure = { err ->
+                connectorsManager.logAudit(
+                    service = "ToolForge",
+                    operation = AuditOperation.SECURITY,
+                    decision = AuditDecision.BLOCKED,
+                    reason = "Error o validación fallida en ToolForge",
+                    detail = err.localizedMessage ?: "Esquema inválido"
+                )
+                AgentResponseEnvelope(
+                    content = "No pude crear la herramienta de forma segura: ${err.localizedMessage ?: "error de validación"}.",
+                    engineBadge = "ToolForge · Error",
+                    safetyFlags = safetyFlags,
+                    isSecurityBlocked = true
+                )
+            }
+        )
     }
 
     private suspend fun handleHarvestKnowledge(

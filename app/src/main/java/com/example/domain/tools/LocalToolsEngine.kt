@@ -78,7 +78,7 @@ object LocalToolsEngine {
         "\\b(?:pon|poner|cambia|cambiar|configura|configurar|deja|dejar|ajusta|ajustar)\\s+(?:a\\s+|el\\s+)?(whatsapp|gmail|google\\s+drive|drive)\\s+(?:en|a|como|con\\s+permiso)?\\s*(ninguno|desconectado|apagado|solo\\s+lectura|lectura\\s+y\\s+escritura|ambas|solo\\s+escritura|escritura|lectura)\\b"
     )
     private val hardwarePermSetRegex = Regex(
-        "\\b(activa|activar|enciende|encender|habilita|habilitar|desactiva|desactivar|apaga|apagar|bloquea|bloquear)\\s+(?:la\\s+|el\\s+)?(camara|lectura\\s+de\\s+pantalla|pantalla|accesibilidad|control\\s+de\\s+apps|wake\\s+word|escucha\\s+en\\s+segundo\\s+plano)\\b"
+        "\\b(activa|activar|enciende|encender|habilita|habilitar|desactiva|desactivar|apaga|apagar|bloquea|bloquear)\\s+(?:la\\s+|el\\s+|los\\s+)?(camara|lectura\\s+de\\s+pantalla|pantalla|accesibilidad|control\\s+de\\s+apps|wake\\s+word|escucha\\s+en\\s+segundo\\s+plano|auto\\s*-?\\s*generar\\s+herramientas|generar\\s+herramientas|tool\\s*forge|toolforge)\\b"
     )
 
     private val translatePrefixRegex = Regex(
@@ -211,6 +211,7 @@ object LocalToolsEngine {
                 m.groupValues[2].contains("camara") -> PermissionTargetKind.CAMERA
                 m.groupValues[2].contains("pantalla") -> PermissionTargetKind.SCREEN_READ
                 m.groupValues[2].contains("accesibilidad") || m.groupValues[2].contains("apps") -> PermissionTargetKind.ACCESSIBILITY
+                m.groupValues[2].contains("herramienta") || m.groupValues[2].contains("forge") -> PermissionTargetKind.TOOL_FORGE
                 else -> PermissionTargetKind.WAKE_WORD
             }
             return LocalToolRequest(

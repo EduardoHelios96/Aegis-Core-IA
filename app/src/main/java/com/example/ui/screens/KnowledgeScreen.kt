@@ -28,12 +28,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Verified
@@ -72,14 +74,22 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateMapOf
+import com.example.data.model.CustomToolDefinition
+import com.example.data.model.CustomToolKind
 import com.example.data.model.KnowledgeArticleUi
 import com.example.data.model.KnowledgeCategory
 import com.example.data.model.KnowledgeLearnUiState
 import com.example.data.model.KnowledgeStats
+import com.example.data.model.LocalUtilityCardSummary
 import com.example.domain.knowledge.CompressionUtil
-import com.example.domain.knowledge.KnowledgeHarvester
+import com.example.domain.tools.ToolForgeEngine
 import kotlinx.coroutines.launch
 import com.example.ui.components.AegisCard
+import com.example.ui.components.LocalUtilityHudCard
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.GraphiteElevated
@@ -100,6 +110,9 @@ import java.util.Locale
 fun KnowledgeScreen(
     stats: KnowledgeStats,
     articles: List<KnowledgeArticleUi>,
+    customTools: List<CustomToolDefinition>,
+    highlightCustomTools: Boolean,
+    onConsumeHighlightCustomTools: () -> Unit,
     searchQuery: String,
     selectedCategory: KnowledgeCategory?,
     learnState: KnowledgeLearnUiState,
@@ -112,6 +125,8 @@ fun KnowledgeScreen(
     onLearnFromSource: (String, KnowledgeCategory?) -> Unit,
     onResetLearnState: () -> Unit,
     onDeleteArticle: (Long) -> Unit,
+    onDeleteCustomTool: (String) -> Unit,
+    onRecordCustomToolUsage: (String) -> Unit,
     onExportJson: suspend () -> String,
     onImportJson: (String) -> Unit,
     onNotify: (String) -> Unit
@@ -120,6 +135,18 @@ fun KnowledgeScreen(
     val scope = rememberCoroutineScope()
     var showLearnSheet by remember { mutableStateOf(false) }
     var selectedArticle by remember { mutableStateOf<KnowledgeArticleUi?>(null) }
+    var activeCustomTool by remember { mutableStateOf<CustomToolDefinition?>(null) }
+    var toolsSectionExpanded by remember { mutableStateOf(true) }
+
+    LaunchedEffect(highlightCustomTools) {
+        if (highlightCustomTools) {
+            toolsSectionExpanded = true
+            if (customTools.isNotEmpty()) {
+                activeCustomTool = customTools.first()
+            }
+            onConsumeHighlightCustomTools()
+        }
+    }
 
     val exportJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -224,31 +251,44 @@ fun KnowledgeScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             MetricTile(
-                                label = "COMPRIMIDO",
-                                value = CompressionUtil.formatBytes(stats.totalCompressedBytes),
-                                sub = "de ${CompressionUtil.formatBytes(stats.totalOriginalBytes)}",
-                                accent = AegisCyan,
-                                modifier = Modifier.weight(1f)
-                            )
-                            MetricTile(
-                                label = "AHORRO",
-                                value = "${stats.averageRatioPercent}%",
-                                sub = "Deflater zlib",
-                                accent = NeuralEmerald,
-                                modifier = Modifier.weight(1f)
-                            )
-                            MetricTile(
                                 label = "FICHAS",
                                 value = "${stats.articleCount}",
                                 sub = "${stats.learnedCount} online",
                                 accent = TextPrimary,
                                 modifier = Modifier.weight(1f)
                             )
+                            MetricTile(
+                                label = "HERRAMIENTAS",
+                                value = "${stats.customToolsCount}",
+                                sub = "propias offline",
+                                accent = AegisCyan,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricTile(
+                                label = "ESPACIO",
+                                value = CompressionUtil.formatBytes(stats.dbFileBytes.coerceAtLeast(stats.totalCompressedBytes)),
+                                sub = "${stats.averageRatioPercent}% ahorro",
+                                accent = NeuralEmerald,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
 
-                        // Honest 25 MB compressed storage quota bar
-                        val quotaBytes = KnowledgeHarvester.MAX_COMPRESSED_QUOTA_BYTES
-                        val quotaFraction = (stats.totalCompressedBytes.toFloat() / quotaBytes.toFloat()).coerceIn(0f, 1f)
+                        // Real device storage telemetry (ZERO artificial 5/25 MB cap!)
+                        val totalDev = stats.deviceTotalBytes.coerceAtLeast(1L)
+                        val usedDev = (stats.deviceTotalBytes - stats.deviceFreeBytes).coerceAtLeast(0L)
+                        val deviceUsedFraction = if (stats.deviceTotalBytes > 0L) {
+                            (usedDev.toFloat() / totalDev.toFloat()).coerceIn(0f, 1f)
+                        } else 0.05f
+                        val backendLabel = if (stats.usingInMemoryFallback) {
+                            "Respaldo en memoria (almacenamiento restringido)"
+                        } else {
+                            "SQLite/Room · Sin límite artificial"
+                        }
+                        val freeSpaceLabel = if (stats.deviceFreeBytes > 0L) {
+                            "${CompressionUtil.formatBytes(stats.deviceFreeBytes)} libres en dispositivo"
+                        } else {
+                            "Espacio dinámico del dispositivo"
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -256,23 +296,23 @@ fun KnowledgeScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "CUOTA COMPRIMIDA",
+                                    text = backendLabel.uppercase(),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = TextSecondary
-                                )
-                                Text(
-                                    text = "${CompressionUtil.formatBytes(stats.totalCompressedBytes)} / ${CompressionUtil.formatBytes(quotaBytes)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = AegisCyan
+                                    color = NeuralEmerald
                                 )
                             }
+                            Text(
+                                text = freeSpaceLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
                             LinearProgressIndicator(
-                                progress = { quotaFraction.coerceAtLeast(0.01f) },
+                                progress = { deviceUsedFraction.coerceAtLeast(0.02f) },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(6.dp)
                                     .clip(RoundedCornerShape(4.dp)),
-                                color = if (quotaFraction > 0.85f) GuardAmber else NeuralEmerald,
+                                color = if (deviceUsedFraction > 0.90f) GuardAmber else AegisCyan,
                                 trackColor = GraphiteElevated
                             )
                         }
@@ -312,6 +352,135 @@ fun KnowledgeScreen(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Importar .json", color = NeuralEmerald, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Custom Tools ("Herramientas Propias" - ToolForge 100% Offline)
+            item {
+                AegisCard(borderColor = AegisCyan.copy(alpha = 0.45f)) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { toolsSectionExpanded = !toolsSectionExpanded },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoFixHigh,
+                                    contentDescription = "Herramientas Propias",
+                                    tint = AegisCyan,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "HERRAMIENTAS PROPIAS (${customTools.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AegisCyan
+                                )
+                            }
+                            StatusPill(
+                                label = "SIN EVAL()",
+                                accent = NeuralEmerald,
+                                showDot = false
+                            )
+                        }
+
+                        if (toolsSectionExpanded) {
+                            if (customTools.isEmpty()) {
+                                Text(
+                                    text = "Aún no tienes herramientas personalizadas. Activa «Auto-generar herramientas» en Seguridad y pide en modo Online: «crea una herramienta para calcular interés compuesto».",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    customTools.forEach { tool ->
+                                        Surface(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("custom_tool_item_${tool.id}"),
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = GraphiteElevated,
+                                            border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.30f))
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = tool.name,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = TextPrimary,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = "${tool.kind.displayName} · Usada ${tool.usageCount}x",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = NeuralEmerald
+                                                        )
+                                                    }
+                                                    IconButton(onClick = { onDeleteCustomTool(tool.id) }) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.DeleteOutline,
+                                                            contentDescription = "Eliminar herramienta",
+                                                            tint = ThreatCrimson,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+                                                if (tool.description.isNotBlank()) {
+                                                    Text(
+                                                        text = tool.description,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = TextSecondary,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.End
+                                                ) {
+                                                    Button(
+                                                        onClick = { activeCustomTool = tool },
+                                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                                        colors = ButtonDefaults.buttonColors(
+                                                            containerColor = AegisCyan,
+                                                            contentColor = VoidBlack
+                                                        )
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.PlayArrow,
+                                                            contentDescription = "Ejecutar herramienta offline",
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Text("Ejecutar", maxLines = 1, softWrap = false)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -719,6 +888,116 @@ fun KnowledgeScreen(
                     color = TextSecondary
                 )
                 Spacer(modifier = Modifier.height(18.dp))
+            }
+        }
+    }
+
+    activeCustomTool?.let { tool ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val inputValues = remember(tool.id) {
+            mutableStateMapOf<String, String>().apply {
+                tool.inputs.forEach { f -> put(f.key, f.defaultValue) }
+                tool.checklistItems.forEachIndexed { idx, _ -> put("item_$idx", "false") }
+            }
+        }
+        var lastResult by remember(tool.id) { mutableStateOf<LocalUtilityCardSummary?>(null) }
+
+        ModalBottomSheet(
+            onDismissRequest = { activeCustomTool = null },
+            sheetState = sheetState,
+            containerColor = ObsidianSurface,
+            contentColor = TextPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = AegisCyan)
+                    Text(
+                        text = tool.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatusPill(label = "OFFLINE", accent = NeuralEmerald, showDot = false)
+                }
+                if (tool.description.isNotBlank()) {
+                    Text(tool.description, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                }
+
+                if (tool.kind == CustomToolKind.CHECKLIST && tool.checklistItems.isNotEmpty()) {
+                    tool.checklistItems.forEachIndexed { idx, label ->
+                        val key = if (idx < tool.inputs.size) tool.inputs[idx].key else "item_$idx"
+                        val checked = inputValues[key].equals("true", ignoreCase = true)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { inputValues[key] = (!checked).toString() },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { inputValues[key] = it.toString() },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = NeuralEmerald,
+                                    uncheckedColor = TextSecondary,
+                                    checkmarkColor = VoidBlack
+                                )
+                            )
+                            Text(label, style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                        }
+                    }
+                } else {
+                    tool.inputs.forEach { field ->
+                        val unitLabel = if (field.unit.isNotBlank()) " (${field.unit})" else ""
+                        OutlinedTextField(
+                            value = inputValues[field.key].orEmpty(),
+                            onValueChange = { inputValues[field.key] = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("${field.label}$unitLabel") },
+                            singleLine = tool.kind != CustomToolKind.ANALYZER,
+                            maxLines = if (tool.kind == CustomToolKind.ANALYZER) 4 else 1,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = AegisCyan,
+                                unfocusedBorderColor = StructuralBorder,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            )
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        lastResult = ToolForgeEngine.execute(tool, inputValues.toMap())
+                        onRecordCustomToolUsage(tool.id)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("run_custom_tool_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AegisCyan,
+                        contentColor = VoidBlack
+                    )
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Ejecutar Offline")
+                }
+
+                lastResult?.let { card ->
+                    LocalUtilityHudCard(card)
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }

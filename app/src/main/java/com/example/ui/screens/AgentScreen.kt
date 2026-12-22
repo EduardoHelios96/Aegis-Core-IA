@@ -94,6 +94,7 @@ import com.example.ui.components.LocalUtilityHudCard
 import com.example.ui.components.OrbState
 import com.example.ui.components.PermissionEscalationCard
 import com.example.ui.components.StatusPill
+import com.example.ui.components.ToolProposalPreviewCard
 import com.example.ui.components.hudCornerBrackets
 import com.example.ui.components.parseBoldMarkdown
 import com.example.ui.theme.AegisCyan
@@ -131,6 +132,7 @@ fun AgentScreen(
     onSendMessage: (String) -> Unit,
     onResolveHitl: (ChatMessageUi, Boolean) -> Unit,
     onResolvePermissionChange: (ChatMessageUi, Boolean) -> Unit,
+    onResolveToolProposal: (ChatMessageUi, Boolean) -> Unit,
     onInlineAction: (ChatInlineAction, AttachedFileSummary?) -> Unit,
     onNavigateTab: (AppTab) -> Unit,
     onNotify: (String) -> Unit
@@ -424,6 +426,7 @@ fun AgentScreen(
                         message = msg,
                         onResolveHitl = onResolveHitl,
                         onResolvePermissionChange = onResolvePermissionChange,
+                        onResolveToolProposal = onResolveToolProposal,
                         onInlineAction = { action -> onInlineAction(action, msg.attachedFile) }
                     )
                 }
@@ -633,6 +636,7 @@ private fun ChatMessageBubble(
     message: ChatMessageUi,
     onResolveHitl: (ChatMessageUi, Boolean) -> Unit,
     onResolvePermissionChange: (ChatMessageUi, Boolean) -> Unit,
+    onResolveToolProposal: (ChatMessageUi, Boolean) -> Unit,
     onInlineAction: (ChatInlineAction) -> Unit
 ) {
     val isUser = message.sender == MessageSender.USER
@@ -661,6 +665,7 @@ private fun ChatMessageBubble(
             message.capabilitiesCard != null ||
             message.utilityCard != null ||
             message.harvestProgress != null ||
+            message.pendingToolProposal != null ||
             message.pendingAction != null ||
             message.pendingPermissionChange != null ||
             message.inlineAction != null ||
@@ -793,6 +798,14 @@ private fun ChatMessageBubble(
                         pending = permReq,
                         onApprove = { onResolvePermissionChange(message, true) },
                         onReject = { onResolvePermissionChange(message, false) }
+                    )
+                }
+
+                message.pendingToolProposal?.let { proposal ->
+                    ToolProposalPreviewCard(
+                        proposal = proposal,
+                        onApprove = { onResolveToolProposal(message, true) },
+                        onReject = { onResolveToolProposal(message, false) }
                     )
                 }
 

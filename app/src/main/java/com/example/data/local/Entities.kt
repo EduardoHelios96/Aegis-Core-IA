@@ -66,3 +66,14 @@ data class LocalNoteEntity(
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "custom_tools")
+data class CustomToolEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val description: String,
+    val kind: String,
+    val triggerKeywordsCsv: String,
+    val definitionJson: String,
+    val usageCount: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
