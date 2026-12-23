@@ -3,6 +3,7 @@ package com.example.domain.device
 import com.example.data.model.AuditDecision
 import com.example.data.model.AuditOperation
 import com.example.domain.connectors.ConnectorsManager
+import kotlinx.coroutines.CancellationException
 
 enum class DeviceActionKind(val displayName: String) {
     OPEN_APP("Abrir aplicación"),
@@ -35,7 +36,30 @@ data class DeviceActionResult(
 class DeviceControlBridge(
     private val connectorsManager: ConnectorsManager
 ) {
+    /**
+     * Nunca lanza (salvo cancelación): cualquier fallo interno se convierte
+     * en un resultado de error amable en español, sin filtrar el mensaje
+     * de la excepción al usuario.
+     */
     suspend fun execute(
+        request: DeviceActionRequest,
+        accessibilityPermissionEnabled: Boolean
+    ): DeviceActionResult {
+        return try {
+            executeInternal(request, accessibilityPermissionEnabled)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            DeviceActionResult(
+                allowed = false,
+                message = "Uy, algo falló por dentro al ejecutar esa acción del dispositivo " +
+                    "y no pude completarla. Inténtalo de nuevo en un momento.",
+                simulatedNotice = "Error interno"
+            )
+        }
+    }
+
+    private suspend fun executeInternal(
         request: DeviceActionRequest,
         accessibilityPermissionEnabled: Boolean
     ): DeviceActionResult {

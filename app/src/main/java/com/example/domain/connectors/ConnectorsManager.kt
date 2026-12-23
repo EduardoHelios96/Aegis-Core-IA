@@ -361,6 +361,12 @@ class ConnectorsManager(
         return cryptoAuditChain?.verifyAll()
     }
 
+    /**
+     * Nunca lanza: la auditoría es un efecto secundario y un fallo suyo
+     * (Room, enmascarado, cadena cripto) no debe tumbar la acción principal
+     * ni la respuesta al usuario. Solo se relanza la cancelación de la
+     * corrutina, que no es un error y debe propagarse siempre.
+     */
     suspend fun logAudit(
         service: String,
         operation: AuditOperation,
@@ -368,23 +374,25 @@ class ConnectorsManager(
         reason: String,
         detail: String
     ) {
-        val now = System.currentTimeMillis()
-        // La auditoría es persistente y visible: nunca debe guardar secretos
-        // ni PII que un llamador haya metido en reason/detail.
-        val safeReason = safetyEngine.maskSensitiveData(reason).first.take(160)
-        val safeDetail = safetyEngine.maskSensitiveData(detail).first.take(280)
-        val safeService = service.take(80)
-        auditLogDao.insert(
-            AuditLogEntity(
-                timestampMs = now,
-                service = safeService,
-                operation = operation.name,
-                decision = decision.name,
-                reason = safeReason,
-                detail = safeDetail
-            )
-        )
         try {
+            val now = System.currentTimeMillis()
+            // La auditoría es persistente y visible: nunca debe guardar secretos
+            // ni PII que un llamador haya metido en reason/detail.
+            val safeReason = safetyEngine.maskSensitiveData(reason).first.take(160)
+            val safeDetail = safetyEngine.maskSensitiveData(detail).first.take(280)
+            val safeService = service.take(80)
+            auditLogDao.insert(
+                AuditLogEntity(
+                    timestampMs = now,
+                    service = safeService,
+                    operation = operation.name,
+                    decision = decision.name,
+                    reason = safeReason,
+                    detail = safeDetail
+                )
+            )
+            // La cadena cripto es un espejo: si falla, el log principal ya quedó
+            // (y el catch envolvente se traga el fallo igual que el de insert).
             cryptoAuditChain?.append(
                 timestampMs = now,
                 service = safeService,
@@ -396,7 +404,7 @@ class ConnectorsManager(
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
-            // La cadena cripto es un espejo: si falla, el log principal ya quedó.
+            // Sin auditoría en esta ocasión; la acción principal sigue su curso.
         }
     }
 

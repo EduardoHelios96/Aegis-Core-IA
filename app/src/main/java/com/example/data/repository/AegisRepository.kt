@@ -102,11 +102,13 @@ import com.example.domain.evolution.SelfReflectionEngine
 import com.example.domain.evolution.UserTwinManager
 import com.example.domain.web.PublicKnowledgeClient
 import com.example.domain.web.WebKnowledgeResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -282,12 +284,32 @@ class AegisRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Como runCatching, pero sin tragar la cancelación: un paso secundario
+     * (seed, widget, evolución, XP, User Twin...) que falle no debe tumbar
+     * la app ni abortar el turno, pero cancelar la corrutina sigue
+     * cancelándola.
+     */
+    private suspend fun runStepCatching(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Paso secundario fallido: se sigue sin él.
+        }
+    }
+
     private suspend fun awardXp(event: XpEvent, detail: String = "") {
-        val levelUp = evolutionEngine.recordEvent(event, detail)
-        val latest = evolutionEngine.getStateOnce()
-        AegisWidgetProvider.syncEvolutionAndRefresh(context, latest.level, latest.stageName)
-        if (levelUp != null) {
-            _levelUpEvents.tryEmit(levelUp)
+        // XP y widget son secundarios: nunca deben tumbar un turno ya
+        // respondido ni a quien llama (feedback, reflexión, cosecha...).
+        runStepCatching {
+            val levelUp = evolutionEngine.recordEvent(event, detail)
+            val latest = evolutionEngine.getStateOnce()
+            AegisWidgetProvider.syncEvolutionAndRefresh(context, latest.level, latest.stageName)
+            if (levelUp != null) {
+                _levelUpEvents.tryEmit(levelUp)
+            }
         }
     }
 
@@ -296,7 +318,7 @@ class AegisRepository(private val context: Context) {
     }
 
     val articlesFlow: Flow<List<KnowledgeArticleUi>> = infiniteBrainStore.observeKnowledgeEntries().map { rows ->
-        rows.map { it.toUi() }
+        rows.mapNotNull { it.toUiOrNull() }
     }
 
     val customToolsFlow: Flow<List<CustomToolDefinition>> = infiniteBrainStore.observeCustomTools().map { rows ->
@@ -382,6 +404,10 @@ class AegisRepository(private val context: Context) {
                 blockedCount = entity.blockedCount
             )
         }
+    }.catch { e ->
+        // Una BD corrupta/incompatible no debe crashear la UI al colectar.
+        if (e is CancellationException) throw e
+        emit(emptyList<ConnectorStateUi>())
     }
 
     val auditLogsFlow: Flow<List<AuditLogUi>> = auditLogDao.observeRecent().map { rows ->
@@ -396,10 +422,16 @@ class AegisRepository(private val context: Context) {
                 detail = row.detail
             )
         }
+    }.catch { e ->
+        if (e is CancellationException) throw e
+        emit(emptyList<AuditLogUi>())
     }
 
     val messagesFlow: Flow<List<ChatMessageUi>> = chatDao.observeMessages().map { rows ->
-        rows.map { it.toUi() }
+        rows.mapNotNull { it.toUiOrNull() }
+    }.catch { e ->
+        if (e is CancellationException) throw e
+        emit(emptyList<ChatMessageUi>())
     }
 
     fun currentExecutionMode(): ExecutionMode {
@@ -456,28 +488,40 @@ class AegisRepository(private val context: Context) {
     }
 
     suspend fun initializeIfNeeded() = withContext(resourceGovernor.ioDispatcher()) {
+        // Cada paso va protegido por separado: que falle el seed, el widget
+        // o la evolución no debe tumbar la app ni impedir los demás pasos.
         // Additive seed sync: upgrades existing installs with 66 Kotlin seeds + 30 JSON asset seeds (v2)
         // WITHOUT deleting or overwriting user notes, files, or evolved entries!
-        seedKnowledgeInternal()
-        knowledgeSeeder.seedFromAssetsIfNeeded()
-        connectorsManager.ensureSeeded()
-        if (infiniteBrainStore.countMacros() == 0) {
-            infiniteBrainStore.insertAllMacros(MacrosEngine.defaultMacros().map(MacrosEngine::toEntity))
+        runStepCatching { seedKnowledgeInternal() }
+        runStepCatching { knowledgeSeeder.seedFromAssetsIfNeeded() }
+        runStepCatching { connectorsManager.ensureSeeded() }
+        runStepCatching {
+            if (infiniteBrainStore.countMacros() == 0) {
+                infiniteBrainStore.insertAllMacros(MacrosEngine.defaultMacros().map(MacrosEngine::toEntity))
+            }
         }
-        evolutionEngine.ensureInitialized()
-        val evo = evolutionEngine.getStateOnce()
-        AegisWidgetProvider.syncEvolutionAndRefresh(context, evo.level, evo.stageName)
-        AegisWidgetProvider.syncModeAndRefresh(
-            context = context,
-            engineLabel = if (prefs.airGappedMode.value) "AIR-GAP" else prefs.queryEngineMode.value.label,
-            isAirGap = prefs.airGappedMode.value
-        )
-        userTwinManager.ensureInitialized()
-        aegisConstitution.ensureSeeded()
-        refreshConstitutionHeaderCache()
-        com.example.domain.vector.HudTelemetryTracker.setShowTelemetryBar(prefs.showTelemetryBar.value)
-        if (chatDao.count() == 0) {
-            insertWelcomeMessage()
+        runStepCatching { evolutionEngine.ensureInitialized() }
+        runStepCatching {
+            val evo = evolutionEngine.getStateOnce()
+            AegisWidgetProvider.syncEvolutionAndRefresh(context, evo.level, evo.stageName)
+        }
+        runStepCatching {
+            AegisWidgetProvider.syncModeAndRefresh(
+                context = context,
+                engineLabel = if (prefs.airGappedMode.value) "AIR-GAP" else prefs.queryEngineMode.value.label,
+                isAirGap = prefs.airGappedMode.value
+            )
+        }
+        runStepCatching { userTwinManager.ensureInitialized() }
+        runStepCatching { aegisConstitution.ensureSeeded() }
+        runStepCatching { refreshConstitutionHeaderCache() }
+        runStepCatching {
+            com.example.domain.vector.HudTelemetryTracker.setShowTelemetryBar(prefs.showTelemetryBar.value)
+        }
+        runStepCatching {
+            if (chatDao.count() == 0) {
+                insertWelcomeMessage()
+            }
         }
     }
 
@@ -575,7 +619,7 @@ class AegisRepository(private val context: Context) {
     suspend fun searchOffline(query: String, allOverride: List<KnowledgeArticleEntity>? = null): List<KnowledgeArticleUi> =
         withContext(resourceGovernor.ioDispatcher()) {
             val all = allOverride ?: knowledgeDao.getAllArticlesOnce()
-            if (query.isBlank()) return@withContext all.map { it.toUi() }
+            if (query.isBlank()) return@withContext all.mapNotNull { it.toUiOrNull() }
 
             val sanitizedQuery = KnowledgeEvolutionEngine.sanitizeSearchQuery(query)
             if (sanitizedQuery.isBlank()) return@withContext emptyList()
@@ -585,21 +629,26 @@ class AegisRepository(private val context: Context) {
 
             val dfCache = queryTokens.associateWith { qt ->
                 all.count { entity ->
-                    val haystack = "${entity.searchTokens} ${CompressionUtil.normalizeText(entity.title)} ${CompressionUtil.normalizeText(entity.tagsCsv)}"
-                    Regex("\\b${Regex.escape(qt)}\\b").containsMatchIn(haystack)
+                    // Una ficha corrupta no cuenta, pero no tumba la búsqueda.
+                    runCatching {
+                        val haystack = "${entity.searchTokens} ${CompressionUtil.normalizeText(entity.title)} ${CompressionUtil.normalizeText(entity.tagsCsv)}"
+                        Regex("\\b${Regex.escape(qt)}\\b").containsMatchIn(haystack)
+                    }.getOrDefault(false)
                 }
             }
 
             val bm25Scores = all.associate { entity ->
-                entity.id to CompressionUtil.scoreBm25(
-                    query = sanitizedQuery,
-                    title = entity.title,
-                    tagsCsv = entity.tagsCsv,
-                    indexTokens = entity.searchTokens,
-                    summary = entity.summary,
-                    totalDocs = all.size.coerceAtLeast(1),
-                    docFrequencyProvider = { token -> dfCache[token] ?: 1 }
-                )
+                entity.id to runCatching {
+                    CompressionUtil.scoreBm25(
+                        query = sanitizedQuery,
+                        title = entity.title,
+                        tagsCsv = entity.tagsCsv,
+                        indexTokens = entity.searchTokens,
+                        summary = entity.summary,
+                        totalDocs = all.size.coerceAtLeast(1),
+                        docFrequencyProvider = { token -> dfCache[token] ?: 1 }
+                    )
+                }.getOrDefault(0.0)
             }
 
             // Hybrid ranking: fuse FTS5/BM25 lexical score with ONNX / Hash-128 cosine similarity via RRF
@@ -609,42 +658,50 @@ class AegisRepository(private val context: Context) {
                     articles = all,
                     bm25Scores = bm25Scores
                 ).associateBy { it.articleId }
-            }.getOrDefault(emptyMap())
+            }.onFailure { if (it is CancellationException) throw it }
+                .getOrDefault(emptyMap())
 
             val ranked = all.mapNotNull { entity ->
-                val bm25 = bm25Scores[entity.id] ?: 0.0
-                val hybrid = hybridEntries[entity.id]
-                val hasLexical = CompressionUtil.hasMinimumLocalMatch(
-                    query = sanitizedQuery,
-                    title = entity.title,
-                    tagsCsv = entity.tagsCsv,
-                    indexTokens = entity.searchTokens,
-                    summary = entity.summary,
-                    score = bm25
-                )
-                val strongSemantic = hybrid != null && hybrid.cosineSimilarity >= 0.48f && bm25 >= 1.2
-                if (!hasLexical && !strongSemantic) return@mapNotNull null
+                try {
+                    val bm25 = bm25Scores[entity.id] ?: 0.0
+                    val hybrid = hybridEntries[entity.id]
+                    val hasLexical = CompressionUtil.hasMinimumLocalMatch(
+                        query = sanitizedQuery,
+                        title = entity.title,
+                        tagsCsv = entity.tagsCsv,
+                        indexTokens = entity.searchTokens,
+                        summary = entity.summary,
+                        score = bm25
+                    )
+                    val strongSemantic = hybrid != null && hybrid.cosineSimilarity >= 0.48f && bm25 >= 1.2
+                    if (!hasLexical && !strongSemantic) return@mapNotNull null
 
-                val lexicalHybridScore = if (hybrid != null) {
-                    bm25 + (hybrid.cosineSimilarity.coerceAtLeast(0f) * 2.4) + (hybrid.rrfScore * 20.0)
-                } else {
-                    bm25
+                    val lexicalHybridScore = if (hybrid != null) {
+                        bm25 + (hybrid.cosineSimilarity.coerceAtLeast(0f) * 2.4) + (hybrid.rrfScore * 20.0)
+                    } else {
+                        bm25
+                    }
+                    // Confianza y fuente mandan en el ranking final: así el 👍/👎
+                    // (que ajusta confidenceScore) y las correcciones tienen efecto
+                    // real, y un chip de conversación no gana a una ficha seed/nota.
+                    val confidenceFactor =
+                        0.65 + 0.35 * entity.confidenceScore.coerceIn(0f, 1f).toDouble()
+                    val sourceBoost = when (KnowledgeSourceType.fromString(entity.sourceType)) {
+                        KnowledgeSourceType.USER_NOTE -> 1.25
+                        KnowledgeSourceType.CONVERSATION -> 0.80
+                        else -> 1.0
+                    }
+                    // Bonus pequeño y acotado por uso previo (máx. +0.25).
+                    val accessBonus = entity.accessCount.coerceIn(0, 25) * 0.01
+                    val combinedScore =
+                        lexicalHybridScore * confidenceFactor * sourceBoost + accessBonus
+                    entity.toUi(relevanceScore = combinedScore)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Ficha corrupta: se descarta, no tumba la búsqueda.
+                    null
                 }
-                // Confianza y fuente mandan en el ranking final: así el 👍/👎
-                // (que ajusta confidenceScore) y las correcciones tienen efecto
-                // real, y un chip de conversación no gana a una ficha seed/nota.
-                val confidenceFactor =
-                    0.65 + 0.35 * entity.confidenceScore.coerceIn(0f, 1f).toDouble()
-                val sourceBoost = when (KnowledgeSourceType.fromString(entity.sourceType)) {
-                    KnowledgeSourceType.USER_NOTE -> 1.25
-                    KnowledgeSourceType.CONVERSATION -> 0.80
-                    else -> 1.0
-                }
-                // Bonus pequeño y acotado por uso previo (máx. +0.25).
-                val accessBonus = entity.accessCount.coerceIn(0, 25) * 0.01
-                val combinedScore =
-                    lexicalHybridScore * confidenceFactor * sourceBoost + accessBonus
-                entity.toUi(relevanceScore = combinedScore)
             }.sortedByDescending { it.relevanceScore }
 
             if (allOverride == null && ranked.isNotEmpty() && ranked.first().id > 0L) {
@@ -678,10 +735,11 @@ class AegisRepository(private val context: Context) {
         val pauseBg = resourceGovernor.shouldPauseBackgroundTasks()
         val capturedArticleIds = mutableListOf<Long>()
 
-        // Refresh constitution cache & observe User Twin locally on IO
-        refreshConstitutionHeaderCache()
+        // Refresh constitution cache & observe User Twin locally on IO.
+        // Secundarios: si fallan, el turno sigue y responde igual.
+        runStepCatching { refreshConstitutionHeaderCache() }
         if (backgroundLearningPrefs.current.selfLearningEnabled) {
-            userTwinManager.observeUserPrompt(rawText)
+            runStepCatching { userTwinManager.observeUserPrompt(rawText) }
         }
 
         val response = agentOrchestrator.processUserGoal(
@@ -3246,6 +3304,16 @@ class AegisRepository(private val context: Context) {
         )
     }
 
+    /** Como toUi, pero una ficha con payload corrupto se descarta en vez de crashear. */
+    private fun KnowledgeArticleEntity.toUiOrNull(relevanceScore: Double = 0.0): KnowledgeArticleUi? =
+        try {
+            toUi(relevanceScore)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+
     private fun ChatMessageEntity.toUi(): ChatMessageUi {
         val meta = decodeUiMeta(uiMetaJson)
         return ChatMessageUi(
@@ -3277,6 +3345,16 @@ class AegisRepository(private val context: Context) {
             citedArticleIds = meta.citedArticleIds
         )
     }
+
+    /** Como toUi, pero un mensaje con payload corrupto se descarta en vez de crashear. */
+    private fun ChatMessageEntity.toUiOrNull(): ChatMessageUi? =
+        try {
+            toUi()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
 
     private data class UiMeta(
         val showBadge: Boolean = true,

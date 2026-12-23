@@ -90,6 +90,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -131,6 +132,7 @@ import com.example.domain.perf.ThermalGuard
 import com.example.domain.vector.HudTelemetryTracker
 import com.example.domain.voice.AegisVoiceSynthesizer
 import com.example.domain.voice.VoiceSilenceMonitor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -493,8 +495,17 @@ fun AgentScreen(
 
     LaunchedEffect(displayedMessages.size, hiddenHistoryCount, imeBottomPx) {
         if (displayedMessages.isNotEmpty()) {
-            val offset = if (hiddenHistoryCount > 0) 1 else 0
-            listState.animateScrollToItem(displayedMessages.size - 1 + offset)
+            // Esperar un frame para que layoutInfo ya incluya el mensaje nuevo;
+            // sin esto totalItemsCount puede venir atrasado y acotar de menos.
+            withFrameNanos { }
+            val totalItems = listState.layoutInfo.totalItemsCount
+            if (totalItems > 0) {
+                val offset = if (hiddenHistoryCount > 0) 1 else 0
+                val targetIndex = (displayedMessages.size - 1 + offset)
+                    .coerceIn(0, totalItems - 1)
+                runCatching { listState.animateScrollToItem(targetIndex) }
+                    .onFailure { if (it is CancellationException) throw it }
+            }
         }
     }
 

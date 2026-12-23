@@ -108,12 +108,29 @@ class FloatingBubbleService : Service() {
         val closeIntent = Intent(this, FloatingBubbleService::class.java).apply {
             action = ACTION_STOP
         }
-        val closePi = PendingIntent.getService(
-            this,
-            102,
-            closeIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+        // getForegroundService (API 26+), no getService: este servicio es un
+        // foreground service y, con las restricciones de arranque en segundo
+        // plano de Android 12+, el PendingIntent de la acción «Cerrar» debe
+        // despacharse como arranque en primer plano para que el sistema lo
+        // entregue de forma fiable. onStartCommand ya llama a
+        // startForeground() antes de atender ACTION_STOP, así que se cumple
+        // el plazo que exige ese tipo de arranque. En API 24-25 (minSdk 24)
+        // getForegroundService no existe y se usa getService.
+        val closePi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(
+                this,
+                102,
+                closeIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        } else {
+            PendingIntent.getService(
+                this,
+                102,
+                closeIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)

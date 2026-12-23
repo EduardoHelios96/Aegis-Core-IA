@@ -18,6 +18,7 @@ import com.example.data.model.PermissionMode
 import com.example.data.model.PermissionTargetKind
 import com.example.domain.agent.AgentResponseEnvelope
 import com.example.domain.connectors.ConnectorsManager
+import kotlinx.coroutines.CancellationException
 import java.util.UUID
 
 /**
@@ -36,7 +37,34 @@ class LocalToolsCoordinator(
     @Volatile private var pendingDeleteId: Long = -1L
     @Volatile private var pendingDeleteIndex: Int = -1
     @Volatile private var pendingDeleteExpiresMs: Long = 0L
+    /**
+     * Nunca lanza (salvo cancelación): si algo falla al reunir el estado
+     * (Room, conectores, preferencias), devuelve una tarjeta de error amable
+     * en vez de tumbar la respuesta al usuario.
+     */
     suspend fun buildCapabilitiesSnapshot(): CapabilitiesCardSummary {
+        return try {
+            buildCapabilitiesSnapshotInternal()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            CapabilitiesCardSummary(
+                headerSubtitle = "No pude leer el estado ahora mismo",
+                sections = listOf(
+                    CapabilitiesSection(
+                        iconKey = "tools",
+                        title = "Estado no disponible",
+                        detail = "Hubo un problema interno al reunir tus capacidades. " +
+                            "Inténtalo de nuevo en un momento; no se cambió ningún permiso.",
+                        statusBadge = "ERROR",
+                        isActive = false
+                    )
+                )
+            )
+        }
+    }
+
+    private suspend fun buildCapabilitiesSnapshotInternal(): CapabilitiesCardSummary {
         val articles = knowledgeDao.getAllArticlesOnce()
         val notes = localNoteDao.getAllOnce()
         val customToolsCount = customToolsCountProvider()
@@ -116,7 +144,27 @@ class LocalToolsCoordinator(
         )
     }
 
+    /**
+     * Nunca lanza (salvo cancelación): cualquier fallo interno de una
+     * herramienta local se convierte en un envelope de error amable en
+     * español, sin filtrar el mensaje de la excepción al usuario.
+     */
     suspend fun execute(req: LocalToolRequest): AgentResponseEnvelope {
+        return try {
+            executeInternal(req)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            AgentResponseEnvelope(
+                content = "Uy, algo falló por dentro al ejecutar esa acción y no pude completarla. " +
+                    "Inténtalo de nuevo en un momento; si se repite, prueba con otra petición.",
+                engineBadge = "Error interno",
+                compactSocial = true
+            )
+        }
+    }
+
+    private suspend fun executeInternal(req: LocalToolRequest): AgentResponseEnvelope {
         return when (req.kind) {
             LocalToolKind.NOTE_ADD -> addNoteOrTask(req.payload, isTask = false)
             LocalToolKind.TASK_ADD -> addNoteOrTask(req.payload, isTask = true)

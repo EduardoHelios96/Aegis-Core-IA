@@ -39,55 +39,61 @@ class WhatsAppNotificationListener : NotificationListenerService() {
     private var lastPruneMs: Long = 0L
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        val statusBar = sbn ?: return
-        val pkg = statusBar.packageName ?: return
-        if (pkg !in SUPPORTED_PACKAGES) return
+        // Nunca lanza: este callback lo invoca el sistema y una excepción
+        // aquí (extras raros, Bundle corrupto, etc.) tumbaría la app.
+        // Etiqueta explícita para no confundir estos retornos con los del
+        // runCatching interno de la corrutina de inserción.
+        runCatching posted@{
+            val statusBar = sbn ?: return@posted
+            val pkg = statusBar.packageName ?: return@posted
+            if (pkg !in SUPPORTED_PACKAGES) return@posted
 
-        // Air-Gap: do not even parse notification contents.
-        if (isAirGapped()) return
+            // Air-Gap: do not even parse notification contents.
+            if (isAirGapped()) return@posted
 
-        val notification = statusBar.notification ?: return
-        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+            val notification = statusBar.notification ?: return@posted
+            if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return@posted
 
-        val extras = notification.extras ?: return
-        val parsed = extractMessageFromExtras(extras) ?: return
+            val extras = notification.extras ?: return@posted
+            val parsed = extractMessageFromExtras(extras) ?: return@posted
 
-        val timestamp = statusBar.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
-        val dedupKey = buildDedupKey(
-            packageName = pkg,
-            chatTitle = parsed.chatTitle,
-            sender = parsed.sender,
-            body = parsed.body,
-            timestampMs = timestamp
-        )
+            val timestamp = statusBar.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val dedupKey = buildDedupKey(
+                packageName = pkg,
+                chatTitle = parsed.chatTitle,
+                sender = parsed.sender,
+                body = parsed.body,
+                timestampMs = timestamp
+            )
 
-        val entity = WhatsAppMessageEntity(
-            sender = parsed.sender.take(120),
-            chatTitle = parsed.chatTitle.take(140),
-            body = parsed.body.take(1200),
-            packageName = pkg,
-            timestampMs = timestamp,
-            dedupKey = dedupKey
-        )
+            val entity = WhatsAppMessageEntity(
+                sender = parsed.sender.take(120),
+                chatTitle = parsed.chatTitle.take(140),
+                body = parsed.body.take(1200),
+                packageName = pkg,
+                timestampMs = timestamp,
+                dedupKey = dedupKey
+            )
 
-        serviceScope.launch {
-            runCatching {
-                // Re-check at insert time: the user may have enabled Air-Gap or
-                // disconnected WhatsApp between posting and this coroutine.
-                if (isAirGapped()) return@runCatching
-                val db = AegisDatabase.getInstance(applicationContext)
-                val config = db.connectorDao().getByKey(ConnectorType.WHATSAPP.name)
-                val captureAllowed = config != null &&
-                    config.isConnected &&
-                    PermissionMode.fromString(config.permissionMode).allowsRead()
-                if (!captureAllowed) return@runCatching
+            serviceScope.launch {
+                runCatching {
+                    // Re-check at insert time: the user may have enabled Air-Gap or
+                    // disconnected WhatsApp between posting and this coroutine.
+                    if (isAirGapped()) return@runCatching
+                    val db = AegisDatabase.getInstance(applicationContext)
+                    val config = db.connectorDao().getByKey(ConnectorType.WHATSAPP.name)
+                    val captureAllowed = config != null &&
+                        config.isConnected &&
+                        PermissionMode.fromString(config.permissionMode).allowsRead()
+                    if (!captureAllowed) return@runCatching
 
-                val dao = db.whatsAppMessageDao()
-                dao.insertIgnore(entity)
-                val now = System.currentTimeMillis()
-                if (now - lastPruneMs >= PRUNE_INTERVAL_MS) {
-                    lastPruneMs = now
-                    dao.pruneOlderThan(now - RETENTION_MS)
+                    val dao = db.whatsAppMessageDao()
+                    dao.insertIgnore(entity)
+                    val now = System.currentTimeMillis()
+                    if (now - lastPruneMs >= PRUNE_INTERVAL_MS) {
+                        lastPruneMs = now
+                        dao.pruneOlderThan(now - RETENTION_MS)
+                    }
                 }
             }
         }

@@ -82,7 +82,10 @@ object CompressionUtil {
             val buffer = ByteArray(1024)
             while (!inflater.finished()) {
                 val count = inflater.inflate(buffer)
-                if (count == 0 && inflater.needsInput()) break
+                // Sin progreso (needsInput, needsDictionary o payload
+                // corrupto) seguir iterando sería un bucle infinito que
+                // cuelga el hilo: se corta y se devuelve lo descomprimido.
+                if (count == 0) break
                 outputStream.write(buffer, 0, count)
             }
             inflater.end()

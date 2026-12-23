@@ -28,7 +28,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         KnowledgeVectorEntity::class,
         SemanticCacheEntryEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class AegisDatabase : RoomDatabase() {
@@ -134,11 +134,11 @@ abstract class AegisDatabase : RoomDatabase() {
 
         private val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN sourceType TEXT NOT NULL DEFAULT 'SEED'")
-                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN confidenceScore REAL NOT NULL DEFAULT 0.9")
-                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN accessCount INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
-                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN updatedAtMs INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "knowledge_articles", "sourceType", "TEXT NOT NULL DEFAULT 'SEED'")
+                addColumnIfMissing(db, "knowledge_articles", "confidenceScore", "REAL NOT NULL DEFAULT 0.9")
+                addColumnIfMissing(db, "knowledge_articles", "accessCount", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "knowledge_articles", "version", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "knowledge_articles", "updatedAtMs", "INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("UPDATE knowledge_articles SET sourceType = CASE WHEN isSeed = 1 THEN 'SEED' ELSE 'GEMINI_ONLINE' END, updatedAtMs = createdAtMs WHERE updatedAtMs = 0")
             }
         }
@@ -221,8 +221,8 @@ abstract class AegisDatabase : RoomDatabase() {
 
         val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN mergedIntoId INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "knowledge_articles", "mergedIntoId", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "knowledge_articles", "reviewed", "INTEGER NOT NULL DEFAULT 0")
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS whatsapp_messages (
@@ -298,6 +298,44 @@ abstract class AegisDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // uiMetaJson (y el resto de columnas de chat_messages) se
+                // añadieron a la entidad sin migración: en instalaciones
+                // existentes la tabla puede no tenerlas y Room crashea al
+                // leer/escribir el chat con cualquier pregunta. Idempotente:
+                // crea la tabla si falta y añade solo las columnas ausentes,
+                // sin tocar los mensajes ya guardados. Los DEFAULT coinciden
+                // con la entidad (TEXT NOT NULL -> '', INTEGER NOT NULL -> 0;
+                // Entities.kt no declara @ColumnInfo(defaultValue) distinto).
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS chat_messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        sender TEXT NOT NULL DEFAULT '',
+                        content TEXT NOT NULL DEFAULT '',
+                        engineBadge TEXT NOT NULL DEFAULT '',
+                        timestampMs INTEGER NOT NULL DEFAULT 0,
+                        planStepsJson TEXT NOT NULL DEFAULT '',
+                        sourcesCitedCsv TEXT NOT NULL DEFAULT '',
+                        pendingActionJson TEXT NOT NULL DEFAULT '',
+                        safetyFlagsCsv TEXT NOT NULL DEFAULT '',
+                        uiMetaJson TEXT NOT NULL DEFAULT ''
+                    )
+                    """.trimIndent()
+                )
+                addColumnIfMissing(db, "chat_messages", "sender", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "chat_messages", "content", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "chat_messages", "engineBadge", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "chat_messages", "timestampMs", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "chat_messages", "planStepsJson", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "chat_messages", "sourcesCitedCsv", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "chat_messages", "pendingActionJson", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "chat_messages", "safetyFlagsCsv", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "chat_messages", "uiMetaJson", "TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): AegisDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -312,7 +350,8 @@ abstract class AegisDatabase : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
-                    MIGRATION_9_10
+                    MIGRATION_9_10,
+                    MIGRATION_10_11
                 )
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
@@ -322,4 +361,29 @@ abstract class AegisDatabase : RoomDatabase() {
     }
 }
 
-
+/**
+ * Añade [column] a [table] solo si falta, comprobando `PRAGMA table_info`
+ * antes del ALTER: una instalación que ya recibió la columna sin subir la
+ * versión de la BD no debe crashear con "duplicate column name" al migrar.
+ * [table], [column] y [definition] son literales internos de las
+ * migraciones, nunca entrada del usuario.
+ */
+private fun addColumnIfMissing(
+    db: SupportSQLiteDatabase,
+    table: String,
+    column: String,
+    definition: String
+) {
+    val existingColumns = mutableSetOf<String>()
+    db.query("PRAGMA table_info(`$table`)").use { cursor ->
+        val nameIndex = cursor.getColumnIndex("name")
+        while (cursor.moveToNext()) {
+            if (nameIndex >= 0) {
+                cursor.getString(nameIndex)?.let { existingColumns.add(it) }
+            }
+        }
+    }
+    if (column !in existingColumns) {
+        db.execSQL("ALTER TABLE `$table` ADD COLUMN `$column` $definition")
+    }
+}

@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.model.AppTab
@@ -46,6 +47,7 @@ import com.example.domain.knowledge.KnowledgeEvolutionEngine
 import com.example.service.FloatingBubbleService
 import com.example.ui.components.OrbState
 import com.example.widget.AegisWidgetProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -319,17 +321,35 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            repo.levelUpEvents.collect { evt ->
-                _statusToast.value = "EVOLUCIÓN: ¡Aegis alcanzó ${evt.newStageName}! (${evt.xpTotal} XP)"
+            try {
+                repo.levelUpEvents.collect { evt ->
+                    _statusToast.value = "EVOLUCIÓN: ¡Aegis alcanzó ${evt.newStageName}! (${evt.xpTotal} XP)"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("AegisViewModel", "Error observando eventos de evolución", e)
             }
         }
         viewModelScope.launch {
-            isBackgroundEvolutionRunning.collect { running ->
-                if (!running) repo.backgroundLearningPrefs.refresh()
+            try {
+                isBackgroundEvolutionRunning.collect { running ->
+                    if (!running) repo.backgroundLearningPrefs.refresh()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("AegisViewModel", "Error observando la evolución en segundo plano", e)
             }
         }
         viewModelScope.launch {
-            repo.initializeIfNeeded()
+            try {
+                repo.initializeIfNeeded()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("AegisViewModel", "Error al inicializar Aegis", e)
+            }
         }
     }
 
@@ -383,12 +403,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMessage(text: String, speakInLive: Boolean = false) {
         if (text.isBlank() || _isAgentBusy.value) return
-        _isNetworkConnected.value = repo.isNetworkAvailable()
         if (speakInLive) _liveUserSubtitle.value = text
         viewModelScope.launch {
             _isAgentBusy.value = true
             _orbState.value = OrbState.THINKING
             try {
+                _isNetworkConnected.value = repo.isNetworkAvailable()
                 val (replyText, openLive) = repo.sendAgentPrompt(
                     rawText = text,
                     onModeMayHaveChanged = {
@@ -412,6 +432,21 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } else {
                     _orbState.value = OrbState.IDLE
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Nunca propagar: un fallo al responder no debe tumbar la app.
+                Log.e("AegisViewModel", "Error al enviar el mensaje", e)
+                _orbState.value = OrbState.ERROR
+                val detail = (e.localizedMessage ?: e.message ?: e.javaClass.simpleName)
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                    .take(120)
+                _statusToast.value = if (detail.isBlank()) {
+                    "Uy, algo falló al responderte. Inténtalo de nuevo en un momento."
+                } else {
+                    "Uy, algo falló al responderte. Inténtalo de nuevo en un momento. ($detail)"
                 }
             } finally {
                 _isAgentBusy.value = false

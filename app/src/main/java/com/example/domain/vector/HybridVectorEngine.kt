@@ -14,6 +14,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.LongBuffer
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
 
 data class HybridRankEntry(
     val articleId: Long,
@@ -131,7 +132,11 @@ class HybridVectorEngine(
                 val vec = runMiniLmOnnx(env, session, text)
                 if (vec.isNotEmpty() && vec.all { it.isFinite() }) return vec
                 throw IllegalStateException("Salida ONNX inválida")
-            } catch (_: Exception) {
+            } catch (e: Throwable) {
+                // ONNX puede lanzar Error (p. ej. UnsatisfiedLinkError al
+                // cargar la librería nativa), no solo Exception: eso tampoco
+                // debe tumbar la app. La cancelación sí se propaga.
+                if (e is CancellationException) throw e
                 // Desactivar la sesión: devolver vectores hash-128 mientras
                 // activeModelId dice ONNX contaminaba Room/caché semántica
                 // con vectores de otra dimensión bajo el modelo equivocado.
