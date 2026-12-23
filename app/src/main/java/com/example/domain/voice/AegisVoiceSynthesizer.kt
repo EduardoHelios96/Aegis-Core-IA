@@ -46,8 +46,8 @@ class AegisVoiceSynthesizer(
     private var pendingSpeech: String? = null
     private var pulseJob: Job? = null
 
-    private var speechRate: Float = initialRate.coerceIn(0.6f, 1.8f)
-    private var pitch: Float = initialPitch.coerceIn(0.6f, 1.6f)
+    private var speechRate: Float = sanitizeRate(initialRate)
+    private var pitch: Float = sanitizePitch(initialPitch)
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -87,14 +87,18 @@ class AegisVoiceSynthesizer(
                         pendingSpeech = null
                         speak(queued)
                     }
+                } else {
+                    // Sin motor TTS no retener texto pendiente para siempre.
+                    pendingSpeech = null
+                    isReady = false
                 }
             }
         }
     }
 
     fun updateVoiceProfile(rate: Float, pitch: Float) {
-        this.speechRate = rate.coerceIn(0.6f, 1.8f)
-        this.pitch = pitch.coerceIn(0.6f, 1.6f)
+        this.speechRate = sanitizeRate(rate)
+        this.pitch = sanitizePitch(pitch)
         runCatching {
             tts?.setSpeechRate(this.speechRate)
             tts?.setPitch(this.pitch)
@@ -125,9 +129,16 @@ class AegisVoiceSynthesizer(
         runCatching {
             instance.setSpeechRate(speechRate)
             instance.setPitch(pitch)
-            instance.speak(clean, mode, null, utteranceId)
-            _isSpeaking.value = true
-            startAmplitudePulse()
+            if (flush) synchronized(activeUtterances) { activeUtterances.clear() }
+            val result = instance.speak(clean, mode, null, utteranceId)
+            if (result == TextToSpeech.SUCCESS) {
+                _isSpeaking.value = true
+                startAmplitudePulse()
+            } else if (synchronized(activeUtterances) { activeUtterances.isEmpty() }) {
+                // speak() rechazado: no dejar isSpeaking/pulso encendidos sin voz.
+                stopAmplitudePulse()
+                _isSpeaking.value = false
+            }
         }
     }
 
@@ -172,6 +183,13 @@ class AegisVoiceSynthesizer(
     }
 
     companion object {
+        // NaN/Infinity en coerceIn se propagan y TTS los rechaza en silencio.
+        private fun sanitizeRate(rate: Float): Float =
+            if (rate.isFinite()) rate.coerceIn(0.6f, 1.8f) else 1.0f
+
+        private fun sanitizePitch(pitch: Float): Float =
+            if (pitch.isFinite()) pitch.coerceIn(0.6f, 1.6f) else 1.0f
+
         fun sanitizeForSpeech(text: String): String {
             return text
                 .replace(Regex("\\[([^\\]]+)\\]\\([^)]*\\)"), "$1")

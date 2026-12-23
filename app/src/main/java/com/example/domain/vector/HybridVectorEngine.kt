@@ -76,7 +76,7 @@ class HybridVectorEngine(
                         "[CLS]" in vocab && "[SEP]" in vocab && "[UNK]" in vocab
                 val session = when {
                     externalModel.exists() && externalModel.length() in 1025..MAX_MODEL_BYTES &&
-                        externalVocab.exists() -> {
+                        externalVocab.exists() && externalVocab.length() in 1..MAX_VOCAB_BYTES -> {
                         val vocab = loadVocab(externalVocab.readLines())
                         if (!usableVocab(vocab)) {
                             null
@@ -95,7 +95,7 @@ class HybridVectorEngine(
                     assetExists(ctx, "models/$ONNX_MODEL_FILENAME") &&
                         assetExists(ctx, "models/$VOCAB_FILENAME") -> {
                         val vocab = ctx.assets.open("models/$VOCAB_FILENAME").bufferedReader().useLines {
-                            loadVocab(it.toList())
+                            loadVocab(it.take(MAX_VOCAB_LINES + 1).toList())
                         }
                         if (!usableVocab(vocab)) {
                             null
@@ -124,13 +124,20 @@ class HybridVectorEngine(
     }
 
     fun embedText(text: String): FloatArray {
+        val safeText = text.take(8_000)
         warmUpIfAvailable()
         val session = ortSession
         val env = ortEnv
         if (session != null && env != null) {
             try {
-                val vec = runMiniLmOnnx(env, session, text)
-                if (vec.isNotEmpty() && vec.all { it.isFinite() }) return vec
+                // Serializado con close()/desactivación: cerrar la sesión
+                // mientras otro hilo la usa puede crashear en nativo.
+                val vec = synchronized(this) { runMiniLmOnnx(env, session, safeText) }
+                if (vec.isNotEmpty() && vec.all { it.isFinite() } &&
+                    vec.any { it != 0f }
+                ) {
+                    return vec
+                }
                 throw IllegalStateException("Salida ONNX inválida")
             } catch (e: Throwable) {
                 // ONNX puede lanzar Error (p. ej. UnsatisfiedLinkError al
@@ -150,7 +157,7 @@ class HybridVectorEngine(
                 }
             }
         }
-        return computeHashedEmbedding(text, HASH_DIMENSION)
+        return computeHashedEmbedding(safeText, HASH_DIMENSION)
     }
 
     suspend fun getOrComputeArticleVector(article: KnowledgeArticleEntity): FloatArray {
@@ -167,23 +174,36 @@ class HybridVectorEngine(
                 cached.vectorBase64.isNotBlank()
             ) {
                 val decoded = decodeVectorBase64(cached.vectorBase64)
-                if (decoded.size == cached.dimension && decoded.isNotEmpty()) return decoded
+                if (decoded.size == cached.dimension && decoded.isNotEmpty() &&
+                    decoded.any { it != 0f }
+                ) {
+                    return decoded
+                }
             }
         }
 
         val combinedText = "${article.title} ${article.tagsCsv} ${article.summary} ${article.searchTokens}"
         val vec = embedText(combinedText)
         if (dao != null && article.id > 0L) {
-            runCatching {
+            // Etiqueta del modelo DESPUÉS de embeber: si ONNX falló en esta
+            // llamada, el vector es hash-128 y no debe guardarse como MiniLM.
+            // updatedAtMs = el de la ficha (no «ahora»): si no, un vector
+            // viejo parecía fresco tras editar la ficha con reloj atrasado.
+            val modelAfterEmbed = activeModelId
+            try {
                 dao.upsert(
                     KnowledgeVectorEntity(
                         articleId = article.id,
-                        modelId = currentModel,
+                        modelId = modelAfterEmbed,
                         vectorBase64 = encodeVectorBase64(vec),
                         dimension = vec.size,
-                        updatedAtMs = article.updatedAtMs.coerceAtLeast(System.currentTimeMillis())
+                        updatedAtMs = article.updatedAtMs
                     )
                 )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // La caché de vectores es opcional; el vector ya está calculado.
             }
         }
         return vec
@@ -195,17 +215,22 @@ class HybridVectorEngine(
         bm25Scores: Map<Long, Double>
     ): List<HybridRankEntry> {
         if (articles.isEmpty()) return emptyList()
+        val uniqueArticles = articles.distinctBy { it.id }
         val queryVec = embedText(query)
         val cachedMap = vectorDao?.getAllOnce()?.associateBy { it.articleId }.orEmpty()
         val currentModel = activeModelId
 
-        val vectorPairs = articles.map { art ->
+        val vectorPairs = uniqueArticles.map { art ->
             val cached = cachedMap[art.id]
             val vec = if (cached != null &&
                 cached.modelId == currentModel &&
                 cached.updatedAtMs >= art.updatedAtMs
             ) {
-                decodeVectorBase64(cached.vectorBase64).takeIf { it.isNotEmpty() }
+                decodeVectorBase64(cached.vectorBase64)
+                    .takeIf {
+                        it.isNotEmpty() && it.size == cached.dimension &&
+                            it.size == queryVec.size && it.any { v -> v != 0f }
+                    }
                     ?: getOrComputeArticleVector(art)
             } else {
                 getOrComputeArticleVector(art)
@@ -213,7 +238,10 @@ class HybridVectorEngine(
             art.id to cosineSimilarity(queryVec, vec)
         }
 
-        return fuseReciprocalRank(bm25Scores = bm25Scores, cosineSimilarities = vectorPairs.toMap())
+        return fuseReciprocalRank(
+            bm25Scores = bm25Scores.filterKeys { id -> uniqueArticles.any { it.id == id } },
+            cosineSimilarities = vectorPairs.toMap()
+        )
     }
 
     private fun runMiniLmOnnx(
@@ -283,9 +311,12 @@ class HybridVectorEngine(
     }
 
     private fun loadVocab(lines: List<String>): Map<String, Long> {
+        // Vocabulario gigante = no es un vocab.txt de MiniLM: se rechaza
+        // entero en vez de cargarlo en memoria.
+        if (lines.size > MAX_VOCAB_LINES) return emptyMap()
         val map = HashMap<String, Long>(lines.size.coerceAtLeast(16))
         lines.forEachIndexed { idx, token ->
-            val clean = token.trim()
+            val clean = token.trim().take(64)
             if (clean.isNotEmpty()) map[clean] = idx.toLong()
         }
         return map
@@ -323,6 +354,8 @@ class HybridVectorEngine(
         const val HASH_DIMENSION = 128
         private const val MAX_SEQ_LEN = 96
         private const val MAX_MODEL_BYTES = 256L * 1024L * 1024L
+        private const val MAX_VOCAB_BYTES = 8L * 1024L * 1024L
+        private const val MAX_VOCAB_LINES = 120_000
         private const val RRF_K = 60.0
 
         /**
@@ -366,14 +399,17 @@ class HybridVectorEngine(
             var sumSq = 0.0
             for (v in vec) sumSq += (v * v).toDouble()
             val norm = sqrt(sumSq).toFloat()
+            if (!norm.isFinite()) return FloatArray(vec.size)
             if (norm <= 1e-6f) return vec
             val inv = 1f / norm
             return FloatArray(vec.size) { vec[it] * inv }
         }
 
         fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
-            val len = minOf(a.size, b.size)
-            if (len == 0) return 0f
+            // Dimensiones distintas = modelos distintos: comparar el
+            // prefijo daría similitudes falsas entre hash y MiniLM.
+            if (a.size != b.size || a.isEmpty()) return 0f
+            val len = a.size
             var dot = 0.0
             var na = 0.0
             var nb = 0.0

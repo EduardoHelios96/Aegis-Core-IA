@@ -99,6 +99,20 @@ class WhatsAppNotificationListener : NotificationListenerService() {
         }
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        // Poda de caducados aunque no llegue ningún mensaje nuevo: sin esto,
+        // los mensajes viejos podían quedarse más de la retención si WhatsApp
+        // dejaba de notificar. Solo borra; no captura nada.
+        serviceScope.launch {
+            runCatching {
+                AegisDatabase.getInstance(applicationContext)
+                    .whatsAppMessageDao()
+                    .pruneOlderThan(System.currentTimeMillis() - RETENTION_MS)
+            }
+        }
+    }
+
     override fun onDestroy() {
         serviceScope.cancel()
         super.onDestroy()
@@ -140,7 +154,7 @@ class WhatsAppNotificationListener : NotificationListenerService() {
             if (isUsefulBody(msgText)) {
                 val chat = convTitle.ifBlank { rawTitle }.ifBlank { "WhatsApp" }
                 val sender = msgSender.ifBlank { rawTitle }.ifBlank { chat }
-                return ParsedWhatsAppMessage(sender = sender, chatTitle = chat, body = msgText)
+                return ParsedWhatsAppMessage(sender = sender.take(120), chatTitle = chat.take(140), body = msgText.take(1200))
             }
         }
 
@@ -155,7 +169,7 @@ class WhatsAppNotificationListener : NotificationListenerService() {
 
         val chat = convTitle.ifBlank { rawTitle }.ifBlank { "WhatsApp" }
         val sender = rawTitle.ifBlank { chat }
-        return ParsedWhatsAppMessage(sender = sender, chatTitle = chat, body = body)
+        return ParsedWhatsAppMessage(sender = sender.take(120), chatTitle = chat.take(140), body = body.take(1200))
     }
 
     companion object {
@@ -204,7 +218,7 @@ class WhatsAppNotificationListener : NotificationListenerService() {
             return cal.timeInMillis
         }
 
-        fun isEnabled(context: Context): Boolean {
+        fun isEnabled(context: Context): Boolean = runCatching {
             val flat = Settings.Secure.getString(
                 context.contentResolver,
                 "enabled_notification_listeners"
@@ -216,13 +230,22 @@ class WhatsAppNotificationListener : NotificationListenerService() {
                     parsed.packageName == target.packageName &&
                     parsed.className == target.className
             }
-        }
+        }.getOrDefault(false)
 
         fun openSettings(context: Context) {
             val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             runCatching { context.startActivity(intent) }
+                .onFailure {
+                    // Algunos fabricantes no exponen esa pantalla: Ajustes general.
+                    runCatching {
+                        context.startActivity(
+                            Intent(Settings.ACTION_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }
         }
     }
 }

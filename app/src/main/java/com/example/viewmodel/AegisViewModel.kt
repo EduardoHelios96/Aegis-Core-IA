@@ -48,16 +48,38 @@ import com.example.service.FloatingBubbleService
 import com.example.ui.components.OrbState
 import com.example.widget.AegisWidgetProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = AegisRepository(application.applicationContext)
+
+    /**
+     * Todo trabajo en segundo plano pasa por aquí: una excepción en un
+     * launch sin captura cierra la app aunque viewModelScope sea supervisor.
+     * La cancelación se relanza; el resto se registra y se avisa en español
+     * llano, sin detalle técnico crudo.
+     */
+    private fun launchSafe(block: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("AegisViewModel", "Error en tarea en segundo plano", e)
+                _orbState.value = OrbState.ERROR
+                _statusToast.value = "Uy, algo falló. Inténtalo de nuevo en un momento."
+            }
+        }
+    }
 
     private val _selectedTab = MutableStateFlow(AppTab.AGENT)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
@@ -233,23 +255,24 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             sourceFiltered
         } else {
             val sanitized = KnowledgeEvolutionEngine.sanitizeSearchQuery(query)
-            val qTokens = CompressionUtil.tokenize(sanitized).distinct()
+            val qTokens = CompressionUtil.tokenize(sanitized).distinct().take(12)
             if (qTokens.isEmpty()) {
                 emptyList()
             } else {
+                val tokenRegexes = qTokens.map { Regex("\\b${Regex.escape(it)}\\b") }
                 sourceFiltered.mapNotNull { art ->
                     val haystack = CompressionUtil.normalizeText(
                         "${art.title} ${art.summary} ${art.tags.joinToString(" ")} ${art.fullText}"
                     )
                     val titleNorm = CompressionUtil.normalizeText(art.title)
-                    val titleHits = qTokens.count { Regex("\\b${Regex.escape(it)}\\b").containsMatchIn(titleNorm) }
-                    val bodyHits = qTokens.count { Regex("\\b${Regex.escape(it)}\\b").containsMatchIn(haystack) }
+                    val titleHits = tokenRegexes.count { it.containsMatchIn(titleNorm) }
+                    val bodyHits = tokenRegexes.count { it.containsMatchIn(haystack) }
                     val score = (titleHits * 3.5) + (bodyHits * 1.4)
                     if (bodyHits > 0 || titleHits > 0) art.copy(relevanceScore = score) else null
                 }.sortedByDescending { it.relevanceScore }
             }
         }
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
@@ -320,7 +343,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     val isForegroundEvolving: StateFlow<Boolean> = _isForegroundEvolving.asStateFlow()
 
     init {
-        viewModelScope.launch {
+        launchSafe {
             try {
                 repo.levelUpEvents.collect { evt ->
                     _statusToast.value = "EVOLUCIÓN: ¡Aegis alcanzó ${evt.newStageName}! (${evt.xpTotal} XP)"
@@ -331,7 +354,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 Log.e("AegisViewModel", "Error observando eventos de evolución", e)
             }
         }
-        viewModelScope.launch {
+        launchSafe {
             try {
                 isBackgroundEvolutionRunning.collect { running ->
                     if (!running) repo.backgroundLearningPrefs.refresh()
@@ -342,7 +365,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 Log.e("AegisViewModel", "Error observando la evolución en segundo plano", e)
             }
         }
-        viewModelScope.launch {
+        launchSafe {
             try {
                 repo.initializeIfNeeded()
             } catch (e: CancellationException) {
@@ -402,10 +425,20 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendMessage(text: String, speakInLive: Boolean = false) {
-        if (text.isBlank() || _isAgentBusy.value) return
+        if (text.isBlank()) return
+        if (text.length > 8000) {
+            _statusToast.value = "Ese mensaje es demasiado largo. Adjúntalo como archivo o divídelo en partes."
+            return
+        }
+        if (_isAgentBusy.value) {
+            _statusToast.value = "Espera a que termine la respuesta anterior."
+            return
+        }
+        // Marcar ocupado ya, no dentro de la corrutina: dos toques rápidos
+        // lanzaban dos turnos a la vez con acciones duplicadas.
+        _isAgentBusy.value = true
         if (speakInLive) _liveUserSubtitle.value = text
-        viewModelScope.launch {
-            _isAgentBusy.value = true
+        launchSafe {
             _orbState.value = OrbState.THINKING
             try {
                 _isNetworkConnected.value = repo.isNetworkAvailable()
@@ -439,15 +472,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 // Nunca propagar: un fallo al responder no debe tumbar la app.
                 Log.e("AegisViewModel", "Error al enviar el mensaje", e)
                 _orbState.value = OrbState.ERROR
-                val detail = (e.localizedMessage ?: e.message ?: e.javaClass.simpleName)
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                    .take(120)
-                _statusToast.value = if (detail.isBlank()) {
+                _statusToast.value =
                     "Uy, algo falló al responderte. Inténtalo de nuevo en un momento."
-                } else {
-                    "Uy, algo falló al responderte. Inténtalo de nuevo en un momento. ($detail)"
-                }
             } finally {
                 _isAgentBusy.value = false
             }
@@ -455,8 +481,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun attachOfflineFile(uri: Uri) {
-        viewModelScope.launch {
-            _isAgentBusy.value = true
+        if (_isAgentBusy.value) {
+            _statusToast.value = "Espera a que termine lo que estoy haciendo."
+            return
+        }
+        _isAgentBusy.value = true
+        launchSafe {
             _orbState.value = OrbState.EXECUTING
             try {
                 val res = repo.attachAndAnalyzeOfflineFile(uri)
@@ -464,7 +494,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     _statusToast.value = "Archivo leído offline: ${it.fileName}"
                     _orbState.value = OrbState.IDLE
                 }.onFailure {
-                    _statusToast.value = it.localizedMessage ?: "Error al leer archivo."
+                    _statusToast.value = "No pude leer ese archivo. Prueba con otro formato."
                     _orbState.value = OrbState.ERROR
                 }
             } finally {
@@ -474,7 +504,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveFileToBrain(file: AttachedFileSummary) {
-        viewModelScope.launch {
+        launchSafe {
             val saved = repo.saveAttachedFileToBrain(file)
             _statusToast.value = "Guardado en Cerebro: ${saved.articleTitle} (${saved.ratioPercent}% ahorro)"
         }
@@ -494,11 +524,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             InlineActionType.EXPORT_BRAIN -> {
-                viewModelScope.launch {
+                launchSafe {
                     val json = repo.exportLocalMemoryJson()
                     val cm = getApplication<Application>().getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                     cm?.setPrimaryClip(android.content.ClipData.newPlainText("Aegis Core Cerebro JSON", json))
-                    _statusToast.value = "Cerebro Offline exportado al portapapeles (${json.length} chars)."
+                    _statusToast.value = "Respaldo copiado al portapapeles (${json.length} caracteres). Pégalo solo donde confíes: lleva tus notas y recuerdos."
                 }
             }
             InlineActionType.OPEN_NOTES -> {
@@ -520,7 +550,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             InlineActionType.ENABLE_ONLINE_AND_LEARN -> {
                 if (airGappedMode.value) {
-                    _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+                    _statusToast.value = "Desactiva primero el aislamiento total en Seguridad."
                     selectTab(AppTab.SECURITY)
                     return
                 }
@@ -532,7 +562,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             InlineActionType.ENABLE_ONLINE_AND_HARVEST -> {
                 if (airGappedMode.value) {
-                    _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+                    _statusToast.value = "Desactiva primero el aislamiento total en Seguridad."
                     selectTab(AppTab.SECURITY)
                     return
                 }
@@ -551,7 +581,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             InlineActionType.ENABLE_ONLINE_AND_CREATE_TOOL -> {
                 if (airGappedMode.value) {
-                    _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+                    _statusToast.value = "Desactiva primero el aislamiento total en Seguridad."
                     selectTab(AppTab.SECURITY)
                     return
                 }
@@ -567,7 +597,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             InlineActionType.ENABLE_ONLINE_AND_QUERY -> {
                 if (airGappedMode.value) {
-                    _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+                    _statusToast.value = "Desactiva primero el aislamiento total en Seguridad."
                     selectTab(AppTab.SECURITY)
                     return
                 }
@@ -586,7 +616,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             _statusToast.value = "Cámara HUD detenida."
             return
         }
-        viewModelScope.launch {
+        launchSafe {
             val (allowed, msg) = repo.deviceControlBridge.verifyCameraAccess(repo.prefs.cameraAccessEnabled.value)
             if (allowed) {
                 _isCameraHudActive.value = true
@@ -600,7 +630,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onCameraBitmapCaptured(width: Int, height: Int) {
         _isCameraHudActive.value = false
-        viewModelScope.launch {
+        launchSafe {
             repo.recordCameraSnapshotSummary(width, height)
             _statusToast.value = "Captura registrada (${width}×${height} px)."
         }
@@ -616,7 +646,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             _statusToast.value = "Lectura de pantalla detenida."
             return
         }
-        viewModelScope.launch {
+        launchSafe {
             val (allowed, msg) = repo.deviceControlBridge.verifyScreenReadAccess(repo.prefs.screenReadEnabled.value)
             if (allowed) {
                 _isScreenHudActive.value = true
@@ -661,7 +691,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setPhoneActionsPermission(enabled: Boolean) {
         if (enabled && airGappedMode.value) {
-            _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+            _statusToast.value = "Desactiva primero el aislamiento total en Seguridad."
             return
         }
         repo.prefs.setPhoneActionsEnabled(enabled)
@@ -673,7 +703,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resolvePhoneAction(message: ChatMessageUi, approve: Boolean) {
-        viewModelScope.launch {
+        launchSafe {
             val res = repo.resolvePhoneAction(message, approve)
             res.onSuccess { msg ->
                 _statusToast.value = msg
@@ -684,7 +714,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resolveToolProposal(message: ChatMessageUi, approve: Boolean) {
-        viewModelScope.launch {
+        launchSafe {
             val res = repo.resolveToolProposal(message, approve)
             res.onSuccess { msg ->
                 _statusToast.value = msg
@@ -695,7 +725,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resolveEvolutionSearch(message: ChatMessageUi, approve: Boolean) {
-        viewModelScope.launch {
+        launchSafe {
             val res = repo.resolveEvolutionSearch(message, approve)
             res.onSuccess { msg ->
                 _statusToast.value = msg
@@ -707,14 +737,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteCustomTool(id: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.deleteCustomTool(id)
             _statusToast.value = "Herramienta propia eliminada."
         }
     }
 
     fun recordCustomToolUsage(id: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.recordCustomToolUsage(id)
         }
     }
@@ -724,19 +754,15 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resolveHitl(message: ChatMessageUi, approve: Boolean) {
-        viewModelScope.launch {
+        launchSafe {
             repo.resolveHitlAction(message, approve)
         }
     }
 
     fun resolvePermissionChange(message: ChatMessageUi, approve: Boolean) {
-        viewModelScope.launch {
+        launchSafe {
             repo.resolvePermissionChange(message, approve)
-            if (approve) {
-                _statusToast.value = "Permiso actualizado por confirmación explícita."
-            } else {
-                _statusToast.value = "Cambio de permiso cancelado."
-            }
+            _statusToast.value = "Decisión registrada; el resultado quedó en el chat."
         }
     }
 
@@ -753,8 +779,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun learnFromSource(source: String, category: KnowledgeCategory?) {
+        if (source.isBlank()) {
+            _statusToast.value = "Escribe un tema o pega un enlace primero."
+            return
+        }
+        if (_learnState.value is KnowledgeLearnUiState.Processing) {
+            _statusToast.value = "Ya estoy aprendiendo una fuente; espera a que termine."
+            return
+        }
         _isNetworkConnected.value = repo.isNetworkAvailable()
-        viewModelScope.launch {
+        launchSafe {
             _learnState.value = KnowledgeLearnUiState.Processing("Validando seguridad e inspeccionando fuente...")
             val result = repo.learnFromSource(source, category)
             _learnState.value = result.fold(
@@ -766,7 +800,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 },
                 onFailure = {
-                    KnowledgeLearnUiState.Error(it.localizedMessage ?: "No se pudo procesar la fuente.")
+                    KnowledgeLearnUiState.Error(
+                        it.localizedMessage?.takeIf { msg -> msg.isNotBlank() && !msg.startsWith("[") }
+                            ?: "No se pudo procesar la fuente."
+                    )
                 }
             )
         }
@@ -777,34 +814,34 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteArticle(id: Long) {
-        viewModelScope.launch {
+        launchSafe {
             repo.deleteArticle(id)
             _statusToast.value = "Ficha eliminada del índice local."
         }
     }
 
     fun setConnectorConnected(type: ConnectorType, connected: Boolean) {
-        viewModelScope.launch {
+        launchSafe {
             repo.connectorsManager.setConnected(type, connected)
         }
     }
 
     fun setConnectorPermission(type: ConnectorType, mode: PermissionMode) {
-        viewModelScope.launch {
+        launchSafe {
             repo.connectorsManager.setPermissionMode(type, mode)
             _statusToast.value = "${type.displayName}: ${mode.displayName}"
         }
     }
 
     fun testConnectorRead(type: ConnectorType) {
-        viewModelScope.launch {
+        launchSafe {
             val res = repo.connectorsManager.executeRead(type, "Verificación rápida de lectura")
             _statusToast.value = res.message
         }
     }
 
     fun testConnectorWriteBlockedOrHitl(type: ConnectorType) {
-        viewModelScope.launch {
+        launchSafe {
             val res = repo.connectorsManager.executeWrite(
                 type = type,
                 target = "Prueba de auditoría",
@@ -829,16 +866,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         )
         _isNetworkConnected.value = repo.isNetworkAvailable()
         _statusToast.value = if (enabled) {
-            "Modo Air-Gapped activado: red, burbuja y acciones bloqueadas."
+            "Aislamiento total activado: red, burbuja y acciones bloqueadas."
         } else {
-            "Modo Air-Gapped desactivado: modo Online disponible."
+            "Aislamiento total desactivado: el modo en línea vuelve a estar disponible."
         }
     }
 
     fun setQueryEngineMode(mode: QueryEngineMode) {
         _isNetworkConnected.value = repo.isNetworkAvailable()
         if (airGappedMode.value && mode != QueryEngineMode.OFFLINE) {
-            _statusToast.value = "Modo Air-Gapped activo. Desactívalo en Seguridad para salir a la red."
+            _statusToast.value = "Aislamiento total activo. Desactívalo en Seguridad para salir a la red."
             return
         }
         repo.prefs.setQueryEngineMode(mode)
@@ -856,14 +893,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             QueryEngineMode.WIKIPEDIA -> "Motor WIKIPEDIA activo (sin cuota Gemini)."
             QueryEngineMode.DUCKDUCKGO -> "Motor DUCKDUCKGO activo (sin cuota Gemini)."
             QueryEngineMode.ARXIV -> "Motor arXiv activo (artículos científicos)."
-            QueryEngineMode.OFFLINE -> "Motor OFFLINE LOCAL activo (solo Room)."
+            QueryEngineMode.OFFLINE -> "Motor sin conexión activo (solo tu teléfono)."
         }
     }
 
     fun setPreferOnline(enabled: Boolean) {
         _isNetworkConnected.value = repo.isNetworkAvailable()
         if (enabled && airGappedMode.value) {
-            _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+            _statusToast.value = "Desactiva primero el aislamiento total en Seguridad."
             return
         }
         repo.prefs.setPreferOnlineGemini(enabled)
@@ -883,14 +920,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         _statusToast.value = when {
             enabled && _isNetworkConnected.value -> "Modo ONLINE · ${repo.prefs.queryEngineMode.value.label} activo."
             enabled && !_isNetworkConnected.value -> "Online activado (sin red detectada ahora)."
-            else -> "Modo OFFLINE LOCAL activo."
+            else -> "Modo sin conexión activo."
         }
     }
 
     // --- Episodic Memory actions ---
     fun addEpisodicMemory(factText: String, category: EpisodicCategory, keyLabel: String = "") {
         if (factText.isBlank()) return
-        viewModelScope.launch {
+        launchSafe {
             repo.saveEpisodicMemory(factText, category, keyLabel.ifBlank { null })
             _statusToast.value = "Recuerdo guardado en memoria episódica."
         }
@@ -898,14 +935,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateEpisodicMemory(memory: EpisodicMemoryUi) {
         if (memory.factText.isBlank()) return
-        viewModelScope.launch {
+        launchSafe {
             repo.updateEpisodicMemory(memory)
             _statusToast.value = "Recuerdo actualizado."
         }
     }
 
     fun deleteEpisodicMemory(id: Long) {
-        viewModelScope.launch {
+        launchSafe {
             repo.deleteEpisodicMemory(id)
             _statusToast.value = "Recuerdo eliminado."
         }
@@ -914,7 +951,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     // --- Delta Sync Queue actions ---
     fun enqueueSyncTask(prompt: String, kind: SyncTaskKind, contextText: String = "") {
         if (prompt.isBlank()) return
-        viewModelScope.launch {
+        launchSafe {
             repo.enqueuePendingSync(prompt, kind, contextText)
             _deltaBannerDismissed.value = false
             _statusToast.value = "Guardado en cola para cuando estés Online."
@@ -922,7 +959,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteSyncTask(id: Long) {
-        viewModelScope.launch {
+        launchSafe {
             repo.deleteSyncTask(id)
             _statusToast.value = "Tarea quitada de la cola."
         }
@@ -934,9 +971,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun processPendingSyncQueue() {
         if (_isDeltaSyncing.value) return
+        _isDeltaSyncing.value = true
         _isNetworkConnected.value = repo.isNetworkAvailable()
-        viewModelScope.launch {
-            _isDeltaSyncing.value = true
+        launchSafe {
             _orbState.value = OrbState.EXECUTING
             try {
                 val res = repo.processPendingSyncQueue()
@@ -944,7 +981,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     _statusToast.value = if (ok == 0 && fail == 0) {
                         "No hay tareas pendientes en la cola."
                     } else {
-                        "Delta Sync: $ok completada(s)${if (fail > 0) ", $fail con error" else ""}."
+                        "Cola en línea: $ok completada(s)${if (fail > 0) ", $fail con error" else ""}."
                     }
                     _orbState.value = OrbState.IDLE
                 }.onFailure { err ->
@@ -960,28 +997,31 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     // --- One-Tap Macros actions ---
     fun saveMacro(macro: MacroDefinitionUi) {
         if (macro.name.isBlank()) return
-        viewModelScope.launch {
+        launchSafe {
             repo.saveMacro(macro)
             _statusToast.value = "Macro «${macro.name}» guardada."
         }
     }
 
     fun deleteMacro(id: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.deleteMacro(id)
             _statusToast.value = "Macro eliminada."
         }
     }
 
     fun executeMacro(macro: MacroDefinitionUi) {
-        viewModelScope.launch {
+        launchSafe {
             _orbState.value = OrbState.EXECUTING
-            val summary = repo.executeMacro(macro) {
-                _isNetworkConnected.value = repo.isNetworkAvailable()
+            try {
+                val summary = repo.executeMacro(macro) {
+                    _isNetworkConnected.value = repo.isNetworkAvailable()
+                }
+                _statusToast.value = summary
+                selectTab(AppTab.AGENT)
+            } finally {
+                _orbState.value = OrbState.IDLE
             }
-            _orbState.value = OrbState.IDLE
-            _statusToast.value = summary
-            selectTab(AppTab.AGENT)
         }
     }
 
@@ -990,7 +1030,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         _isCameraHudActive.value = false
         _isScreenHudActive.value = false
         _orbState.value = OrbState.IDLE
-        viewModelScope.launch {
+        launchSafe {
             repo.activateAirGapTotal()
             repo.backgroundLearningPrefs.refresh()
             _isNetworkConnected.value = repo.isNetworkAvailable()
@@ -1016,7 +1056,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun runSafetyTest(sample: String) {
-        viewModelScope.launch {
+        launchSafe {
             _lastSafetyTest.value = repo.runSafetySandboxTest(sample)
         }
     }
@@ -1024,19 +1064,19 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun exportMemoryJson(): String = repo.exportLocalMemoryJson()
 
     fun importMemoryJson(rawJson: String) {
-        viewModelScope.launch {
+        launchSafe {
             val res = repo.importLocalMemoryJson(rawJson)
             res.onSuccess { (added, merged, tools) ->
                 val toolMsg = if (tools > 0) ", +$tools herramientas" else ""
                 _statusToast.value = "Respaldo importado: +$added fichas, $merged fusionadas$toolMsg."
             }.onFailure { err ->
-                _statusToast.value = "Error al importar JSON: ${err.localizedMessage ?: "formato inválido"}"
+                _statusToast.value = "No pude importar ese respaldo. Revisa que sea el archivo correcto."
             }
         }
     }
 
     fun wipeMemory() {
-        viewModelScope.launch {
+        launchSafe {
             repo.wipeAndReseedMemory()
             _statusToast.value = "Memoria local reinicializada con el núcleo semilla."
         }
@@ -1044,32 +1084,33 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Evolutionary Companion Actions ---
     fun submitMessageFeedback(message: ChatMessageUi, feedback: Int) {
-        viewModelScope.launch {
+        if (feedback.coerceIn(-1, 1) == message.userFeedback) return
+        launchSafe {
             repo.submitMessageFeedback(message, feedback)
             _statusToast.value = when {
-                feedback > 0 -> "👍 Gracias (+10 XP · confianza RAG reforzada)."
-                feedback < 0 -> "👎 Registrado para la próxima auto-reflexión."
+                feedback > 0 -> "👍 Gracias, lo tengo en cuenta."
+                feedback < 0 -> "👎 Registrado; intentaré hacerlo mejor."
                 else -> "Valoración retirada."
             }
         }
     }
 
     fun saveUserTwin(profile: UserTwinProfileUi) {
-        viewModelScope.launch {
+        launchSafe {
             repo.saveUserTwinProfile(profile)
-            _statusToast.value = "User Twin actualizado localmente."
+            _statusToast.value = "Tu perfil quedó actualizado en tu teléfono."
         }
     }
 
     fun resetUserTwin() {
-        viewModelScope.launch {
+        launchSafe {
             repo.resetUserTwinProfile()
-            _statusToast.value = "User Twin restablecido a valores base."
+            _statusToast.value = "Tu perfil volvió a los valores base."
         }
     }
 
     fun addConstitutionRule(text: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.addConstitutionRule(text)
                 .onSuccess { _statusToast.value = "Regla constitucional añadida con prioridad máxima." }
                 .onFailure { err -> _statusToast.value = err.localizedMessage ?: "No se pudo añadir la regla." }
@@ -1077,7 +1118,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateConstitutionRule(rule: ConstitutionRuleUi, newText: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.updateConstitutionRule(rule, newText)
                 .onSuccess { _statusToast.value = "Regla constitucional actualizada." }
                 .onFailure { err -> _statusToast.value = err.localizedMessage ?: "No se pudo actualizar." }
@@ -1085,17 +1126,17 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleConstitutionRule(rule: ConstitutionRuleUi, enabled: Boolean) {
-        viewModelScope.launch {
+        launchSafe {
             if (rule.isCore && !enabled) {
                 _statusToast.value = "Las reglas base de la Constitución Aegis están protegidas."
-                return@launch
+                return@launchSafe
             }
             repo.toggleConstitutionRule(rule, enabled)
         }
     }
 
     fun deleteCustomConstitutionRule(ruleId: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.deleteCustomConstitutionRule(ruleId)
             _statusToast.value = "Regla personalizada eliminada."
         }
@@ -1103,13 +1144,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun consolidateMind() {
         if (_isConsolidating.value) return
-        viewModelScope.launch {
-            _isConsolidating.value = true
+        _isConsolidating.value = true
+        launchSafe {
             try {
                 val report = repo.runMindConsolidation(messages.value)
                 _statusToast.value = "Mente consolidada (+40 XP): ${report.synapsesCreated} sinapsis · ${report.proposalsCreated} propuestas."
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _statusToast.value = "Error en auto-reflexión: ${e.localizedMessage ?: "desconocido"}"
+                Log.e("AegisViewModel", "Error en auto-reflexión", e)
+                _statusToast.value = "No pude completar la revisión interna ahora mismo."
             } finally {
                 _isConsolidating.value = false
             }
@@ -1117,7 +1161,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun approveProposal(proposalId: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.approveEvolutionProposal(proposalId)
                 .onSuccess { msg -> _statusToast.value = msg }
                 .onFailure { err -> _statusToast.value = err.localizedMessage ?: "No se pudo aprobar la propuesta." }
@@ -1125,14 +1169,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun rejectProposal(proposalId: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.rejectEvolutionProposal(proposalId)
             _statusToast.value = "Propuesta rechazada."
         }
     }
 
     fun rollbackProposal(proposalId: String) {
-        viewModelScope.launch {
+        launchSafe {
             repo.rollbackEvolutionProposal(proposalId)
                 .onSuccess { msg -> _statusToast.value = msg }
                 .onFailure { err -> _statusToast.value = err.localizedMessage ?: "No se pudo revertir." }
@@ -1142,7 +1186,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     // --- Autonomous Background Evolution (WorkManager) ---
     fun setBackgroundLearningEnabled(enabled: Boolean) {
         if (enabled && airGappedMode.value) {
-            _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+            _statusToast.value = "Desactiva primero el aislamiento total en Seguridad."
             return
         }
         repo.backgroundLearningPrefs.setEnabled(enabled)
@@ -1181,7 +1225,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun setBackgroundIntervalHours(hours: Long) {
         repo.backgroundLearningPrefs.setIntervalHours(hours)
         repo.syncBackgroundEvolutionSchedule()
-        _statusToast.value = "Intervalo de auto-evolución: cada ${hours}h."
+        _statusToast.value = "Intervalo de aprendizaje en segundo plano: cada ${repo.backgroundLearningPrefs.current.intervalHours} h."
     }
 
     fun addBackgroundFocusTopic(topic: String) {
@@ -1204,7 +1248,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (airGappedMode.value) {
-            _statusToast.value = "Bloqueado por modo Air-Gapped."
+            _statusToast.value = "Bloqueado por el aislamiento total."
             return
         }
         if (queryEngineMode.value == QueryEngineMode.OFFLINE) {
@@ -1220,8 +1264,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             _statusToast.value = "Ciclo de Auto-Evolución encolado en WorkManager."
             return
         }
-        viewModelScope.launch {
-            _isForegroundEvolving.value = true
+        _isForegroundEvolving.value = true
+        launchSafe {
             try {
                 val outcome = com.example.domain.evolution.AutonomousEvolutionRunner.runCycle(
                     context = getApplication<Application>().applicationContext,

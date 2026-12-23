@@ -92,14 +92,15 @@ class OverlayBubbleController(
         }
     }
 
-    fun show() {
-        if (collapsedView != null || expandedView != null) return
+    /** @return true si la burbuja quedó visible (o ya lo estaba). */
+    fun show(): Boolean {
+        if (collapsedView != null || expandedView != null) return true
         ensureScope()
-        showCollapsed()
+        return showCollapsed()
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun showCollapsed() {
+    private fun showCollapsed(): Boolean {
         stopBubbleVoice()
         removeViewSafe(expandedView)
         expandedView = null
@@ -215,7 +216,9 @@ class OverlayBubbleController(
             // servicio creyendo que la burbuja sigue visible.
             collapsedView = null
             onCloseRequested()
+            return false
         }
+        return true
     }
 
     private fun expand() {
@@ -225,7 +228,7 @@ class OverlayBubbleController(
         isExpanded = true
 
         val metrics = context.resources.displayMetrics
-        val panelWidth = (metrics.widthPixels - dp(24)).coerceAtMost(dp(360))
+        val panelWidth = (metrics.widthPixels - dp(24)).coerceIn(dp(200), dp(360))
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -310,13 +313,17 @@ class OverlayBubbleController(
         val chipsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        chipsRow.addView(makeQuickChip("Offline") {
-            repo.prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
-            AegisWidgetProvider.refreshAll(context)
-            modeLabelView?.text = currentModeLabel()
-            responseTextView?.text = "Motor cambiado a OFFLINE LOCAL."
+        chipsRow.addView(makeQuickChip("Sin conexión") {
+            runCatching {
+                repo.prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
+                AegisWidgetProvider.refreshAll(context)
+                modeLabelView?.text = currentModeLabel()
+                responseTextView?.text = "Motor cambiado a modo sin conexión."
+            }.onFailure {
+                responseTextView?.text = "No pude cambiar el modo ahora mismo."
+            }
         })
-        chipsRow.addView(makeQuickChip("Live") {
+        chipsRow.addView(makeQuickChip("En vivo") {
             openMainActivity(widgetAction = MainActivity.WIDGET_ACTION_LIVE)
         })
         chipsRow.addView(makeQuickChip("Evolucionar") {
@@ -451,11 +458,11 @@ class OverlayBubbleController(
         }
     }
 
-    private fun currentModeLabel(): String {
+    private fun currentModeLabel(): String = runCatching {
         val mode = repo.currentExecutionMode()
         val engine = repo.prefs.queryEngineMode.value
-        return "${mode.badgeLabel} · ${engine.label}"
-    }
+        "${mode.badgeLabel} · ${engine.label}"
+    }.getOrDefault("Aegis Core")
 
     private fun toggleBubbleVoice() {
         val hasMicPerm = ContextCompat.checkSelfPermission(
@@ -578,7 +585,9 @@ class OverlayBubbleController(
         isListening = false
         silenceWatchJob?.cancel()
         silenceWatchJob = null
-        lastPartialTranscript = ""
+        // NO borrar lastPartialTranscript aquí: stopListening() entrega el
+        // resultado de forma asíncrona y onResults/onError lo usan de
+        // respaldo. Se limpia al empezar cada escucha.
         runCatching { speechRecognizer?.stopListening() }
     }
 
@@ -589,8 +598,14 @@ class OverlayBubbleController(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_WIDGET_ACTION, widgetAction)
         }
-        runCatching { context.startActivity(intent) }
-        showCollapsed()
+        val opened = runCatching { context.startActivity(intent) }.isSuccess
+        if (opened) {
+            showCollapsed()
+        } else {
+            // Arranque en segundo plano denegado: no minimizar en silencio
+            // fingiendo que la app se abrió.
+            responseTextView?.text = "No pude abrir la app desde la burbuja. Ábrela desde el icono de Aegis Core."
+        }
     }
 
     private fun hideKeyboard() {
@@ -608,7 +623,7 @@ class OverlayBubbleController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
                 marginStart = dp(4)
             }
             background = GradientDrawable().apply {
@@ -647,7 +662,7 @@ class OverlayBubbleController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
                 marginStart = dp(4)
             }
             background = GradientDrawable().apply {

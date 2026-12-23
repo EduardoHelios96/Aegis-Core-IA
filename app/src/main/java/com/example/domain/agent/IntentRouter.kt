@@ -126,6 +126,30 @@ object IntentRouter {
 
     private val urlRegex = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)
 
+    // Negación delante de un verbo de acción: «no quiero activar el modo
+    // online», «sin usar internet», «no debes desactivar el air gap» o
+    // «no quiero aprender sobre X» NO son órdenes de ejecutar eso. Sin esta
+    // guarda, el infinitivo tras la negación disparaba el cambio de modo
+    // (salida a internet incluida), el aprendizaje o la creación.
+    private val negatedCommandRegex = Regex(
+        "\\b(?:no|nunca|jamas|tampoco|sin)\\s+" +
+            "(?:quiero\\s+(?:que\\s+)?|debes\\s+|deberias\\s+|puedes\\s+|hay\\s+que\\s+|vayas\\s+a\\s+)?" +
+            "(?:\\w+\\s+){0,2}?" +
+            "(?:activar|activa|actives|desactivar|desactiva|desactives|encender|enciende|enciendas|" +
+            "apagar|apaga|apagues|aprender|aprende|aprendas|indexar|indexa|investigar|investiga|" +
+            "crear|crea|crees|inventar|inventa|abrir|abre|abras|usar|usa|uses|conecta|conectes|" +
+            "desconectar|desconecta|desconectes|pasar|pasa|pases|cambiar|cambia|cambies|poner|pon|pongas|" +
+            "entrar|entra|entres|iniciar|inicia|inicies|tocar|toca|toques|pulsar|pulsa|subir|sube|subas|" +
+            "bajar|baja|bajes|volver|vuelve|deslizar|desliza|buscar|busca|cosechar|guardar|guarda)\\b"
+    )
+
+    // Pregunta informativa («¿cómo se activa el modo online?», «¿cómo
+    // aprende una IA?»): pide explicación, no ejecución. Las peticiones
+    // corteses («¿puedes abrir WhatsApp?») sí son órdenes y no entran aquí.
+    private val informationalQuestionRegex = Regex(
+        "^(?:como|que|por\\s+que|cuando|donde|quien|cual|cuales)\\b"
+    )
+
     private val writeActionRegex = Regex(
         "\\b(envia|enviar|enviale|manda|mandar|mandale|escribe|escribir|escribele|redacta|redactar|responde|responder|borra|borrar|elimina|eliminar|sube|subir|crea\\s+un\\s+(archivo|doc|documento)|guarda\\s+en\\s+drive|publica|publicar|modifica|modificar)\\b"
     )
@@ -168,9 +192,16 @@ object IntentRouter {
         val norm = FuzzyIntentRouter.normalizeAndCorrect(trimmed)
             .replace(wakePrefixRegex, "")
             .trim()
+        val negatedCommand = negatedCommandRegex.containsMatchIn(norm)
+        val informationalQuestion = (trimmed.contains('?') || trimmed.contains('¿')) &&
+            informationalQuestionRegex.containsMatchIn(norm) &&
+            !norm.contains("puedes") && !norm.contains("podrias")
+        // Una orden negada o una pregunta informativa nunca ejecuta acciones:
+        // cae a consulta normal para que se responda/explique sin actuar.
+        val actionBlocked = negatedCommand || informationalQuestion
 
         // 0) Live Mode trigger
-        if (liveModeRegex.containsMatchIn(norm)) {
+        if (!actionBlocked && liveModeRegex.containsMatchIn(norm)) {
             return RoutedIntent(
                 type = IntentType.DEVICE_CONTROL,
                 deviceAction = DeviceActionRequest(
@@ -182,10 +213,14 @@ object IntentRouter {
         }
 
         // 1) Pure greetings / thanks / farewells / casual small talk (ZERO DB lookup!)
-        if (norm in greetingExact || (norm.startsWith("hola ") && norm.split(" ").size <= 3)) {
+        // «hola borra todo» no es un saludo: solo saludo corto con vocativo.
+        if (norm in greetingExact ||
+            (norm.startsWith("hola ") && norm.split(" ").size <= 3 &&
+                norm.split(" ").last() in setOf("aegis", "amigo", "amiga", "buenas", "gracias"))
+        ) {
             return RoutedIntent(
                 type = IntentType.GREETING_SOCIAL,
-                socialReply = "¡Hola! Aquí estoy listo. Puedes pedirme **¿qué puedes hacer?**, adjuntar un archivo offline, usar notas/calculadora, abrir el Modo Live o gestionar WhatsApp, Gmail y Drive."
+                socialReply = "¡Hola! Aquí estoy. Puedes preguntarme algo, pedirme **¿qué puedes hacer?**, adjuntar un archivo o usar notas y calculadora sin conexión."
             )
         }
         if (norm in thanksExact) {
@@ -197,13 +232,13 @@ object IntentRouter {
         if (norm in farewellExact) {
             return RoutedIntent(
                 type = IntentType.GREETING_SOCIAL,
-                socialReply = "¡Hasta pronto! Tu memoria local y los guardrails siguen activos y seguros."
+                socialReply = "¡Hasta pronto! Todo queda guardado en tu teléfono."
             )
         }
-        if (identityNameRegex.containsMatchIn(norm) && norm.split(" ").size <= 7) {
+        if (!norm.startsWith("no ") && identityNameRegex.containsMatchIn(norm) && norm.split(" ").size <= 7) {
             return RoutedIntent(
                 type = IntentType.GREETING_SOCIAL,
-                socialReply = "Soy **Aegis Core**, tu asistente personal inteligente y evolutivo. Funciono en modo híbrido: **Room FTS5** offline (con compresión Deflater), motores web públicos y **Gemini Online** cuando lo autorizas."
+                socialReply = "Soy **Aegis Core**, tu asistente personal. Trabajo con lo guardado en tu teléfono y, solo cuando lo autorizas, también puedo consultar internet."
             )
         }
 
@@ -255,20 +290,20 @@ object IntentRouter {
         PhoneActionExecutor.detectCommand(trimmed, norm)?.let { phoneReq ->
             return deviceControlIntent(phoneReq, trimmed)
         }
-        if (backRegex.containsMatchIn(norm)) {
+        if (!actionBlocked && backRegex.containsMatchIn(norm)) {
             return RoutedIntent(
                 type = IntentType.DEVICE_CONTROL,
                 deviceAction = DeviceActionRequest(DeviceActionKind.NAVIGATE_BACK, "Atrás", trimmed)
             )
         }
-        if (swipeRegex.containsMatchIn(norm)) {
+        if (!actionBlocked && swipeRegex.containsMatchIn(norm)) {
             val dir = if (norm.contains("arriba") || norm.contains("sube")) "hacia arriba" else "hacia abajo"
             return RoutedIntent(
                 type = IntentType.DEVICE_CONTROL,
                 deviceAction = DeviceActionRequest(DeviceActionKind.SWIPE_SCROLL, dir, trimmed)
             )
         }
-        if (volumeRegex.containsMatchIn(norm)) {
+        if (!actionBlocked && volumeRegex.containsMatchIn(norm)) {
             val dir = when {
                 norm.contains("silencia") -> "silenciar"
                 norm.contains("baja") || norm.contains("reduce") -> "bajar"
@@ -284,14 +319,14 @@ object IntentRouter {
                 )
             )
         }
-        if (brightnessRegex.containsMatchIn(norm)) {
+        if (!actionBlocked && brightnessRegex.containsMatchIn(norm)) {
             val dir = if (norm.contains("baja") || norm.contains("reduce")) "bajar" else "subir"
             return RoutedIntent(
                 type = IntentType.DEVICE_CONTROL,
                 deviceAction = DeviceActionRequest(DeviceActionKind.ADJUST_BRIGHTNESS, dir, trimmed)
             )
         }
-        tapButtonRegex.find(norm)?.let { m ->
+        (if (actionBlocked) null else tapButtonRegex.find(norm))?.let { m ->
             val btnName = m.groupValues[1].trim()
             if (btnName.isNotBlank()) {
                 return RoutedIntent(
@@ -300,7 +335,7 @@ object IntentRouter {
                 )
             }
         }
-        openAppRegex.find(norm)?.let { m ->
+        (if (actionBlocked) null else openAppRegex.find(norm))?.let { m ->
             val targetApp = m.groupValues[1].trim()
             val excludedTargets = setOf("notas", "mis notas", "cerebro", "conectores", "seguridad", "modo live", "el modo live", "live", "macros", "glosario")
             val knownAppLabels = mapOf(
@@ -320,7 +355,15 @@ object IntentRouter {
                 "galeria" to "Galería",
                 "telefono" to "Teléfono"
             )
-            val matchedEntry = knownAppLabels.entries.firstOrNull { targetApp.contains(it.key) }
+            // Palabra completa (no «spotifyx») y la primera mencionada
+            // («abre la cámara de WhatsApp» abre la cámara, no WhatsApp).
+            val matchedEntry = knownAppLabels.entries
+                .mapNotNull { entry ->
+                    Regex("\\b${Regex.escape(entry.key)}\\b").find(targetApp)
+                        ?.let { match -> match.range.first to entry }
+                }
+                .minByOrNull { it.first }
+                ?.second
             if (matchedEntry != null) {
                 return RoutedIntent(
                     type = IntentType.DEVICE_CONTROL,
@@ -336,6 +379,9 @@ object IntentRouter {
                 targetApp !in excludedTargets &&
                 !targetApp.contains("archivo") &&
                 !targetApp.contains("url") &&
+                targetApp.split(" ").none {
+                    it in setOf("puerta", "ventana", "foto", "imagen", "video", "enlace", "link")
+                } &&
                 (norm.startsWith("abre la app") || norm.startsWith("abre la aplicacion") || targetApp.split(" ").size <= 2)
             ) {
                 val pretty = targetApp.replaceFirstChar { it.uppercase() }
@@ -352,21 +398,24 @@ object IntentRouter {
         }
 
         // 3) Detect compound or standalone MODE + LEARN commands FIRST
-        val wantsAirGapOn = airGapOnRegex.containsMatchIn(norm)
-        val wantsAirGapOff = airGapOffRegex.containsMatchIn(norm)
-        val wantsOnline = enableOnlineRegex.containsMatchIn(norm) && !norm.contains("desactiva online") && !norm.contains("desactiva el modo online")
-        val wantsOffline = (norm.contains("offline") || norm.contains("desactiva internet") ||
+        val wantsAirGapOn = !actionBlocked && airGapOnRegex.containsMatchIn(norm)
+        val wantsAirGapOff = !actionBlocked && airGapOffRegex.containsMatchIn(norm)
+        val wantsOnline = !actionBlocked && enableOnlineRegex.containsMatchIn(norm) && !norm.contains("desactiva online") && !norm.contains("desactiva el modo online")
+        val wantsOffline = !actionBlocked && (norm.contains("offline") || norm.contains("desactiva internet") ||
             norm.contains("desactiva online") || norm.contains("desactiva el modo online") ||
             norm.contains("desconecta internet") || norm.contains("sin conexion")) &&
             enableOfflineRegex.containsMatchIn(norm)
 
-        val hasCreateToolVerb = createToolRegex.containsMatchIn(norm)
+        val hasCreateToolVerb = !actionBlocked && createToolRegex.containsMatchIn(norm)
         val hasAutonomousEvolve = autonomousEvolveRegex.containsMatchIn(norm) &&
             !negatedEvolveRegex.containsMatchIn(norm) &&
             !trimmed.contains('?') && !trimmed.contains('¿')
-        val hasHarvestVerb = harvestVerbsRegex.containsMatchIn(norm)
-        val hasLearnVerb = learnVerbsRegex.containsMatchIn(norm)
+        val hasHarvestVerb = !actionBlocked && harvestVerbsRegex.containsMatchIn(norm)
+        val hasLearnVerb = !actionBlocked && learnVerbsRegex.containsMatchIn(norm)
         val foundUrl = urlRegex.find(trimmed)?.value
+        // Pegar un enlace dentro de una pregunta no autoriza a descargarlo e
+        // indexarlo: solo una URL sola (o con verbo de aprender) se aprende.
+        val isBareUrl = foundUrl != null && trimmed.trim('¿', '?', '¡', '!', ' ') == foundUrl
 
         if (hasAutonomousEvolve && foundUrl == null) {
             return RoutedIntent(
@@ -397,7 +446,7 @@ object IntentRouter {
             )
         }
 
-        if (hasLearnVerb || foundUrl != null) {
+        if (hasLearnVerb || isBareUrl) {
             val extractedTopic = extractLearnTopic(trimmed, foundUrl)
             return RoutedIntent(
                 type = IntentType.LEARN_KNOWLEDGE,
@@ -442,7 +491,10 @@ object IntentRouter {
             Regex("\\b(google\\s+drive|drive|carpeta\\s+drive|mi\\s+drive)\\b").containsMatchIn(norm) -> ConnectorType.DRIVE
             else -> null
         }
-        if (connector != null) {
+        if (connector != null && !actionBlocked &&
+            !Regex("^(?:que es|que significa|como funciona|para que sirve|quien creo|historia de)\\b")
+                .containsMatchIn(norm)
+        ) {
             val op = when {
                 writeActionRegex.containsMatchIn(norm) -> ConnectorOpType.WRITE
                 readActionRegex.containsMatchIn(norm) -> ConnectorOpType.READ

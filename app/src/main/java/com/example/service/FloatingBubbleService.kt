@@ -66,8 +66,13 @@ class FloatingBubbleService : Service() {
                 onCloseRequested = { stopSelf() }
             )
         }
-        bubbleController?.show()
-        _isRunning.value = true
+        val shown = bubbleController?.show() == true
+        _isRunning.value = shown
+        if (!shown) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         return START_NOT_STICKY
     }
 

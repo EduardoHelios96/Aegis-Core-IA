@@ -82,8 +82,11 @@ object LocalToolsEngine {
     )
 
     private val negatedPermRegex = Regex(
-        "\\b(?:no|nunca|jamas|tampoco)\\s+(?:\\w+\\s+){0,2}?(?:bloquea|bloquees|desactiva|desactives|apaga|apagues|cierra|cierres|activa|actives|enciende|enciendas|pon|pongas|cambia|cambies)\\b" +
-            "|\\bque\\s+(?:pasa|pasaria|ocurre)\\s+si\\b|\\bcomo\\s+se\\s+(?:bloquea|activa|desactiva)\\b"
+        // Incluye infinitivos: «no quiero bloquear todo» ejecutaba el bloqueo.
+        "\\b(?:no|nunca|jamas|tampoco)\\s+(?:\\w+\\s+){0,3}?(?:bloquea|bloquees|bloquear|desactiva|desactives|desactivar|apaga|apagues|apagar|cierra|cierres|cerrar|activa|actives|activar|enciende|enciendas|encender|pon|pongas|poner|cambia|cambies|cambiar)\\b" +
+            "|\\bque\\s+(?:pasa|pasaria|ocurre)\\s+si\\b" +
+            "|\\bcomo\\s+(?:se\\s+)?(?:bloquea|bloquear|activa|activar|desactiva|desactivar|apaga|apagar)\\b" +
+            "|^(?:por\\s+que|que\\s+es|explica|explicame|quiero\\s+saber)\\b"
     )
 
     private val translatePrefixRegex = Regex(
@@ -280,6 +283,7 @@ object LocalToolsEngine {
             val pct = m.groupValues[1].toDoubleOrNull() ?: return null
             val base = m.groupValues[2].toDoubleOrNull() ?: return null
             val res = (pct / 100.0) * base
+            if (!res.isFinite() || !(base + res).isFinite() || !(base - res).isFinite()) return null
             return LocalUtilityCardSummary(
                 toolKind = "CALCULATOR",
                 title = "Calculadora Offline · Porcentaje",
@@ -299,6 +303,7 @@ object LocalToolsEngine {
             val pct = m.groupValues[3].toDoubleOrNull() ?: return null
             val delta = base * (pct / 100.0)
             val res = if (op == "+") base + delta else base - delta
+            if (!res.isFinite() || !delta.isFinite()) return null
             return LocalUtilityCardSummary(
                 toolKind = "CALCULATOR",
                 title = "Calculadora Offline · Variación %",
@@ -328,7 +333,8 @@ object LocalToolsEngine {
 
     fun convertUnit(rawExpr: String): LocalUtilityCardSummary? {
         val m = unitConvertRegex.find(rawExpr.lowercase()) ?: return null
-        val amount = m.groupValues[1].replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+        val amount = m.groupValues[1].replace(',', '.').toDoubleOrNull()
+            ?.takeIf { it.isFinite() && abs(it) <= 1e15 } ?: return null
         val from = canonicalUnit(m.groupValues[2])
         val to = canonicalUnit(m.groupValues[3])
         if (from == to) {
@@ -342,6 +348,12 @@ object LocalToolsEngine {
 
         // Temperature
         if (from in setOf("c", "f", "k") && to in setOf("c", "f", "k")) {
+            val belowAbsoluteZero = when (from) {
+                "c" -> amount < -273.15
+                "f" -> amount < -459.67
+                else -> amount < 0.0
+            }
+            if (belowAbsoluteZero) return null
             val celsius = when (from) {
                 "c" -> amount
                 "f" -> (amount - 32.0) * 5.0 / 9.0
@@ -411,6 +423,7 @@ object LocalToolsEngine {
     }
 
     fun lookupGlossary(query: String): LocalUtilityCardSummary {
+        val query = query.take(120)
         val norm = FuzzyIntentRouter.normalizeAndCorrect(query)
         if (norm.isBlank()) {
             val highlights = glossaryEntries.take(8).map { "${it.es.replaceFirstChar { c -> c.uppercase() }} → ${it.en}" }

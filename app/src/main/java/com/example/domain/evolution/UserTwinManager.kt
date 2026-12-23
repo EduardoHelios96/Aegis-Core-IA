@@ -71,7 +71,7 @@ class UserTwinManager(
      */
     suspend fun observeUserPrompt(prompt: String) = withContext(resourceGovernor.ioDispatcher()) {
         if (resourceGovernor.shouldPauseBackgroundTasks()) return@withContext
-        val clean = prompt.trim()
+        val clean = prompt.trim().take(2_000)
         if (clean.length < 6) return@withContext
         val norm = CompressionUtil.normalizeText(clean)
 
@@ -84,19 +84,32 @@ class UserTwinManager(
             val interests = current.interests.toMutableList()
             val projects = current.activeProjects.toMutableList()
 
-            if (Regex("\\b(se breve|resumido|conciso|en pocas palabras|corto|directo)\\b").containsMatchIn(norm)) {
+            // Solo preferencias explícitas de estilo: mencionar «corto»,
+            // «completo» o «directo» hablando de otra cosa no debe cambiar
+            // el perfil guardado, y una negación manda sobre la mención.
+            val wantsConcise = Regex(
+                "\\b(prefiero|quiero|responde|respondeme|se|habla|escribe)\\b[^.]{0,24}\\b(breve|breves|corto|cortas|conciso|concisa|directo|directa|resumido)\\b" +
+                    "|\\b(en pocas palabras|al grano|respuestas cortas|respuestas breves)\\b"
+            ).containsMatchIn(norm) &&
+                !Regex("\\b(no|nunca)\\b[^.]{0,16}\\b(breve|corto|conciso|resumido)\\b").containsMatchIn(norm)
+            val wantsDetailed = Regex(
+                "\\b(prefiero|quiero|responde|respondeme|explica|explicame)\\b[^.]{0,24}\\b(detallado|detallada|completo|completa|paso a paso|con detalle)\\b" +
+                    "|\\b(profundiza|explica bien|respuestas detalladas)\\b"
+            ).containsMatchIn(norm) &&
+                !Regex("\\b(no|nunca)\\b[^.]{0,16}\\b(detallado|completo|paso a paso)\\b").containsMatchIn(norm)
+            if (wantsConcise) {
                 if (style != ResponseStylePref.CONCISO) {
                     style = ResponseStylePref.CONCISO
                     changed = true
                 }
-            } else if (Regex("\\b(detallado|paso a paso|profundiza|explica bien|completo)\\b").containsMatchIn(norm)) {
+            } else if (wantsDetailed) {
                 if (style != ResponseStylePref.DETALLADO) {
                     style = ResponseStylePref.DETALLADO
                     changed = true
                 }
             }
 
-            if (Regex("\\b(explica simple|para principiantes|sin tecnicismos|facil)\\b").containsMatchIn(norm)) {
+            if (Regex("\\b(explica simple|para principiantes|sin tecnicismos|en lenguaje simple)\\b").containsMatchIn(norm)) {
                 if (tone != TechnicalTonePref.SIMPLE) {
                     tone = TechnicalTonePref.SIMPLE
                     changed = true
@@ -108,7 +121,7 @@ class UserTwinManager(
                 }
             }
 
-            val projectMatch = Regex("(?i)(?:mi proyecto|estoy desarrollando|trabajando en)\\s+([\\p{L}0-9_\\- ]{3,32})").find(clean)
+            val projectMatch = Regex("(?i)(?:mi proyecto(?: se llama| es)?|estoy desarrollando|trabajando en (?:el|mi) proyecto)\\s+([\\p{L}0-9_\\- ]{3,32})").find(clean)
             projectMatch?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', ',', ';')
                 ?.split(Regex("\\s+"))?.take(3)?.joinToString(" ")
                 ?.takeIf { proj ->
@@ -131,7 +144,14 @@ class UserTwinManager(
             domainKeywords.firstOrNull { kw ->
                 Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(norm)
             }?.let { kw ->
-                val pretty = kw.replaceFirstChar { it.uppercase() }
+                val pretty = when (kw) {
+                    "ia" -> "IA"
+                    "rag" -> "RAG"
+                    "fts5" -> "FTS5"
+                    "api" -> "API"
+                    "sql" -> "SQL"
+                    else -> kw.replaceFirstChar { it.uppercase() }
+                }
                 if (interests.none { it.equals(pretty, ignoreCase = true) }) {
                     interests.add(0, pretty)
                     changed = true
@@ -230,9 +250,13 @@ class UserTwinManager(
         private fun UserTwinProfileEntity.toUi() = UserTwinProfileUi(
             stylePreference = ResponseStylePref.fromString(stylePreference),
             tonePreference = TechnicalTonePref.fromString(tonePreference),
-            preferredLanguage = preferredLanguage.ifBlank { "Español" },
-            interests = interestsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() },
-            activeProjects = activeProjectsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() },
+            preferredLanguage = preferredLanguage.trim().take(32).ifBlank { "Español" },
+            interests = interestsCsv.take(4_000).split(",")
+                .map { it.trim().take(64) }.filter { it.isNotBlank() }
+                .distinct().take(18),
+            activeProjects = activeProjectsCsv.take(4_000).split(",")
+                .map { it.trim().take(64) }.filter { it.isNotBlank() }
+                .distinct().take(12),
             preferredCodeBlocks = preferredCodeBlocks,
             updatedAtMs = updatedAtMs
         )

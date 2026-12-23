@@ -78,7 +78,13 @@ class LocalToolsCoordinator(
 
         val connectorLines = listOf(ConnectorType.WHATSAPP, ConnectorType.GMAIL, ConnectorType.DRIVE).map { type ->
             val cfg = connectorsManager.getConfig(type)
-            val state = if (!cfg.isConnected) "Desconectado" else PermissionMode.fromString(cfg.permissionMode).displayName
+            val state = if (!cfg.isConnected) {
+                "Desconectado"
+            } else if (type == ConnectorType.WHATSAPP) {
+                "${PermissionMode.fromString(cfg.permissionMode).displayName} (solo notificaciones locales)"
+            } else {
+                "${PermissionMode.fromString(cfg.permissionMode).displayName} (sin cuenta real vinculada)"
+            }
             "${type.displayName}: $state"
         }
 
@@ -104,15 +110,15 @@ class LocalToolsCoordinator(
             CapabilitiesSection(
                 iconKey = "tool_forge",
                 title = "Auto-generar herramientas",
-                detail = "Permiso: $toolForgeStatus · $customToolsCount herramienta(s) propia(s) guardada(s) offline (sin eval(), solo fórmulas/plantillas seguras).",
+                detail = "Permiso: $toolForgeStatus · $customToolsCount herramienta(s) propia(s) guardada(s) en el teléfono (solo fórmulas y plantillas seguras, sin código).",
                 statusBadge = if (prefs.toolForgeEnabled.value) "$customToolsCount PROPIAS" else "OFF",
                 isActive = prefs.toolForgeEnabled.value
             ),
             CapabilitiesSection(
                 iconKey = "files",
                 title = "Archivos Offline",
-                detail = "Lectura, resumen y guardado en Cerebro: .txt, .md, .csv, .json, .html, .pdf, .docx, .xlsx e imágenes.",
-                statusBadge = "100% OFFLINE",
+                detail = "Lectura y guardado en Cerebro: .txt, .md, .csv, .json, .html, .pdf, .docx, .xlsx. De imágenes solo dimensiones (OCR aparte).",
+                statusBadge = "EN EL TELÉFONO",
                 isActive = true
             ),
             CapabilitiesSection(
@@ -125,7 +131,7 @@ class LocalToolsCoordinator(
             CapabilitiesSection(
                 iconKey = "live",
                 title = "Modo Live y Control",
-                detail = "Cámara: $cam · Pantalla: $scr · Accesibilidad: $acc · Voz 2º plano: $voz",
+                detail = "Interruptores locales — Cámara: $cam · Pantalla: $scr · Accesibilidad: $acc · Voz 2º plano: $voz. Pantalla/Accesibilidad no dan control real de otras apps.",
                 statusBadge = if (anyHardwareOn) "ACTIVO" else "BLINDADO",
                 isActive = anyHardwareOn
             ),
@@ -139,7 +145,7 @@ class LocalToolsCoordinator(
         )
 
         return CapabilitiesCardSummary(
-            headerSubtitle = "Estado en tiempo real · Sin conexión",
+            headerSubtitle = "Estado actual en el teléfono",
             sections = sections
         )
     }
@@ -241,7 +247,8 @@ class LocalToolsCoordinator(
             operation = AuditOperation.WRITE,
             decision = AuditDecision.ALLOWED,
             reason = "$label localmente",
-            detail = clean.take(60)
+            // Auditoría sin el texto de la nota (dato personal).
+            detail = "${clean.length} caracteres (contenido no registrado)"
         )
         return AgentResponseEnvelope(
             content = "$label en almacenamiento local offline.",
@@ -306,7 +313,7 @@ class LocalToolsCoordinator(
             operation = AuditOperation.WRITE,
             decision = AuditDecision.ALLOWED,
             reason = "Nota/tarea eliminada por orden explícita",
-            detail = "#$indexOneBased: ${target.content.take(60)}"
+            detail = "#$indexOneBased eliminada (contenido no registrado)"
         )
         val remaining = localNoteDao.getAllOnce()
         return AgentResponseEnvelope(
@@ -328,6 +335,22 @@ class LocalToolsCoordinator(
             )
         }
         val target = all[indexOneBased - 1]
+        if (!target.isTask) {
+            return AgentResponseEnvelope(
+                content = "La #$indexOneBased es una nota, no una tarea: «${target.content.take(200)}». No la marqué como completada.",
+                engineBadge = "Notas Offline",
+                utilityCard = buildNotesCard(all, highlightTitle = "Mis Notas y Tareas (${all.size})"),
+                compactSocial = true
+            )
+        }
+        if (target.isDone) {
+            return AgentResponseEnvelope(
+                content = "La tarea #$indexOneBased ya estaba completada: «${target.content.take(200)}».",
+                engineBadge = "Notas Offline",
+                utilityCard = buildNotesCard(all, highlightTitle = "Notas y Tareas (${all.size})"),
+                compactSocial = true
+            )
+        }
         localNoteDao.updateDone(target.id, true)
         val updated = localNoteDao.getAllOnce()
         return AgentResponseEnvelope(
@@ -345,7 +368,7 @@ class LocalToolsCoordinator(
                 n.isTask -> "[ ]"
                 else -> "•"
             }
-            "${idx + 1}. $marker ${n.content}"
+            "${idx + 1}. $marker ${n.content.take(280)}"
         }
         val doneCount = items.count { it.isTask && it.isDone }
         val taskCount = items.count { it.isTask }
@@ -362,13 +385,19 @@ class LocalToolsCoordinator(
     private suspend fun showPermissions(): AgentResponseEnvelope {
         val connBullets = listOf(ConnectorType.WHATSAPP, ConnectorType.GMAIL, ConnectorType.DRIVE).map { type ->
             val cfg = connectorsManager.getConfig(type)
-            val mode = if (!cfg.isConnected) "Desconectado" else PermissionMode.fromString(cfg.permissionMode).displayName
+            val mode = if (!cfg.isConnected) {
+                "Desconectado"
+            } else if (type == ConnectorType.WHATSAPP) {
+                "${PermissionMode.fromString(cfg.permissionMode).displayName} (solo notificaciones locales)"
+            } else {
+                "${PermissionMode.fromString(cfg.permissionMode).displayName} (sin cuenta real vinculada)"
+            }
             "${type.displayName}: $mode"
         }
         val hwBullets = listOf(
             "Cámara: ${if (prefs.cameraAccessEnabled.value) "ON" else "OFF"}",
-            "Lectura de pantalla: ${if (prefs.screenReadEnabled.value) "ON" else "OFF"}",
-            "Accesibilidad/Control: ${if (prefs.accessibilityControlEnabled.value) "ON" else "OFF"}",
+            "Lectura de pantalla (interruptor, sin lectura real): ${if (prefs.screenReadEnabled.value) "ON" else "OFF"}",
+            "Accesibilidad/Control (interruptor, sin control real): ${if (prefs.accessibilityControlEnabled.value) "ON" else "OFF"}",
             "Voz 2º plano: ${if (prefs.backgroundWakeWordEnabled.value) "ON (${prefs.wakeWord.value})" else "OFF"}",
             "Auto-generar herramientas: ${if (prefs.toolForgeEnabled.value) "ON" else "OFF"}",
             "Acciones del teléfono: ${if (prefs.phoneActionsEnabled.value) "ON" else "OFF"}"
@@ -379,7 +408,7 @@ class LocalToolsCoordinator(
             utilityCard = LocalUtilityCardSummary(
                 toolKind = "PERMISSIONS",
                 title = "Centro de Permisos",
-                primaryValue = if (prefs.airGappedMode.value) "Air-Gapped ON" else "Control Granular",
+                primaryValue = if (prefs.airGappedMode.value) "Modo sin red ON" else "Control por permisos",
                 subtitle = "Ningún permiso sensible se activa sin tu confirmación.",
                 bullets = connBullets + hwBullets
             ),
@@ -481,7 +510,7 @@ class LocalToolsCoordinator(
             )
             return AgentResponseEnvelope(
                 content = "No puedo ampliar **${conn.displayName}** a **${newMode.displayName}** sin tu confirmación explícita.",
-                engineBadge = "CONFIRMACIÓN HITL",
+                engineBadge = "CONFIRMACIÓN REQUERIDA",
                 pendingPermissionChange = PendingPermissionChange(
                     requestId = UUID.randomUUID().toString(),
                     targetKind = PermissionTargetKind.CONNECTOR,
@@ -535,7 +564,7 @@ class LocalToolsCoordinator(
             )
             return AgentResponseEnvelope(
                 content = "Por seguridad, activar **$label** requiere tu confirmación explícita.",
-                engineBadge = "CONFIRMACIÓN HITL",
+                engineBadge = "CONFIRMACIÓN REQUERIDA",
                 pendingPermissionChange = PendingPermissionChange(
                     requestId = UUID.randomUUID().toString(),
                     targetKind = hwKind,
@@ -564,7 +593,7 @@ class LocalToolsCoordinator(
             service = change.targetName,
             operation = AuditOperation.SECURITY,
             decision = AuditDecision.ALLOWED,
-            reason = "Cambio aprobado explícitamente (HITL)",
+            reason = "Cambio aprobado explícitamente por el usuario",
             detail = change.summary
         )
     }

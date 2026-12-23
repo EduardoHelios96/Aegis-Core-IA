@@ -118,30 +118,30 @@ object AutonomousEvolutionRunner {
         if (!isManualOverride && !bgConfig.backgroundLearningEnabled) {
             return AutonomousEvolutionOutcome(
                 executed = false,
-                skippedReason = "Trabajo en segundo plano en OFF.",
+                skippedReason = "Aprendizaje en segundo plano apagado.",
                 summary = "Omitido: auto-evolución en segundo plano desactivada."
             )
         }
         if (prefs.airGappedMode.value) {
             return AutonomousEvolutionOutcome(
                 executed = false,
-                skippedReason = "Modo Air-Gapped activo.",
-                summary = "Omitido: Air-Gapped bloquea toda salida a internet."
+                skippedReason = "Modo aislado (Air-Gap) activo.",
+                summary = "Omitido: el modo aislado (Air-Gap) bloquea toda salida a internet."
             )
         }
         val queryMode = prefs.queryEngineMode.value
         if (queryMode == QueryEngineMode.OFFLINE) {
             return AutonomousEvolutionOutcome(
                 executed = false,
-                skippedReason = "Motor OFFLINE seleccionado.",
-                summary = "Omitido: motor configurado en OFFLINE LOCAL."
+                skippedReason = "Motor sin conexión seleccionado.",
+                summary = "Omitido: motor configurado sin conexión (offline local)."
             )
         }
         if (effConfig.effectiveProfile == ResourceProfile.ECO) {
             return AutonomousEvolutionOutcome(
                 executed = false,
-                skippedReason = "Perfil ECO activo (batería o ahorro estricto).",
-                summary = "Omitido: Gobernador de Recursos en modo ECO."
+                skippedReason = "Perfil de ahorro activo (batería o ahorro estricto).",
+                summary = "Omitido: perfil de ahorro de recursos activo."
             )
         }
         val thermalStatus = ThermalGuard.evaluate(appContext)
@@ -149,7 +149,7 @@ object AutonomousEvolutionRunner {
             return AutonomousEvolutionOutcome(
                 executed = false,
                 skippedReason = thermalStatus.reason,
-                summary = "Pospuesto por Guardia Térmica: ${thermalStatus.reason}",
+                summary = "Pospuesto por temperatura del teléfono: ${thermalStatus.reason}",
                 shouldRetry = true
             )
         }
@@ -193,7 +193,11 @@ object AutonomousEvolutionRunner {
             }
             val remainingSearches = (SelfImprovementEngine.MAX_SEARCHES_PER_SESSION -
                 sessionSearches.get()).coerceAtLeast(0)
-            val goals = (approvedGoals ?: LearningAgendaPlanner.planGoals(
+            val safeApprovedGoals = approvedGoals
+                ?.map { it.copy(topic = it.topic.trim().replace(Regex("\\s+"), " ").take(120)) }
+                ?.filter { it.topic.length >= 3 }
+                ?.distinctBy { it.topic.lowercase() }
+            var goals = (safeApprovedGoals ?: LearningAgendaPlanner.planGoals(
                 articles = articles,
                 recentMessagesNewestFirst = recentEntities,
                 userTwin = userTwin,
@@ -211,6 +215,9 @@ object AutonomousEvolutionRunner {
             val draftCount = articles.count { art ->
                 art.tagsCsv.split(",").any { it.trim() == SelfImprovementEngine.DRAFT_TAG }
             }
+            goals = goals.take(
+                (SelfImprovementEngine.MAX_UNVERIFIED_DRAFTS - draftCount).coerceAtLeast(0)
+            )
             if (draftCount >= SelfImprovementEngine.MAX_UNVERIFIED_DRAFTS) {
                 return@withContext AutonomousEvolutionOutcome(
                     executed = false,
@@ -229,10 +236,17 @@ object AutonomousEvolutionRunner {
             // tal cual, etiquetada sin verificar, sin síntesis que invente.
 
             for ((index, goal) in goals.withIndex()) {
-                // Re-check gates between goals in case user enabled Air-Gap or toggled OFF mid-cycle
-                if (prefs.airGappedMode.value ||
-                    prefs.queryEngineMode.value == QueryEngineMode.OFFLINE ||
-                    (!isManualOverride && !bgPrefs.current.backgroundLearningEnabled)
+                // Re-chequeo entre metas con preferencias FRESCAS: la
+                // instancia creada al inicio no ve cambios hechos desde
+                // la UI (otro PreferencesManager) durante el ciclo.
+                val freshPrefs = PreferencesManager(appContext)
+                val freshBg = bgPrefs.current
+                if (!freshBg.selfLearningEnabled ||
+                    freshPrefs.airGappedMode.value ||
+                    freshPrefs.queryEngineMode.value == QueryEngineMode.OFFLINE ||
+                    (!isManualOverride && !freshBg.backgroundLearningEnabled) ||
+                    (freshBg.onlyOnWifi && !repo.isWifiConnected()) ||
+                    !repo.isNetworkAvailable()
                 ) {
                     break
                 }
@@ -364,8 +378,7 @@ object AutonomousEvolutionRunner {
                 postDiscreetNotification(
                     context = appContext,
                     learnedCount = added + merged,
-                    xpGained = xpGained,
-                    topicsPreview = learnedTitles.take(2).joinToString(", ")
+                    xpGained = xpGained
                 )
             }
 
@@ -412,9 +425,9 @@ object AutonomousEvolutionRunner {
                     ?: client.fetchWikipediaSummary(goal.topic)
             }
             LearningSourceHint.AUTO -> {
+                // Máx. 2 peticiones por meta: cada fallback gasta datos.
                 client.fetchWikipediaSummary(goal.topic)
                     ?: client.fetchDuckDuckGoAnswer(goal.topic)
-                    ?: client.fetchArxivSummaries(goal.topic, maxResults = 1).firstOrNull()
             }
         }
     }
@@ -439,8 +452,7 @@ object AutonomousEvolutionRunner {
     private fun postDiscreetNotification(
         context: Context,
         learnedCount: Int,
-        xpGained: Int,
-        topicsPreview: String
+        xpGained: Int
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -455,13 +467,15 @@ object AutonomousEvolutionRunner {
                 if (learnedCount > 0) append("$learnedCount ficha(s) indexada(s)")
                 else append("Auto-reflexión completada")
                 if (xpGained > 0) append(" · +$xpGained XP")
-                if (topicsPreview.isNotBlank()) append(": $topicsPreview")
+                // Sin títulos en la notificación: pueden ser temas
+                // personales y se ven en la pantalla de bloqueo.
             }
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_popup_sync)
                 .setContentTitle("Aegis Core evolucionó en segundo plano")
                 .setContentText(contentText)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setVisibility(NotificationCompat.VISIBILITY_SECRET)
                 .setAutoCancel(true)
                 .build()
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
@@ -479,7 +493,8 @@ class AutonomousEvolutionWorker(
 
     override suspend fun doWork(): Result {
         return try {
-            val trigger = inputData.getString(KEY_TRIGGER_SOURCE) ?: "periodic"
+            val trigger = (inputData.getString(KEY_TRIGGER_SOURCE) ?: "periodic")
+                .replace(Regex("[^\\p{L}0-9 _-]"), "").trim().take(40).ifBlank { "periodic" }
             val isManual = inputData.getBoolean(KEY_IS_MANUAL, false)
             val outcome = AutonomousEvolutionRunner.runCycle(
                 context = applicationContext,

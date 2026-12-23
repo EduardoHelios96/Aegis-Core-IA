@@ -17,7 +17,7 @@ object MacrosEngine {
         MacroDefinitionUi(
             id = "macro_morning_briefing",
             name = "Briefing Matutino",
-            description = "Resume WhatsApp reales de hoy, estado de auto-aprendizaje y 1 recomendación del User Twin.",
+            description = "Resume los mensajes de WhatsApp capturados hoy en el teléfono (si activaste ese acceso), el estado de auto-aprendizaje y una recomendación.",
             iconKey = "DASHBOARD",
             steps = listOf(
                 MacroStep(MacroActionType.MORNING_BRIEFING)
@@ -28,7 +28,7 @@ object MacrosEngine {
         MacroDefinitionUi(
             id = "macro_focus_offline",
             name = "Modo Enfoque Offline",
-            description = "Cambia el motor a Offline, pausa polling de red y reduce la verbosidad.",
+            description = "Cambia el motor a modo sin conexión y pausa las consultas de red en segundo plano.",
             iconKey = "SCHOOL",
             steps = listOf(
                 MacroStep(MacroActionType.FOCUS_MODE_OFFLINE)
@@ -39,7 +39,7 @@ object MacrosEngine {
         MacroDefinitionUi(
             id = "macro_quick_audit",
             name = "Auditoría Rápida",
-            description = "Verifica Circuit Breaker, tamaño de BD/caché, propuestas pendientes y permisos.",
+            description = "Revisa el tamaño de los datos locales, las propuestas pendientes y los permisos.",
             iconKey = "SHIELD",
             steps = listOf(
                 MacroStep(MacroActionType.RUN_SECURITY_AUDIT)
@@ -85,10 +85,10 @@ object MacrosEngine {
     }
 
     fun toEntity(macro: MacroDefinitionUi): MacroEntity = MacroEntity(
-        id = macro.id,
+        id = macro.id.trim().take(80),
         name = macro.name.trim().take(120),
         description = macro.description.trim().take(500),
-        iconKey = macro.iconKey,
+        iconKey = macro.iconKey.trim().take(40),
         stepsJson = encodeSteps(macro.steps),
         isBuiltIn = macro.isBuiltIn,
         updatedAtMs = macro.updatedAtMs

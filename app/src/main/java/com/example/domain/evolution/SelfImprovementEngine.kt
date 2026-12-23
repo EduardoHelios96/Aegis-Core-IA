@@ -107,7 +107,7 @@ object SelfImprovementEngine {
         }
         val recentErrors = auditLogs.count {
             it.decision == AuditDecision.BLOCKED.name &&
-                nowMs - it.timestampMs < 7L * 24L * 60L * 60L * 1000L
+                it.timestampMs in (nowMs - 7L * 24L * 60L * 60L * 1000L)..nowMs
         }
         val pendingProposals = proposals.count { it.status == ProposalStatus.PENDING.name }
 
@@ -116,7 +116,7 @@ object SelfImprovementEngine {
         } else {
             findings += "Fichas revisadas: ${articles.size} (${lowConfidence.size} con confianza baja, ${drafts.size} borrador sin verificar, ${unused.size} sin uso desde hace más de 30 días)."
             lowConfidence.sortedBy { it.confidenceScore }.take(3).forEach { art ->
-                findings += "Confianza baja: «${art.title.take(60)}» (${(art.confidenceScore.coerceIn(0f, 1f) * 100).toInt()}%)."
+                findings += "Confianza baja: «${art.title.replace(Regex("\\s+"), " ").trim().take(60)}» (${(art.confidenceScore.coerceIn(0f, 1f) * 100).toInt()}%)."
             }
         }
         if (corrections > 0) {
@@ -240,17 +240,19 @@ object SelfImprovementEngine {
             appendLine("**Plan:** no detecté carencias concretas que merezcan buscar fuera. No invento temas de relleno.")
         } else {
             appendLine("**Plan priorizado** (máx. $MAX_SEARCHES_PER_SESSION búsquedas por sesión):")
-            diagnosis.goals.forEachIndexed { idx, goal ->
-                appendLine("${idx + 1}. **${goal.topic}** — ${goal.reason} (fuente: ${goal.sourceHint.label})")
+            diagnosis.goals.take(MAX_SEARCHES_PER_SESSION).forEachIndexed { idx, goal ->
+                val safeTopic = goal.topic.replace(Regex("\\s+"), " ").trim().take(120)
+                val safeReason = goal.reason.replace(Regex("\\s+"), " ").trim().take(160)
+                appendLine("${idx + 1}. **$safeTopic** — $safeReason (fuente: ${goal.sourceHint.label})")
             }
         }
         if (searchedTopics.isNotEmpty()) {
             appendLine()
-            appendLine("**Busqué:** ${searchedTopics.joinToString(", ")}.")
+            appendLine("**Busqué:** ${searchedTopics.take(MAX_SEARCHES_PER_SESSION).joinToString(", ") { it.replace(Regex("\\s+"), " ").trim().take(120) }}.")
         }
         if (learnedTitles.isNotEmpty()) {
             appendLine("**Aprendí como borrador sin verificar** (confianza baja, con fuente y fecha; revísalo en Cerebro y bórralo si no vale):")
-            learnedTitles.forEach { appendLine("• $it") }
+            learnedTitles.take(10).forEach { appendLine("• ${it.replace(Regex("\\s+"), " ").trim().take(140)}") }
         }
         appendLine()
         appendLine(onlineNote)

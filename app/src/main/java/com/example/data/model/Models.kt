@@ -1,5 +1,10 @@
 package com.example.data.model
 
+/** Normaliza para comparar nombres de categoría: minúsculas y sin acentos. */
+internal fun normalizeCategoryName(raw: String): String =
+    java.text.Normalizer.normalize(raw.trim().lowercase(), java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+
 enum class AppTab(val label: String, val route: String) {
     AGENT("Agente", "agent"),
     KNOWLEDGE("Cerebro", "knowledge"),
@@ -17,9 +22,13 @@ enum class KnowledgeCategory(val displayName: String) {
 
     companion object {
         fun fromString(raw: String): KnowledgeCategory {
+            // «Tecnología», «TECNOLOGÍA» o «Salud» deben caer en su
+            // categoría, no en el fallback TECNOLOGIA.
+            val norm = normalizeCategoryName(raw)
             return entries.firstOrNull {
-                it.name.equals(raw, ignoreCase = true) ||
-                    it.displayName.equals(raw, ignoreCase = true)
+                normalizeCategoryName(it.name) == norm ||
+                    normalizeCategoryName(it.displayName) == norm ||
+                    normalizeCategoryName(it.displayName).substringBefore(' ') == norm
             } ?: TECNOLOGIA
         }
     }
@@ -72,7 +81,7 @@ enum class PermissionMode(val displayName: String, val shortLabel: String) {
 enum class AuditDecision(val displayName: String) {
     ALLOWED("PERMITIDO"),
     BLOCKED("BLOQUEADO"),
-    PENDING_HITL("ESPERANDO HITL"),
+    PENDING_HITL("ESPERANDO TU APROBACIÓN"),
     SANITIZED("SANITIZADO")
 }
 
@@ -400,9 +409,9 @@ enum class KnowledgeSourceType(val displayName: String) {
 
 enum class KnowledgeSourceFilter(val label: String) {
     ALL("Todos"),
-    SEED("SEED"),
-    LEARNED("APRENDIDO"),
-    MERGED("FUSIONADO")
+    SEED("Base"),
+    LEARNED("Aprendido"),
+    MERGED("Fusionado")
 }
 
 data class KnowledgeArticleUi(
@@ -508,9 +517,12 @@ enum class EpisodicCategory(val displayName: String) {
 
     companion object {
         fun fromString(raw: String): EpisodicCategory {
+            // «CORRECCIÓN» con acento no debe degradarse a PREFERENCIA:
+            // perdería la prioridad máxima de la corrección.
+            val norm = normalizeCategoryName(raw)
             return entries.firstOrNull {
-                it.name.equals(raw, ignoreCase = true) ||
-                    it.displayName.equals(raw, ignoreCase = true)
+                normalizeCategoryName(it.name) == norm ||
+                    normalizeCategoryName(it.displayName) == norm
             } ?: PREFERENCIA
         }
     }

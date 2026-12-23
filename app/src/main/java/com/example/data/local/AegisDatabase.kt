@@ -383,7 +383,9 @@ private fun addColumnIfMissing(
             }
         }
     }
-    if (column !in existingColumns) {
+    // Sin tabla no hay ALTER posible: Room detectará la tabla ausente al
+    // validar; aquí no se añade un crash de migración encima.
+    if (existingColumns.isNotEmpty() && column !in existingColumns) {
         db.execSQL("ALTER TABLE `$table` ADD COLUMN `$column` $definition")
     }
 }

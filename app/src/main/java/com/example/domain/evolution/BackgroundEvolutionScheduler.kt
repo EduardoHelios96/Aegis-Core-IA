@@ -37,15 +37,15 @@ object BackgroundEvolutionScheduler {
 
     fun syncSchedule(context: Context, config: BackgroundLearningConfig, airGapped: Boolean) {
         runCatching {
-            if (!config.backgroundLearningEnabled || airGapped) {
+            if (!config.backgroundLearningEnabled || !config.selfLearningEnabled || airGapped) {
                 cancelAll(context)
                 return@runCatching
             }
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (config.onlyOnWifi) NetworkType.UNMETERED else NetworkType.CONNECTED)
-                // Batería no baja SIEMPRE, aunque la preferencia pauseOnLowBattery
-                // esté en OFF: la evolución en segundo plano nunca debe drenar el móvil.
-                .setRequiresBatteryNotLow(true)
+                // Respeta el ajuste de Eduardo (por defecto: pausar con
+                // batería baja). El worker además limita metas con poca carga.
+                .setRequiresBatteryNotLow(config.pauseOnLowBattery)
                 .build()
 
             // Intervalo periódico mínimo de 12 h (antes 6 h) para limitar consumo.

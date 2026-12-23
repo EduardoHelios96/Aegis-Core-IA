@@ -71,7 +71,7 @@ object EpisodicMemoryEngine {
 
         // Corrección primero: manda sobre cualquier otra interpretación.
         correctionRegex.find(trimmed)?.let { m ->
-            val fact = m.groupValues[1].trim().trimStart(',', ':', '-', '—', ' ').trimEnd('.', ' ')
+            val fact = m.groupValues[1].trim().trimStart(',', ':', '-', '—', ' ').trimEnd('.', ' ').take(600)
             // Una pregunta tras el disparador no es una corrección («en realidad, ¿...?»).
             if (fact.length >= 3 && !fact.startsWith("¿")) {
                 return EpisodicCommandRequest(
@@ -94,7 +94,7 @@ object EpisodicMemoryEngine {
         }
 
         rememberRegex.find(trimmed)?.let { m ->
-            val fact = m.groupValues[1].trim().trimEnd('.', ' ')
+            val fact = m.groupValues[1].trim().trimEnd('.', ' ').take(600)
             if (fact.length >= 3) {
                 return EpisodicCommandRequest(
                     kind = EpisodicCommandKind.REMEMBER,
@@ -105,7 +105,7 @@ object EpisodicMemoryEngine {
         }
 
         forgetRegex.find(trimmed)?.let { m ->
-            val target = m.groupValues[1].trim().trimEnd('.', ' ')
+            val target = m.groupValues[1].trim().trimEnd('.', ' ').take(200)
             if (target.isNotBlank()) {
                 return EpisodicCommandRequest(
                     kind = EpisodicCommandKind.FORGET,
@@ -165,18 +165,33 @@ object EpisodicMemoryEngine {
             memories.firstOrNull { it.id == indexOneBased.toLong() }?.let { return it }
         }
 
-        val queryTokens = CompressionUtil.tokenize(cleaned).distinct()
+        val queryTokens = CompressionUtil.tokenize(cleaned).distinct().take(16)
         val normQuery = CompressionUtil.normalizeText(cleaned)
+            .replace(Regex("[^a-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
         if (normQuery == "todo" || normQuery == "todos") return null
+        if (queryTokens.isEmpty()) return null
 
-        return memories.map { mem ->
-            val hay = CompressionUtil.normalizeText("${mem.keyLabel} ${mem.factText} ${mem.category.displayName}")
-            val exactBonus = if (hay.contains(normQuery) && normQuery.length >= 3) 10.0 else 0.0
-            val overlap = queryTokens.count { hay.contains(it) }.toDouble()
+        // Olvidar borra sin tarjeta de confirmación: el match debe ser
+        // inequívoco. Palabras completas (no subcadenas: «sol» no casa
+        // con «solo»), con 2+ términos deben coincidir al menos 2, y un
+        // empate en cabeza es ambiguo y no borra nada.
+        val scored = memories.map { mem ->
+            val hayTokens = CompressionUtil.tokenize(
+                "${mem.keyLabel} ${mem.factText} ${mem.category.displayName}"
+            ).toSet()
+            val hayNorm = CompressionUtil.normalizeText("${mem.keyLabel} ${mem.factText}")
+                .replace(Regex("[^a-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+            val exactBonus = if (normQuery.length >= 4 &&
+                " $hayNorm ".contains(" $normQuery ")
+            ) 10.0 else 0.0
+            val overlap = queryTokens.count { it in hayTokens }.toDouble()
             mem to (exactBonus + overlap)
-        }.filter { it.second >= 1.0 }
-            .maxByOrNull { it.second }
-            ?.first
+        }.filter { (_, score) ->
+            score >= 10.0 || score >= minOf(2, queryTokens.size).toDouble()
+        }.sortedByDescending { it.second }
+        val best = scored.firstOrNull() ?: return null
+        if (scored.size > 1 && scored[1].second == best.second) return null
+        return best.first
     }
 
     fun formatRelevantContext(

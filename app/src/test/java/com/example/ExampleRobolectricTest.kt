@@ -127,7 +127,7 @@ class ExampleRobolectricTest {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val raw = context.assets.open("aegis_seed_knowledge.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
     val root = org.json.JSONObject(raw)
-    org.junit.Assert.assertEquals(5, root.getInt("seedVersion"))
+    org.junit.Assert.assertEquals(6, root.getInt("seedVersion"))
     val articles = root.getJSONArray("articles")
     org.junit.Assert.assertEquals(71, articles.length())
     val seenTitles = mutableSetOf<String>()

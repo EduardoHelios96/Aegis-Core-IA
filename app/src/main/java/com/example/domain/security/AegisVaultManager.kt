@@ -56,7 +56,10 @@ data class VaultImportSummary(
  * - Sin contraseña: clave AES-256-GCM almacenada en Android Keystore (solo restaurable
  *   en el mismo dispositivo con el keystore intacto).
  */
-class AegisVaultManager(private val context: Context) {
+class AegisVaultManager(context: Context) {
+
+    // Nunca retener la Activity que crea el gestor.
+    private val context: Context = context.applicationContext
 
     // Sin fallback en claro: si EncryptedSharedPreferences/Keystore falla,
     // la bóveda queda indisponible en vez de guardar secretos sin cifrar en
@@ -77,6 +80,8 @@ class AegisVaultManager(private val context: Context) {
     }
 
     fun putSecret(key: String, value: String) {
+        require(key.isNotBlank() && key.length <= 120) { "Clave de bóveda no válida." }
+        require(value.length <= 100_000) { "Secreto demasiado grande para la bóveda." }
         val prefs = encryptedPrefs
             ?: throw IllegalStateException(
                 "Bóveda cifrada no disponible en este dispositivo; no se guardó el secreto sin cifrar."
@@ -194,13 +199,20 @@ class AegisVaultManager(private val context: Context) {
             }
 
             val cleanPass = password?.takeIf { it.isNotEmpty() }
+            if (cleanPass != null && cleanPass.length < 8) {
+                throw IllegalArgumentException(
+                    "La contraseña del respaldo es demasiado corta (mínimo 8 caracteres) o déjala vacía para cifrar solo en este teléfono."
+                )
+            }
             val encryptedBytes = if (cleanPass != null) {
                 encryptWithPassword(payload.toString().toByteArray(Charsets.UTF_8), cleanPass)
             } else {
                 encryptWithKeystore(payload.toString().toByteArray(Charsets.UTF_8))
             }
 
-            context.contentResolver.openOutputStream(uri)?.use { out ->
+            // "wt": truncar si se sobrescribe un respaldo anterior más
+            // largo; sin truncar quedaban bytes viejos al final.
+            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
                 out.write(encryptedBytes)
                 out.flush()
             } ?: throw IllegalStateException("No se pudo abrir el destino para guardar el respaldo .aegis.")
@@ -248,31 +260,35 @@ class AegisVaultManager(private val context: Context) {
                 throw IllegalArgumentException("El respaldo contiene demasiadas fichas.")
             }
             val restoredArticles = mutableListOf<KnowledgeArticleEntity>()
+            val seenArticleIds = mutableSetOf<Long>()
             for (i in 0 until articlesArr.length()) {
                 val obj = articlesArr.optJSONObject(i) ?: continue
+                val articleId = obj.optLong("id", 0L)
+                // Ids duplicados se sobrescribirían entre sí e inflarían el conteo.
+                if (articleId > 0L && !seenArticleIds.add(articleId)) continue
                 restoredArticles.add(
                     KnowledgeArticleEntity(
-                        id = obj.optLong("id", 0L),
-                        title = obj.optString("title"),
-                        category = obj.optString("category", "TECNOLOGIA"),
-                        summary = obj.optString("summary"),
-                        compressedPayloadBase64 = obj.optString("compressedPayloadBase64"),
-                        searchTokens = obj.optString("searchTokens"),
-                        tagsCsv = obj.optString("tagsCsv"),
-                        sourceLabel = obj.optString("sourceLabel", "Respaldo .aegis"),
-                        sourceUrl = obj.optString("sourceUrl"),
-                        originalBytes = obj.optInt("originalBytes", 0),
-                        compressedBytes = obj.optInt("compressedBytes", 0),
-                        compressionRatioPercent = obj.optInt("compressionRatioPercent", 0),
+                        id = articleId.coerceAtLeast(0L),
+                        title = obj.optString("title").take(300),
+                        category = obj.optString("category", "TECNOLOGIA").take(60),
+                        summary = obj.optString("summary").take(4_000),
+                        compressedPayloadBase64 = obj.optString("compressedPayloadBase64").take(2_000_000),
+                        searchTokens = obj.optString("searchTokens").take(4_000),
+                        tagsCsv = obj.optString("tagsCsv").take(1_000),
+                        sourceLabel = obj.optString("sourceLabel", "Respaldo .aegis").take(200),
+                        sourceUrl = obj.optString("sourceUrl").take(2_000),
+                        originalBytes = obj.optInt("originalBytes", 0).coerceAtLeast(0),
+                        compressedBytes = obj.optInt("compressedBytes", 0).coerceAtLeast(0),
+                        compressionRatioPercent = obj.optInt("compressionRatioPercent", 0).coerceIn(0, 100),
                         createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
                         isSeed = obj.optBoolean("isSeed", false),
-                        sourceType = obj.optString("sourceType", "USER_NOTE"),
+                        sourceType = obj.optString("sourceType", "USER_NOTE").take(60),
                         confidenceScore = obj.optDouble("confidenceScore", 0.85)
                             .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 0.85f,
                         accessCount = obj.optInt("accessCount", 0).coerceAtLeast(0),
                         version = obj.optInt("version", 1).coerceAtLeast(1),
                         updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
-                        mergedIntoId = obj.optLong("mergedIntoId", 0L),
+                        mergedIntoId = obj.optLong("mergedIntoId", 0L).coerceAtLeast(0L),
                         reviewed = obj.optBoolean("reviewed", false)
                     )
                 )
@@ -291,12 +307,12 @@ class AegisVaultManager(private val context: Context) {
                 val id = obj.optString("id").ifBlank { continue }
                 restoredSynapses.add(
                     KnowledgeSynapseEntity(
-                        id = id,
+                        id = id.take(120),
                         sourceArticleId = obj.optLong("sourceArticleId"),
                         targetArticleId = obj.optLong("targetArticleId"),
                         strength = obj.optDouble("strength", 0.5)
                             .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f,
-                        reasonLabel = obj.optString("reasonLabel"),
+                        reasonLabel = obj.optString("reasonLabel").take(300),
                         updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
                     )
                 )
@@ -310,11 +326,11 @@ class AegisVaultManager(private val context: Context) {
                 db.userTwinDao().upsert(
                     UserTwinProfileEntity(
                         id = 1,
-                        stylePreference = twinObj.optString("stylePreference", "BALANCEADO"),
-                        tonePreference = twinObj.optString("tonePreference", "TECNICO"),
-                        preferredLanguage = twinObj.optString("preferredLanguage", "Español"),
-                        interestsCsv = twinObj.optString("interestsCsv"),
-                        activeProjectsCsv = twinObj.optString("activeProjectsCsv"),
+                        stylePreference = twinObj.optString("stylePreference", "BALANCEADO").take(80),
+                        tonePreference = twinObj.optString("tonePreference", "TECNICO").take(80),
+                        preferredLanguage = twinObj.optString("preferredLanguage", "Español").take(80),
+                        interestsCsv = twinObj.optString("interestsCsv").take(2_000),
+                        activeProjectsCsv = twinObj.optString("activeProjectsCsv").take(2_000),
                         preferredCodeBlocks = twinObj.optBoolean("preferredCodeBlocks", false),
                         updatedAtMs = twinObj.optLong("updatedAtMs", System.currentTimeMillis())
                     )
@@ -329,15 +345,15 @@ class AegisVaultManager(private val context: Context) {
                         id = 1,
                         xpTotal = evoObj.optInt("xpTotal", 0).coerceAtLeast(0),
                         level = evoObj.optInt("level", 1).coerceAtLeast(1),
-                        stageName = evoObj.optString("stageName", "Iniciado"),
-                        knowledgeCreated = evoObj.optInt("knowledgeCreated", 0),
-                        knowledgeMerged = evoObj.optInt("knowledgeMerged", 0),
-                        offlineHits = evoObj.optInt("offlineHits", 0),
-                        onlineAssists = evoObj.optInt("onlineAssists", 0),
-                        positiveFeedbackCount = evoObj.optInt("positiveFeedbackCount", 0),
-                        negativeFeedbackCount = evoObj.optInt("negativeFeedbackCount", 0),
-                        reflectionsCompleted = evoObj.optInt("reflectionsCompleted", 0),
-                        evolutionLogJson = evoObj.optString("evolutionLogJson", "[]"),
+                        stageName = evoObj.optString("stageName", "Iniciado").take(120),
+                        knowledgeCreated = evoObj.optInt("knowledgeCreated", 0).coerceAtLeast(0),
+                        knowledgeMerged = evoObj.optInt("knowledgeMerged", 0).coerceAtLeast(0),
+                        offlineHits = evoObj.optInt("offlineHits", 0).coerceAtLeast(0),
+                        onlineAssists = evoObj.optInt("onlineAssists", 0).coerceAtLeast(0),
+                        positiveFeedbackCount = evoObj.optInt("positiveFeedbackCount", 0).coerceAtLeast(0),
+                        negativeFeedbackCount = evoObj.optInt("negativeFeedbackCount", 0).coerceAtLeast(0),
+                        reflectionsCompleted = evoObj.optInt("reflectionsCompleted", 0).coerceAtLeast(0),
+                        evolutionLogJson = evoObj.optString("evolutionLogJson", "[]").take(200_000),
                         updatedAtMs = evoObj.optLong("updatedAtMs", System.currentTimeMillis())
                     )
                 )

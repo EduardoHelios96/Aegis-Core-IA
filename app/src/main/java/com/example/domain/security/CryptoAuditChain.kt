@@ -39,29 +39,37 @@ class CryptoAuditChain(
         val latest = cryptoAuditDao.getLatestOnce()
         val nextSeq = (latest?.sequenceIndex ?: 0L) + 1L
         val prevHash = latest?.entryHash ?: GENESIS_HASH
-        val safeDetail = detail.take(280)
-        val safeService = service.take(80)
-        val safeReason = reason.take(160)
+        // Sin '|' ni controles: el hash canónico une campos con '|' y un
+        // campo con separadores podría imitar otra entrada distinta.
+        fun cleanField(value: String, max: Int): String =
+            value.replace('|', '/').filter { it.code >= 32 }.take(max)
+        val safeDetail = cleanField(detail, 280)
+        val safeService = cleanField(service, 80)
+        val safeReason = cleanField(reason, 160)
+        val safeOperation = cleanField(operation, 60)
+        val safeDecision = cleanField(decision, 60)
+        val safeDigest = cleanField(ruleDigest, 128)
+        val safeTimestamp = timestampMs.coerceAtLeast(0L)
         val entryHash = computeEntryHash(
             sequenceIndex = nextSeq,
-            timestampMs = timestampMs,
+            timestampMs = safeTimestamp,
             service = safeService,
-            operation = operation,
-            decision = decision,
+            operation = safeOperation,
+            decision = safeDecision,
             reason = safeReason,
             detail = safeDetail,
-            ruleDigest = ruleDigest,
+            ruleDigest = safeDigest,
             prevHash = prevHash
         )
         val entity = CryptoAuditEntryEntity(
             sequenceIndex = nextSeq,
-            timestampMs = timestampMs,
+            timestampMs = safeTimestamp,
             service = safeService,
-            operation = operation,
-            decision = decision,
+            operation = safeOperation,
+            decision = safeDecision,
             reason = safeReason,
             detail = safeDetail,
-            ruleDigest = ruleDigest,
+            ruleDigest = safeDigest,
             prevHash = prevHash,
             entryHash = entryHash
         )

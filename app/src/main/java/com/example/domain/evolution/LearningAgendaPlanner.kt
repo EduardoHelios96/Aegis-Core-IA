@@ -35,7 +35,7 @@ object LearningAgendaPlanner {
     private const val LOW_CONFIDENCE_THRESHOLD = 0.72f
 
     private val scientificHintRegex = Regex(
-        "\\b(arxiv|paper\\w*|algoritmo\\w*|cuantic\\w*|cuántic\\w*|quantum|neural\\w*|neurona\\w*|transformer\\w*|llm|rag|ciencia\\w*|fisica|física|quimi\\w*|biolog\\w*|teorema\\w*|matemat\\w*|entrenamiento|modelo\\w*)",
+        "\\b(arxiv|paper\\w*|algoritmo\\w*|cuantic\\w*|cuántic\\w*|quantum|neural\\w*|neurona\\w*|transformer\\w*|llm|rag|ciencia\\w*|fisica|física|quimi\\w*|biolog\\w*|teorema\\w*|matemat\\w*)\\b",
         RegexOption.IGNORE_CASE
     )
     private val safetyEngine = SafetyEngine()
@@ -57,7 +57,9 @@ object LearningAgendaPlanner {
         userTwin: UserTwinProfileUi,
         focusTopics: List<String>,
         maxGoals: Int = DEFAULT_MAX_GOALS,
-        allowEvergreenFallback: Boolean = true
+        // Sin temas de relleno por defecto: si no hay carencia real,
+        // no se gasta red ni batería buscando temas genéricos.
+        allowEvergreenFallback: Boolean = false
     ): List<LearningGoal> {
         // Tope duro de 5 búsquedas por sesión de evolución (ver runner).
         val safeCap = maxGoals.coerceIn(0, 5)
@@ -101,8 +103,18 @@ object LearningAgendaPlanner {
             if (userQuery.contains("://") &&
                 PublicKnowledgeClient.parseGithubRepoSpec(userQuery) == null
             ) continue
+            // Consultas personales no salen a buscadores en segundo plano.
+            val normQuery = CompressionUtil.normalizeText(userQuery)
+            if (Regex("\\b(mi|mis|me llamo|vivo|trabajo|turno|jefe|familia|visa|salario|cuanto gano|mi casa|mi ciudad)\\b")
+                    .containsMatchIn(normQuery)
+            ) {
+                continue
+            }
+            // Sale solo el tema en palabras clave, no la pregunta literal.
+            val topicKeywords = CompressionUtil.tokenize(userQuery).distinct().take(6)
+            if (topicKeywords.size < 2) continue
             tryAdd(
-                topic = userQuery,
+                topic = topicKeywords.joinToString(" "),
                 reason = "Consulta reciente sin respuesta local",
                 hint = inferSourceHint(userQuery),
                 priority = 80
@@ -113,7 +125,16 @@ object LearningAgendaPlanner {
         articles
             .filter {
                 it.confidenceScore.isFinite() &&
-                    it.confidenceScore < LOW_CONFIDENCE_THRESHOLD && it.title.length >= 4
+                    it.confidenceScore < LOW_CONFIDENCE_THRESHOLD && it.title.length >= 4 &&
+                    // Notas/archivos/chips y borradores no se buscan fuera:
+                    // el título puede ser personal y el borrador ya salió.
+                    !it.reviewed &&
+                    it.sourceType != com.example.data.model.KnowledgeSourceType.USER_NOTE.name &&
+                    it.sourceType != com.example.data.model.KnowledgeSourceType.CONVERSATION.name &&
+                    !it.sourceLabel.startsWith("Archivo Local") &&
+                    it.tagsCsv.split(",").none { tag ->
+                        tag.trim() == SelfImprovementEngine.DRAFT_TAG
+                    }
             }
             .sortedBy { it.confidenceScore }
             .take(3)
@@ -127,19 +148,19 @@ object LearningAgendaPlanner {
                 )
             }
 
-        // Priority 4: User Twin active projects and interests
-        userTwin.activeProjects.forEach { project ->
-            tryAdd(
-                topic = project,
-                reason = "Proyecto activo en User Twin",
-                hint = inferSourceHint(project),
-                priority = 55
-            )
-        }
-        userTwin.interests.forEach { interest ->
+        // Priority 4: intereses genéricos registrados. Los proyectos
+        // activos NO salen a buscadores: son datos personales de Eduardo;
+        // si quiere aprender de uno, lo añade como tema prioritario.
+        userTwin.interests
+            .filter { interest ->
+                interest.length in 3..32 &&
+                    !interest.contains("@") && !interest.contains("://") &&
+                    safetyEngine.maskSensitiveData(interest).second == 0
+            }
+            .forEach { interest ->
             tryAdd(
                 topic = interest,
-                reason = "Interés registrado en User Twin",
+                reason = "Interés registrado en tu perfil",
                 hint = inferSourceHint(interest),
                 priority = 45
             )

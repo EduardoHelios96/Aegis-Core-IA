@@ -193,7 +193,7 @@ class ConnectorsManager(
                 } else {
                     "${msg.chatTitle} (${msg.sender})"
                 }
-                "[$time] $label: «${msg.body}»"
+                "[$time] ${label.take(80)}: «${msg.body.take(300)}»"
             }
             connectorDao.upsert(
                 config.copy(
@@ -209,9 +209,9 @@ class ConnectorsManager(
                 detail = "${items.size} notificación(es) de WhatsApp leídas hoy desde Room local."
             )
             val summaryMsg = if (items.isEmpty()) {
-                "Acceso real a notificaciones de WhatsApp ACTIVO, pero no hay mensajes nuevos capturados hoy en Room."
+                "Acceso a notificaciones de WhatsApp activo, pero no hay mensajes capturados hoy en el teléfono."
             } else {
-                "Lectura real de WhatsApp completada (${items.size} mensaje(s) de hoy en almacenamiento local)."
+                "Últimos ${items.size} mensaje(s) de WhatsApp capturados hoy en el teléfono (sin filtrar por tu consulta)."
             }
             return ConnectorExecutionResult(
                 allowed = true,
@@ -301,13 +301,13 @@ class ConnectorsManager(
                 service = type.displayName,
                 operation = AuditOperation.WRITE,
                 decision = AuditDecision.PENDING_HITL,
-                reason = "Aprobación Human-in-the-Loop obligatoria",
+                reason = "Confirmación del usuario obligatoria",
                 detail = "Acción retenida antes de ejecutarse (destino omitido en auditoría)."
             )
             return ConnectorExecutionResult(
                 allowed = false,
-                message = "Acción bloqueada hasta confirmación explícita del usuario (HITL).",
-                auditReason = "Esperando aprobación HITL"
+                message = "Acción bloqueada hasta tu confirmación explícita.",
+                auditReason = "Esperando tu confirmación"
             )
         }
 
@@ -337,7 +337,7 @@ class ConnectorsManager(
             operation = AuditOperation.WRITE,
             decision = AuditDecision.BLOCKED,
             reason = "Sin conexión real: escritura no ejecutada",
-            detail = "Aprobado por HITL pero sin cuenta real vinculada; no se envió ni se guardó nada."
+            detail = "Aprobado por el usuario pero sin cuenta real vinculada; no se envió ni se guardó nada."
         )
         return ConnectorExecutionResult(
             allowed = false,
@@ -354,7 +354,7 @@ class ConnectorsManager(
         if (!mode.allowsWrite()) {
             return false to "Bloqueado: ${type.displayName} está en modo '${mode.displayName}'."
         }
-        return true to "Autorizado para solicitar confirmación HITL."
+        return true to "Autorizado para solicitar tu confirmación."
     }
 
     suspend fun verifyCryptoChain(): CryptoChainVerification? {
@@ -380,7 +380,7 @@ class ConnectorsManager(
             // ni PII que un llamador haya metido en reason/detail.
             val safeReason = safetyEngine.maskSensitiveData(reason).first.take(160)
             val safeDetail = safetyEngine.maskSensitiveData(detail).first.take(280)
-            val safeService = service.take(80)
+            val safeService = safetyEngine.maskSensitiveData(service).first.take(80)
             auditLogDao.insert(
                 AuditLogEntity(
                     timestampMs = now,

@@ -131,21 +131,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun captureWidgetIntent(intent: Intent?) {
-        val action = intent?.getStringExtra(EXTRA_WIDGET_ACTION) ?: return
+        // La actividad es exportada: un extra con tipo inesperado de otra
+        // app no debe tumbar el arranque.
+        val action = runCatching { intent?.getStringExtra(EXTRA_WIDGET_ACTION) }
+            .getOrNull() ?: return
         pendingWidgetAction = System.currentTimeMillis() to action
-        intent.removeExtra(EXTRA_WIDGET_ACTION)
+        intent?.removeExtra(EXTRA_WIDGET_ACTION)
     }
 
     private fun captureSharedImageIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND) return
         val mime = intent.type.orEmpty()
         if (!mime.startsWith("image/", ignoreCase = true)) return
-        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
-        }
+        val uri: Uri? = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+        }.getOrNull()
         if (uri != null) {
             pendingSharedImageUri = System.currentTimeMillis() to uri
             intent.removeExtra(Intent.EXTRA_STREAM)
@@ -197,7 +202,6 @@ class MainActivity : ComponentActivity() {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 enterPictureInPictureMode(buildLivePipParams(autoEnter = true))
-                true
             } else {
                 false
             }
@@ -296,17 +300,19 @@ private fun AegisCoreApp(
             MainActivity.WIDGET_ACTION_ASK -> {
                 viewModel.selectTab(AppTab.AGENT)
             }
-            MainActivity.WIDGET_ACTION_LIVE -> {
+            MainActivity.WIDGET_ACTION_LIVE,
+            MainActivity.WIDGET_ACTION_VOICE -> {
+                // No abrir el modo de voz solo por un extra de intent: esta
+                // actividad es exportada y otra app podría dispararlo. El
+                // usuario confirma tocando el micrófono en la pantalla.
                 viewModel.selectTab(AppTab.AGENT)
-                viewModel.openLiveMode()
+                viewModel.showNotice("Toca el micrófono para hablar con Aegis.")
             }
             MainActivity.WIDGET_ACTION_EVOLVE -> {
+                // Tampoco autoenviar «evoluciona»: podría disparar búsquedas
+                // en línea sin que el usuario lo pida en ese momento.
                 viewModel.selectTab(AppTab.AGENT)
-                viewModel.sendMessage("evoluciona", speakInLive = false)
-            }
-            MainActivity.WIDGET_ACTION_VOICE -> {
-                viewModel.selectTab(AppTab.AGENT)
-                viewModel.openLiveMode()
+                viewModel.showNotice("Escribe «evoluciona» en el chat si quieres que me revise y aprenda.")
             }
         }
         onConsumeWidgetAction()

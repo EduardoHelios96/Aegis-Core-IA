@@ -79,6 +79,24 @@ class PhoneActionExecutor(
         request: PhoneActionRequest,
         phoneActionsEnabled: Boolean,
         airGappedMode: Boolean
+    ): PhoneActionExecutionResult = try {
+        executeInternal(request, phoneActionsEnabled, airGappedMode)
+    } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
+    } catch (_: Exception) {
+        // Ningún fallo de hardware/intent debe tumbar la respuesta.
+        PhoneActionExecutionResult(
+            allowed = true,
+            executed = false,
+            message = "No pude completar esa acción del teléfono. Inténtalo otra vez en un momento.",
+            badge = "Acción no disponible"
+        )
+    }
+
+    private suspend fun executeInternal(
+        request: PhoneActionRequest,
+        phoneActionsEnabled: Boolean,
+        airGappedMode: Boolean
     ): PhoneActionExecutionResult {
         request.clarificationMessage?.let { question ->
             connectorsManager.logAudit(
@@ -101,14 +119,14 @@ class PhoneActionExecutor(
                 service = "Acciones Teléfono",
                 operation = AuditOperation.SECURITY,
                 decision = AuditDecision.BLOCKED,
-                reason = "Bloqueado por Constitución Aegis (Air-Gap activo)",
-                detail = request.rawCommand.take(80)
+                reason = "Bloqueado por modo sin red activo",
+                detail = request.kind.displayName
             )
             return PhoneActionExecutionResult(
                 allowed = false,
                 executed = false,
-                message = "Acción bloqueada por **Constitución Aegis** y modo **Air-Gap**: desactívalo en **Seguridad** para permitir acciones del teléfono.",
-                badge = "Bloqueado · Air-Gap"
+                message = "Acción bloqueada porque el **modo sin red** está activo: desactívalo en **Seguridad** para permitir acciones del teléfono.",
+                badge = "Bloqueado · Sin red"
             )
         }
 
@@ -118,7 +136,7 @@ class PhoneActionExecutor(
                 operation = AuditOperation.SECURITY,
                 decision = AuditDecision.BLOCKED,
                 reason = "Permiso «Permitir acciones del teléfono» en OFF",
-                detail = request.rawCommand.take(80)
+                detail = request.kind.displayName
             )
             return PhoneActionExecutionResult(
                 allowed = false,
@@ -157,7 +175,7 @@ class PhoneActionExecutor(
                 operation = AuditOperation.SECURITY,
                 decision = AuditDecision.BLOCKED,
                 reason = "Falta número válido: acción no preparada",
-                detail = "${request.kind.displayName}: ${request.target}"
+                detail = request.kind.displayName
             )
             return PhoneActionExecutionResult(
                 allowed = true,
@@ -207,12 +225,12 @@ class PhoneActionExecutor(
             operation = AuditOperation.SECURITY,
             decision = AuditDecision.PENDING_HITL,
             reason = "Comunicación preparada (esperando confirmación)",
-            detail = "${request.kind.displayName}: ${request.target}"
+            detail = request.kind.displayName
         )
         return PhoneActionExecutionResult(
             allowed = true,
             executed = false,
-            message = "Preparé la acción **${request.kind.displayName}**. Por seguridad y Constitución Aegis, **confirma antes** de abrir la app del sistema:",
+            message = "Preparé la acción **${request.kind.displayName}**. Por seguridad, **confirma antes** de abrir la app del sistema:",
             badge = "Confirmación Requerida",
             pendingConfirmation = pending
         )
@@ -226,16 +244,16 @@ class PhoneActionExecutor(
         return runCatching {
             val intent = when (action.kind) {
                 PhoneActionKind.PREPARE_DIAL -> {
-                    val digitsOnly = action.recipient.filter { it.isDigit() || it == '+' || it == '#' || it == '*' }
+                    val digitsOnly = sanitizePhoneForUri(action.recipient, allowHashStar = true)
                     // Uri.fromParts codifica '#'/'*': con Uri.parse, '#' empezaba el fragmento y truncaba el número.
                     val uri = Uri.fromParts("tel", digitsOnly, null)
                     Intent(Intent.ACTION_DIAL, uri)
                 }
                 PhoneActionKind.PREPARE_SMS -> {
-                    val digitsOnly = action.recipient.filter { it.isDigit() || it == '+' }
+                    val digitsOnly = sanitizePhoneForUri(action.recipient, allowHashStar = false)
                     val uri = Uri.fromParts("smsto", digitsOnly, null)
                     Intent(Intent.ACTION_SENDTO, uri).apply {
-                        if (action.body.isNotBlank()) putExtra("sms_body", action.body)
+                        if (action.body.isNotBlank()) putExtra("sms_body", action.body.take(MAX_PAYLOAD_CHARS))
                     }
                 }
                 PhoneActionKind.PREPARE_EMAIL -> {
@@ -244,8 +262,8 @@ class PhoneActionExecutor(
                     // fromParts codifica '?'/'&': sin esto el destinatario podía inyectar ?subject= oculto.
                     val uri = Uri.fromParts("mailto", email, null)
                     Intent(Intent.ACTION_SENDTO, uri).apply {
-                        if (action.subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, action.subject)
-                        if (action.body.isNotBlank()) putExtra(Intent.EXTRA_TEXT, action.body)
+                        if (action.subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, action.subject.take(300))
+                        if (action.body.isNotBlank()) putExtra(Intent.EXTRA_TEXT, action.body.take(MAX_PAYLOAD_CHARS))
                     }
                 }
                 else -> throw IllegalArgumentException("Tipo de acción no confirmable.")
@@ -275,6 +293,16 @@ class PhoneActionExecutor(
                 PhoneActionKind.CREATE_CALENDAR_EVENT -> "Acción abierta."
             }
         }
+    }
+
+    /** '+' solo al principio; sin inyección de parámetros en el URI. */
+    private fun sanitizePhoneForUri(recipient: String, allowHashStar: Boolean): String {
+        val trimmed = recipient.trim()
+        val prefix = if (trimmed.startsWith("+")) "+" else ""
+        val rest = trimmed.removePrefix("+").filter {
+            it.isDigit() || (allowHashStar && (it == '#' || it == '*'))
+        }
+        return (prefix + rest).take(32)
     }
 
     // ---------------------------------------------------------------------
@@ -421,7 +449,9 @@ class PhoneActionExecutor(
     /** Opens an https link in the browser. Other schemes are refused. */
     private suspend fun executeOpenUrl(rawUrl: String): PhoneActionExecutionResult {
         val uri = Uri.parse(rawUrl.trim())
-        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) {
+        if (rawUrl.trim().length > 2_048 || !uri.userInfo.isNullOrBlank() ||
+            !uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()
+        ) {
             return failAndLog(
                 "Abrir Enlace",
                 "Solo abro enlaces **https** por seguridad, y «${rawUrl.trim()}» no lo es."
@@ -456,7 +486,7 @@ class PhoneActionExecutor(
 
     /** Opens a place search in maps via geo: (https web fallback if no maps app). */
     private suspend fun executeOpenMaps(place: String): PhoneActionExecutionResult {
-        val clean = place.trim()
+        val clean = place.trim().take(200)
         if (clean.isBlank()) {
             return failAndLog("Mapas", "¿Qué lugar busco en mapas? Prueba: **busca en mapas Torre Eiffel**.")
         }
@@ -488,7 +518,7 @@ class PhoneActionExecutor(
                 operation = AuditOperation.WRITE,
                 decision = AuditDecision.ALLOWED,
                 reason = "Búsqueda en mapas abierta por orden explícita",
-                detail = clean.take(80)
+                detail = "Lugar no registrado en auditoría"
             )
             PhoneActionExecutionResult(true, true, message, "Sistema · Mapas")
         } catch (e: Exception) {
@@ -511,10 +541,13 @@ class PhoneActionExecutor(
                 "Me falta el título o la hora del evento. Prueba: **crea un evento mañana a las 12 dentista**."
             )
         }
+        if (hour !in 0..23 || minute !in 0..59 || (request.dayOffset ?: 0) !in 0..366) {
+            return failAndLog("Calendario", "Esa fecha u hora no es válida. Prueba: **crea un evento mañana a las 12 dentista**.")
+        }
         val cal = Calendar.getInstance().apply {
-            add(Calendar.DAY_OF_YEAR, (request.dayOffset ?: 0).coerceIn(0, 366))
-            set(Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
-            set(Calendar.MINUTE, minute.coerceIn(0, 59))
+            add(Calendar.DAY_OF_YEAR, request.dayOffset ?: 0)
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }
@@ -546,7 +579,7 @@ class PhoneActionExecutor(
                 operation = AuditOperation.WRITE,
                 decision = AuditDecision.ALLOWED,
                 reason = "Editor de evento abierto por orden explícita (guardado pendiente del usuario)",
-                detail = "$title · $dateLabel $timeLabel"
+                detail = "Evento $dateLabel $timeLabel (título no registrado)"
             )
             PhoneActionExecutionResult(
                 true, true,
@@ -653,7 +686,7 @@ class PhoneActionExecutor(
                 operation = AuditOperation.WRITE,
                 decision = AuditDecision.ALLOWED,
                 reason = "Aplicación lanzada por orden explícita",
-                detail = resolvedLabel
+                detail = "App no registrada en auditoría"
             )
             PhoneActionExecutionResult(true, true, "Abriendo **$resolvedLabel**.", "Sistema · App")
         } catch (e: Exception) {
@@ -667,7 +700,7 @@ class PhoneActionExecutor(
         if (hour !in 0..23 || minute !in 0..59) {
             return failAndLog("Alarma", "Esa hora no es válida (${hour}:${minute}). Prueba: **pon una alarma a las 7:30**.")
         }
-        val label = request.body.ifBlank { "Alarma Aegis Core" }
+        val label = request.body.trim().take(120).ifBlank { "Alarma Aegis Core" }
         val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
             putExtra(AlarmClock.EXTRA_HOUR, hour)
             putExtra(AlarmClock.EXTRA_MINUTES, minute)
@@ -688,7 +721,7 @@ class PhoneActionExecutor(
         if (secs !in 1..86_400) {
             return failAndLog("Temporizador", "La duración debe estar entre 1 segundo y 24 horas. Prueba: **pon un temporizador de 10 minutos**.")
         }
-        val label = request.body.ifBlank { "Temporizador Aegis Core" }
+        val label = request.body.trim().take(120).ifBlank { "Temporizador Aegis Core" }
         val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
             putExtra(AlarmClock.EXTRA_LENGTH, secs)
             putExtra(AlarmClock.EXTRA_MESSAGE, label)
@@ -748,7 +781,7 @@ class PhoneActionExecutor(
                 operation = AuditOperation.WRITE,
                 decision = AuditDecision.ALLOWED,
                 reason = "Volumen ajustado por orden explícita",
-                detail = direction
+                detail = "Dirección de volumen"
             )
             PhoneActionExecutionResult(true, true, msg, "Sistema · Volumen")
         } catch (e: Exception) {
@@ -772,7 +805,7 @@ class PhoneActionExecutor(
                 operation = AuditOperation.WRITE,
                 decision = AuditDecision.ALLOWED,
                 reason = "Intent de sistema ejecutado por orden explícita",
-                detail = successMsg.replace("**", "")
+                detail = service
             )
             PhoneActionExecutionResult(true, true, successMsg, badge)
         } catch (e: Exception) {
@@ -786,7 +819,7 @@ class PhoneActionExecutor(
             operation = AuditOperation.WRITE,
             decision = AuditDecision.BLOCKED,
             reason = "No se pudo ejecutar la acción",
-            detail = msg.replace("**", "").take(90)
+            detail = service
         )
         return PhoneActionExecutionResult(
             allowed = true,
@@ -874,8 +907,9 @@ class PhoneActionExecutor(
 
         // Negación o pregunta explicativa delante del verbo de acción (texto ya normalizado, sin acentos).
         private val negatedOrQuestionRegex = Regex(
-            "\\b(?:no|nunca|jamas|tampoco|sin)\\s+(?:\\w+\\s+){0,2}?(?:enciende|enciendas|apaga|apagues|pon|pongas|crea|crees|llama|llames|llamar|envia|envies|manda|mandes|abre|abras|activa|actives|desactiva|programa|configura|marca|comparte|copia)\\b" +
-                "|\\bcomo\\s+se\\s+(?:llama|hace|pone|crea|envia|manda|abre)\\b" +
+            "\\b(?:no|nunca|jamas|tampoco|sin)\\s+(?:\\w+\\s+){0,3}?(?:enciende|enciendas|encender|apaga|apagues|apagar|pon|pongas|poner|crea|crees|crear|llama|llames|llamar|envia|envies|enviar|manda|mandes|mandar|abre|abras|abrir|activa|actives|activar|desactiva|desactivar|programa|programar|configura|configurar|marca|marcar|comparte|compartir|copia|copiar|busca|buscar)\\b" +
+                "|\\bcomo\\s+se\\s+(?:llama|hace|pone|crea|envia|manda|abre|enciende|apaga|activa|desactiva)\\b" +
+                "|^(?:por\\s+que|que\\s+es|explica|explicame|quiero\\s+saber)\\b" +
                 "|\\bque\\s+(?:pasa|pasaria|ocurre)\\s+si\\b" +
                 "|\\bse\\s+llama\\s+(?:a|al)\\b"
         )

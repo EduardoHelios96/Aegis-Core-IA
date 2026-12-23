@@ -45,14 +45,14 @@ object WidgetStateCache {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_LEVEL, level.coerceAtLeast(1))
-            .putString(KEY_STAGE, stageName.ifBlank { "Núcleo Inicial" })
+            .putString(KEY_STAGE, stageName.ifBlank { "Núcleo Inicial" }.take(60))
             .apply()
     }
 
     fun writeMode(context: Context, engineLabel: String, isAirGap: Boolean) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_ENGINE, engineLabel.ifBlank { if (isAirGap) "AIR-GAP" else "AUTO" })
+            .putString(KEY_ENGINE, engineLabel.ifBlank { if (isAirGap) "SIN RED" else "AUTO" }.take(24))
             .putBoolean(KEY_AIR_GAP, isAirGap)
             .apply()
     }
@@ -127,7 +127,7 @@ class AegisWidgetProvider : AppWidgetProvider() {
                 views.setTextViewText(R.id.widget_title, "AEGIS CORE")
                 views.setTextViewText(R.id.widget_stage, "Nv.${snap.level} · ${snap.stageName.take(40)}")
 
-                val badgeText = if (snap.isAirGap) "AIR-GAP" else snap.engineLabel.uppercase().take(16)
+                val badgeText = if (snap.isAirGap) "SIN RED" else snap.engineLabel.uppercase().take(16)
                 views.setTextViewText(R.id.widget_mode_badge, badgeText)
                 views.setTextColor(
                     R.id.widget_mode_badge,

@@ -42,9 +42,13 @@ class OcrIngestionEngine(
     @Volatile
     private var recognizerInstance: com.google.mlkit.vision.text.TextRecognizer? = null
 
+    // Creación/cierre sincronizados: dos corrutinas (o close() durante un
+    // OCR) no deben crear dos clientes ni cerrar el que se está creando.
     private fun recognizer(): com.google.mlkit.vision.text.TextRecognizer =
-        recognizerInstance ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            .also { recognizerInstance = it }
+        synchronized(this) {
+            recognizerInstance ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                .also { recognizerInstance = it }
+        }
 
     suspend fun extractTextFromImage(
         uri: Uri,
@@ -125,13 +129,15 @@ class OcrIngestionEngine(
                 ?.use { cursor ->
                     if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
                 }
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "captura_ocr.png"
+        }.getOrNull()?.takeIf { it.isNotBlank() }?.take(120) ?: "captura_ocr.png"
     }
 
     fun close() {
         // Tras close() el motor puede reutilizarse: el siguiente uso crea otro cliente.
-        runCatching { recognizerInstance?.close() }
-        recognizerInstance = null
+        synchronized(this) {
+            runCatching { recognizerInstance?.close() }
+            recognizerInstance = null
+        }
     }
 
     private companion object {

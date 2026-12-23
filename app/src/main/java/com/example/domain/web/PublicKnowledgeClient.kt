@@ -57,7 +57,7 @@ class PublicKnowledgeClient(
     suspend fun fetchWikipediaSummary(query: String): WebKnowledgeResult? =
         withContext(resourceGovernor.ioDispatcher()) {
             if (isOutboundBlocked()) return@withContext null
-            val cleanQuery = query.trim()
+            val cleanQuery = query.trim().take(MAX_QUERY_CHARS)
             if (cleanQuery.isBlank()) return@withContext null
 
             val slug = encodeWikiSlug(cleanQuery)
@@ -93,7 +93,7 @@ class PublicKnowledgeClient(
     suspend fun fetchDuckDuckGoAnswer(query: String): WebKnowledgeResult? =
         withContext(resourceGovernor.ioDispatcher()) {
             if (isOutboundBlocked()) return@withContext null
-            val cleanQuery = query.trim()
+            val cleanQuery = query.trim().take(MAX_QUERY_CHARS)
             if (cleanQuery.isBlank()) return@withContext null
 
             val encoded = encodeQueryParam(cleanQuery)
@@ -117,7 +117,7 @@ class PublicKnowledgeClient(
     suspend fun fetchArxivSummaries(query: String, maxResults: Int = 3): List<WebKnowledgeResult> =
         withContext(resourceGovernor.ioDispatcher()) {
             if (isOutboundBlocked()) return@withContext emptyList()
-            val cleanQuery = query.trim()
+            val cleanQuery = query.trim().take(MAX_QUERY_CHARS)
             if (cleanQuery.isBlank()) return@withContext emptyList()
 
             val encoded = encodeQueryParam(cleanQuery)
@@ -159,7 +159,9 @@ class PublicKnowledgeClient(
                         title = pageTitle.take(120),
                         summary = cleanText.take(220).trim(),
                         body = cleanText,
-                        sourceUrl = trimmed,
+                        // Sin query/fragment: pueden llevar tokens y la
+                        // fuente se guarda en la ficha.
+                        sourceUrl = trimmed.substringBefore('?').substringBefore('#'),
                         sourceLabel = "Web · $host",
                         badgeLabel = "WEB · URL",
                         suggestedCategory = inferCategory("$pageTitle $cleanText"),
@@ -372,11 +374,29 @@ class PublicKnowledgeClient(
                     addr.isSiteLocalAddress ||
                     addr.isLinkLocalAddress ||
                     addr.isAnyLocalAddress ||
-                    addr.isMulticastAddress
+                    addr.isMulticastAddress ||
+                    isReservedIpv4(addr.address)
             }
         } catch (_: Exception) {
             // If DNS fails or host is malformed, fail closed
             true
+        }
+    }
+
+    /** Rangos IPv4 que InetAddress no marca como privados (CGNAT, etc.). */
+    private fun isReservedIpv4(bytes: ByteArray): Boolean {
+        if (bytes.size != 4) return false
+        val a = bytes[0].toInt() and 0xFF
+        val b = bytes[1].toInt() and 0xFF
+        return when {
+            a == 0 || a == 10 || a == 127 -> true
+            a == 100 && b in 64..127 -> true // CGNAT 100.64/10
+            a == 169 && b == 254 -> true
+            a == 172 && b in 16..31 -> true
+            a == 192 && (b == 0 || b == 168) -> true
+            a == 198 && b in 18..19 -> true
+            a >= 224 -> true
+            else -> false
         }
     }
 
@@ -391,6 +411,7 @@ class PublicKnowledgeClient(
         private val TRANSIENT_HTTP_CODES = setOf(429, 502, 503, 504)
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private const val MAX_REDIRECTS = 3
+        private const val MAX_QUERY_CHARS = 300
 
         data class GithubRepoSpec(val owner: String, val repo: String)
 
@@ -594,14 +615,16 @@ class PublicKnowledgeClient(
         private fun extractRelatedTopics(
             array: JSONArray,
             out: MutableList<Pair<String, String>>,
-            limit: Int
+            limit: Int,
+            depth: Int = 0
         ) {
+            if (depth > 4) return // JSON anidado hostil: sin recursión infinita
             for (i in 0 until array.length()) {
                 if (out.size >= limit) return
                 val obj = array.optJSONObject(i) ?: continue
                 val nested = obj.optJSONArray("Topics")
                 if (nested != null) {
-                    extractRelatedTopics(nested, out, limit)
+                    extractRelatedTopics(nested, out, limit, depth + 1)
                 } else {
                     val text = obj.optString("Text").trim()
                     val url = obj.optString("FirstURL").trim()
@@ -685,7 +708,8 @@ class PublicKnowledgeClient(
         }
 
         fun stripHtmlToText(html: String): String {
-            return html
+            // Tope previo anti regex cuadrática con HTML sin cerrar.
+            return html.take(200_000)
                 .replace(Regex("(?is)<!--.*?-->"), " ")
                 .replace(Regex("(?is)<script.*?</script>"), " ")
                 .replace(Regex("(?is)<style.*?</style>"), " ")
@@ -704,7 +728,7 @@ class PublicKnowledgeClient(
         }
 
         fun extractHtmlTitle(html: String): String? {
-            val match = Regex("(?is)<title[^>]*>(.*?)</title>").find(html) ?: return null
+            val match = Regex("(?is)<title[^>]*>(.*?)</title>").find(html.take(65_536)) ?: return null
             val raw = stripHtmlToText(match.groupValues[1])
             return raw.takeIf { it.isNotBlank() }?.take(120)
         }

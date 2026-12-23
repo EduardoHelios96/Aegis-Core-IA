@@ -78,6 +78,7 @@ enum class EvolutionStage(
 
     companion object {
         const val LEVELS_PER_PRESTIGE = 100
+        const val MAX_SAFE_LEVEL = 100_000
 
         /**
          * Cumulative XP threshold required to reach [level] (level 1 starts at 0 XP).
@@ -85,7 +86,9 @@ enum class EvolutionStage(
          * Nv. 2 requires 100 XP, Nv. 3 = 400 XP, Nv. 4 = 900 XP, Nv. 5 = 1,600 XP, etc.
          */
         fun xpThresholdForLevel(level: Int): Long {
-            val safe = level.coerceAtLeast(1)
+            // Tope anti-overflow: un nivel corrupto en BD (Int.MAX_VALUE)
+            // desbordaba el Long al elevar al cuadrado.
+            val safe = level.coerceIn(1, MAX_SAFE_LEVEL)
             val prev = (safe - 1).toLong()
             return 100L * prev * prev
         }
@@ -94,7 +97,7 @@ enum class EvolutionStage(
          * Exact prompt formula for next-level milestone: 100 * level^2.
          */
         fun xpRequiredForNextLevel(currentLevel: Int): Long {
-            val safe = currentLevel.coerceAtLeast(1).toLong()
+            val safe = currentLevel.coerceIn(1, MAX_SAFE_LEVEL).toLong()
             return 100L * safe * safe
         }
 
@@ -110,17 +113,17 @@ enum class EvolutionStage(
         }
 
         fun prestigeForLevel(level: Int): Int {
-            val safe = level.coerceAtLeast(1)
+            val safe = level.coerceIn(1, MAX_SAFE_LEVEL)
             return ((safe - 1) / LEVELS_PER_PRESTIGE)
         }
 
         fun sublevelInPrestige(level: Int): Int {
-            val safe = level.coerceAtLeast(1)
+            val safe = level.coerceIn(1, MAX_SAFE_LEVEL)
             return ((safe - 1) % LEVELS_PER_PRESTIGE) + 1
         }
 
         fun forLevel(level: Int): EvolutionStage {
-            val safe = level.coerceAtLeast(1)
+            val safe = level.coerceIn(1, MAX_SAFE_LEVEL)
             return entries.lastOrNull { safe >= it.minLevel } ?: INICIADO
         }
 
@@ -133,7 +136,7 @@ enum class EvolutionStage(
         }
 
         fun formatLabel(level: Int): String {
-            val safe = level.coerceAtLeast(1)
+            val safe = level.coerceIn(1, MAX_SAFE_LEVEL)
             val rank = forLevel(safe)
             val prestige = prestigeForLevel(safe)
             val sub = sublevelInPrestige(safe)
@@ -203,7 +206,10 @@ enum class ResponseStylePref(val label: String, val promptHint: String) {
 
     companion object {
         fun fromString(raw: String): ResponseStylePref =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: BALANCEADO
+            entries.firstOrNull {
+                normalizeCategoryName(it.name) == normalizeCategoryName(raw) ||
+                    normalizeCategoryName(it.label) == normalizeCategoryName(raw)
+            } ?: BALANCEADO
     }
 }
 
@@ -214,7 +220,10 @@ enum class TechnicalTonePref(val label: String, val promptHint: String) {
 
     companion object {
         fun fromString(raw: String): TechnicalTonePref =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: TECNICO
+            entries.firstOrNull {
+                normalizeCategoryName(it.name) == normalizeCategoryName(raw) ||
+                    normalizeCategoryName(it.label) == normalizeCategoryName(raw)
+            } ?: TECNICO
     }
 }
 
@@ -228,17 +237,20 @@ data class UserTwinProfileUi(
     val updatedAtMs: Long = System.currentTimeMillis()
 ) {
     fun formatForPrompt(): String = buildString {
-        appendLine("- Idioma preferido: $preferredLanguage")
+        // Topes y una sola línea por dato: el perfil va dentro del prompt
+        // y un interés con saltos de línea podría fingir instrucciones.
+        fun oneLine(v: String, max: Int) = v.replace(Regex("\\s+"), " ").trim().take(max)
+        appendLine("- Idioma preferido: ${oneLine(preferredLanguage, 32).ifBlank { "Español" }}")
         appendLine("- Estilo de respuesta: ${stylePreference.label} (${stylePreference.promptHint})")
         appendLine("- Tono preferido: ${tonePreference.label} (${tonePreference.promptHint})")
         if (preferredCodeBlocks) {
             appendLine("- Formato preferido: incluir bloques de código / pasos estructurados cuando aporte valor.")
         }
         if (interests.isNotEmpty()) {
-            appendLine("- Intereses recurrentes: ${interests.joinToString(", ")}")
+            appendLine("- Intereses recurrentes: ${interests.take(12).joinToString(", ") { oneLine(it, 64) }}")
         }
         if (activeProjects.isNotEmpty()) {
-            appendLine("- Proyectos activos: ${activeProjects.joinToString(", ")}")
+            appendLine("- Proyectos activos: ${activeProjects.take(8).joinToString(", ") { oneLine(it, 64) }}")
         }
     }.trim()
 }
@@ -262,11 +274,11 @@ data class KnowledgeSynapseUi(
 )
 
 enum class ProposalKind(val label: String) {
-    STYLE_ADAPTATION("Estilo User Twin"),
+    STYLE_ADAPTATION("Estilo de respuesta"),
     MERGE_KNOWLEDGE("Fusión de fichas"),
     CONFIDENCE_TUNING("Ajuste de confianza"),
-    SYNAPSE_CLUSTER("Refuerzo sináptico"),
-    SYSTEM_HINT("Sugerencia cognitiva");
+    SYNAPSE_CLUSTER("Relaciones entre fichas"),
+    SYSTEM_HINT("Sugerencia");
 
     companion object {
         fun fromString(raw: String): ProposalKind =

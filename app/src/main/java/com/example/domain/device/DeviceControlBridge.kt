@@ -70,11 +70,11 @@ class DeviceControlBridge(
                 operation = AuditOperation.WRITE,
                 decision = AuditDecision.ALLOWED,
                 reason = "Modo Live abierto por orden explícita",
-                detail = request.rawCommand.take(70)
+                detail = request.kind.displayName
             )
             return DeviceActionResult(
                 allowed = true,
-                message = "Iniciando interfaz holográfica **Modo Live Offline**.",
+                message = "Abriendo **Modo Live**.",
                 simulatedNotice = "Nativo en app"
             )
         }
@@ -85,7 +85,7 @@ class DeviceControlBridge(
                 operation = AuditOperation.SECURITY,
                 decision = AuditDecision.BLOCKED,
                 reason = "Permiso Accesibilidad desactivado",
-                detail = "Orden bloqueada: '${request.rawCommand.take(70)}'."
+                detail = request.kind.displayName
             )
             return DeviceActionResult(
                 allowed = false,
@@ -104,18 +104,21 @@ class DeviceControlBridge(
             DeviceActionKind.OPEN_LIVE_MODE -> "Abrir Modo Live"
         }
 
+        // No hay servicio de accesibilidad real: no fingir ejecución.
         connectorsManager.logAudit(
             service = "Control Dispositivo",
             operation = AuditOperation.WRITE,
-            decision = AuditDecision.ALLOWED,
-            reason = "Simulador AccessibilityService autorizado",
-            detail = actionDescription
+            decision = AuditDecision.BLOCKED,
+            reason = "Sin control real de otras apps",
+            detail = request.kind.displayName
         )
 
         return DeviceActionResult(
-            allowed = true,
-            message = "Orden ejecutada en simulador seguro:\n**$actionDescription**\n\n_(En APK nativo con `AegisAccessibilityService` activo se despacharía directamente al sistema Android)._",
-            simulatedNotice = "Simulador seguro · APK listo"
+            allowed = false,
+            message = "No lo ejecuté: Aegis no tiene control real sobre otras apps " +
+                "(sin servicio de accesibilidad), así que no puedo hacer «$actionDescription» por ti. " +
+                "El interruptor de Seguridad por sí solo no concede ese control.",
+            simulatedNotice = "No ejecutado · sin control real"
         )
     }
 
@@ -155,11 +158,11 @@ class DeviceControlBridge(
             connectorsManager.logAudit(
                 service = "Pantalla",
                 operation = AuditOperation.READ,
-                decision = AuditDecision.ALLOWED,
-                reason = "Lectura de pantalla autorizada (simulador)",
-                detail = "Estado HUD de pantalla activo."
+                decision = AuditDecision.BLOCKED,
+                reason = "Sin lectura real de pantalla",
+                detail = "Interruptor activado, pero no hay captura de pantalla implementada."
             )
-            true to "Lectura de pantalla activa en modo simulado seguro (en APK nativo usa MediaProjection)."
+            false to "Aegis no lee tu pantalla: el interruptor está activado, pero esa función no está implementada y no se captura nada."
         }
     }
 }

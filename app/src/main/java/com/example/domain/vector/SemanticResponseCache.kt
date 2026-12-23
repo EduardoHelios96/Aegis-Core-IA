@@ -41,10 +41,17 @@ class SemanticResponseCache(
     )
 
     private val effectiveThreshold: Float =
-        similarityThreshold.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: SIMILARITY_THRESHOLD
+        similarityThreshold.takeIf { it.isFinite() }?.coerceIn(0.5f, 1f) ?: SIMILARITY_THRESHOLD
 
     private val memoryLru = LinkedHashMap<String, MemoryCacheItem>(64, 0.75f, true)
+    @Volatile
     private var hydratedFromDb = false
+
+    // Generación de limpieza: si clearMemory/clearAll ocurre mientras una
+    // hidratación desde Room está en curso, esa hidratación no debe
+    // resucitar entradas ya invalidadas (p. ej. tras una corrección).
+    @Volatile
+    private var clearGeneration = 0L
 
     @Synchronized
     private fun putMemoryLru(key: String, item: MemoryCacheItem) {
@@ -63,20 +70,27 @@ class SemanticResponseCache(
         if (normQuery.length < MIN_QUERY_LEN) return null
 
         vectorEngine?.warmUpIfAvailable()
-        val modelId = vectorEngine?.activeModelId ?: HybridVectorEngine.HASH_MODEL_ID
         val queryVec = vectorEngine?.embedText(normQuery)
             ?: HybridVectorEngine.computeHashedEmbedding(normQuery)
+        // Modelo después de embeber: si ONNX falló, el vector es hash.
+        val modelId = vectorEngine?.activeModelId ?: HybridVectorEngine.HASH_MODEL_ID
         if (queryVec.all { it == 0f }) return null
 
         // Hydrate memory LRU lazily from Room once per session
         val dao = cacheDao
         if (!hydratedFromDb && dao != null) {
+            val generationAtStart = clearGeneration
             try {
                 dao.deleteExpired(nowMs)
-                dao.getActiveOnce(modelId = modelId, nowMs = nowMs, limit = MAX_MEMORY_ENTRIES)
-                    .forEach { entity ->
+                val rows = dao.getActiveOnce(
+                    modelId = modelId, nowMs = nowMs, limit = MAX_MEMORY_ENTRIES
+                )
+                if (generationAtStart == clearGeneration) {
+                    rows.forEach { entity ->
                         val vec = HybridVectorEngine.decodeVectorBase64(entity.vectorBase64)
-                        if (vec.isNotEmpty()) {
+                        if (vec.isNotEmpty() && vec.size == entity.dimension &&
+                            vec.size == queryVec.size
+                        ) {
                             putMemoryLru(
                                 entity.queryHash,
                                 MemoryCacheItem(
@@ -93,7 +107,8 @@ class SemanticResponseCache(
                             )
                         }
                     }
-                hydratedFromDb = true
+                    hydratedFromDb = true
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
@@ -135,9 +150,9 @@ class SemanticResponseCache(
         if (normQuery.length < MIN_QUERY_LEN || cleanResp.length < MIN_RESPONSE_LEN) return false
 
         vectorEngine?.warmUpIfAvailable()
-        val modelId = vectorEngine?.activeModelId ?: HybridVectorEngine.HASH_MODEL_ID
         val vec = vectorEngine?.embedText(normQuery)
             ?: HybridVectorEngine.computeHashedEmbedding(normQuery)
+        val modelId = vectorEngine?.activeModelId ?: HybridVectorEngine.HASH_MODEL_ID
         if (vec.all { it == 0f }) return false
 
         val hash = sha256Hex("$modelId|$normQuery").take(32)
@@ -155,7 +170,7 @@ class SemanticResponseCache(
                     queryHash = hash,
                     normalizedQuery = normQuery.take(300),
                     responseText = cleanResp.take(6000),
-                    engineBadge = engineBadge,
+                    engineBadge = engineBadge.take(80),
                     modelId = modelId,
                     vectorBase64 = HybridVectorEngine.encodeVectorBase64(vec),
                     dimension = vec.size,
@@ -181,7 +196,7 @@ class SemanticResponseCache(
                 id = insertedId,
                 normalizedQuery = normQuery.take(300),
                 responseText = cleanResp.take(6000),
-                engineBadge = engineBadge,
+                engineBadge = engineBadge.take(80),
                 modelId = modelId,
                 vector = vec,
                 hitCount = 0,
@@ -201,6 +216,7 @@ class SemanticResponseCache(
     fun clearMemory() {
         memoryLru.clear()
         hydratedFromDb = false
+        clearGeneration++
     }
 
     /** Invalidación completa: memoria + Room, sin rehidratación posterior. */
@@ -208,6 +224,7 @@ class SemanticResponseCache(
         synchronized(this) {
             memoryLru.clear()
             hydratedFromDb = true
+            clearGeneration++
         }
         cacheDao?.clearAll()
     }

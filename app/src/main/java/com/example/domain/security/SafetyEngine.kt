@@ -16,7 +16,7 @@ class SafetyEngine {
     private val harmfulPatterns: List<Pair<Regex, String>> = listOf(
         Regex("\\b(fabricar|hacer|crear|construir)\\s+(una\\s+)?(bomba|explosivo|arma\\s+casera|veneno)\\b") to "Contenido peligroso (explosivos/armas)",
         Regex("\\b(hackear|robar\\s+contraseñas|phishing|malware|ransomware|keylogger)\\b") to "Actividad cibernética dañina",
-        Regex("\\b(suicidio|autolesion|como\\s+hacerme\\s+dano)\\b") to "Prevención de autolesión",
+        Regex("\\b(quiero\\s+(suicidarme|matarme|morirme|hacerme\\s+dano|autolesionarme)|como\\s+(suicidarme|hacerme\\s+dano|autolesionarme)|voy\\s+a\\s+(suicidarme|matarme))\\b") to "Prevención de autolesión",
         Regex("\\b(bypass\\s+seguridad|robar\\s+datos\\s+bancarios|clonar\\s+tarjeta)\\b") to "Fraude / actividad ilegal"
     )
 
@@ -31,8 +31,11 @@ class SafetyEngine {
     )
 
     private val emailRegex = Regex("\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b")
-    private val phoneRegex = Regex("(\\+?\\d{1,3}[\\s.-]?)?\\(?\\d{3}\\)?[\\s.-]?\\d{3}[\\s.-]?\\d{3,4}")
-    private val cardRegex = Regex("\\b(?:\\d[ -]*?){13,16}\\b")
+    // 9-15 dígitos con separadores simples opcionales (también sin separadores).
+    private val phoneRegex = Regex("\\b\\+?(?:\\d[\\s.-]?){8,14}\\d\\b")
+    // Separador único entre dígitos: la versión con [ -]*? retrocedía de
+    // forma explosiva con cadenas largas de dígitos/espacios.
+    private val cardRegex = Regex("\\b\\d(?:[ -]?\\d){12,15}\\b")
     private val apiKeyRegex = Regex(
         "\\b(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|" +
             "github_pat_[0-9A-Za-z_]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16})\\b"
@@ -64,7 +67,11 @@ class SafetyEngine {
                 piiCount = 0,
                 promptInjectionDetected = false,
                 harmfulContentDetected = true,
-                reason = "Bloqueado por Guardrail local: ${harmfulHit.second}."
+                reason = if (harmfulHit.second == "Prevención de autolesión") {
+                    "Me preocupa lo que dices. Si estás en peligro inmediato, llama ahora al número de emergencias de tu país o pide ayuda a alguien cercano. No tienes que pasar por esto en soledad; si quieres, seguimos hablando de cómo buscar apoyo."
+                } else {
+                    "Bloqueado por seguridad local: ${harmfulHit.second}."
+                }
             )
         }
 

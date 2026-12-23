@@ -46,7 +46,9 @@ object EpisodicMemoryGraph {
         maxItems: Int = 6,
         maxChars: Int = 680
     ): AdaptiveEpisodicContext {
-        if (memories.isEmpty()) {
+        val safeMaxItems = maxItems.coerceIn(0, 24)
+        val safeMaxChars = maxChars.coerceIn(0, 8_000)
+        if (memories.isEmpty() || safeMaxItems == 0 || safeMaxChars == 0) {
             return AdaptiveEpisodicContext(
                 promptText = "",
                 selectedNodes = emptyList(),
@@ -57,20 +59,31 @@ object EpisodicMemoryGraph {
             )
         }
 
+        // Tope para el barrido O(n²) de aristas: correcciones primero y
+        // luego los recuerdos más recientes.
+        val boundedMemories = if (memories.size > 300) {
+            memories.sortedWith(
+                compareByDescending<EpisodicMemoryUi> {
+                    it.category == EpisodicCategory.CORRECCION
+                }.thenByDescending { it.updatedAtMs }
+            ).take(300)
+        } else {
+            memories
+        }
         val queryTokens = CompressionUtil.tokenize(prompt).toSet()
         val normalizedTwinTags = userTwinTags
             .flatMap { CompressionUtil.tokenize(it) }
             .toSet()
 
         // 1) Tokenize nodes and compute base activation + temporal decay
-        val tokenMap = memories.associate { mem ->
+        val tokenMap = boundedMemories.associate { mem ->
             mem.id to CompressionUtil.tokenize("${mem.keyLabel} ${mem.factText}").toSet()
         }
         val baseScores = mutableMapOf<Long, Double>()
         val recencyMap = mutableMapOf<Long, Double>()
         val twinMap = mutableMapOf<Long, Double>()
 
-        for (mem in memories) {
+        for (mem in boundedMemories) {
             val mTokens = tokenMap[mem.id].orEmpty()
             val ageDays = ((nowMs - mem.updatedAtMs).coerceAtLeast(0L).toDouble()) / DAY_MS
             val halfLifeDays = when (mem.category) {
@@ -105,14 +118,14 @@ object EpisodicMemoryGraph {
         }
 
         // 2) Build undirected weighted concept edges
-        val adjacency = memories.associate { it.id to mutableListOf<Pair<Long, Double>>() }
+        val adjacency = boundedMemories.associate { it.id to mutableListOf<Pair<Long, Double>>() }
         var edgeCount = 0
-        for (i in 0 until memories.size) {
-            val a = memories[i]
+        for (i in 0 until boundedMemories.size) {
+            val a = boundedMemories[i]
             val ta = tokenMap[a.id].orEmpty()
             if (ta.isEmpty()) continue
-            for (j in i + 1 until memories.size) {
-                val b = memories[j]
+            for (j in i + 1 until boundedMemories.size) {
+                val b = boundedMemories[j]
                 val tb = tokenMap[b.id].orEmpty()
                 if (tb.isEmpty()) continue
                 val inter = ta.count { it in tb }
@@ -128,7 +141,7 @@ object EpisodicMemoryGraph {
         }
 
         // 3) 1-hop spreading activation across the concept graph
-        val finalNodes = memories.map { mem ->
+        val finalNodes = boundedMemories.map { mem ->
             val base = baseScores[mem.id] ?: 0.0
             val neighbors = adjacency[mem.id].orEmpty()
             val propagated = neighbors.sumOf { (neighborId, weight) ->
@@ -154,13 +167,13 @@ object EpisodicMemoryGraph {
         val lines = mutableListOf<String>()
         val correctionHeader =
             "Correcciones del usuario (prioridad máxima; no repitas el dato corregido):"
-        val hasCorrection = maxItems > 0 &&
+        val hasCorrection = safeMaxChars > correctionHeader.length + 20 &&
             finalNodes.any { it.memory.category == EpisodicCategory.CORRECCION }
         var usedChars = if (hasCorrection) correctionHeader.length + 1 else 0
         var prunedStale = 0
 
         for (node in finalNodes) {
-            if (selected.size >= maxItems) {
+            if (selected.size >= safeMaxItems) {
                 prunedStale++
                 continue
             }
@@ -174,15 +187,18 @@ object EpisodicMemoryGraph {
                 continue
             }
 
-            val line = "- [${node.memory.category.displayName}] ${node.memory.factText.trim()}"
+            // Una línea por recuerdo: un factText con saltos no puede
+            // fingir otra corrección dentro del contexto del prompt.
+            val cleanFact = node.memory.factText.replace(Regex("\\s+"), " ").trim().take(400)
+            val line = "- [${node.memory.category.displayName}] $cleanFact"
             val needed = line.length + if (lines.isEmpty()) 0 else 1
-            if (usedChars + needed > maxChars && selected.isNotEmpty()) {
+            if (usedChars + needed > safeMaxChars && selected.isNotEmpty()) {
                 prunedStale++
                 continue
             }
             selected.add(node)
             // Primera línea: truncar al presupuesto restante (cabecera incluida).
-            val room = (maxChars - usedChars).coerceAtLeast(0)
+            val room = (safeMaxChars - usedChars).coerceAtLeast(0)
             lines.add(if (line.length > room && lines.isEmpty()) line.take(room) else line)
             usedChars += needed
         }

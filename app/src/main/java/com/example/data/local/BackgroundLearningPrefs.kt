@@ -64,7 +64,10 @@ class BackgroundLearningPrefs(context: Context) {
     }
 
     fun setEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_ENABLED, enabled).apply()
+        // Con el interruptor maestro apagado no se puede reactivar el
+        // segundo plano por la puerta de atrás.
+        val effective = enabled && prefs.getBoolean(KEY_SELF_LEARNING_ENABLED, true)
+        prefs.edit().putBoolean(KEY_ENABLED, effective).apply()
         refresh()
     }
 
@@ -154,17 +157,18 @@ class BackgroundLearningPrefs(context: Context) {
         }
         return BackgroundLearningConfig(
             selfLearningEnabled = prefs.getBoolean(KEY_SELF_LEARNING_ENABLED, true),
-            backgroundLearningEnabled = prefs.getBoolean(KEY_ENABLED, false),
+            backgroundLearningEnabled = prefs.getBoolean(KEY_ENABLED, false) &&
+                prefs.getBoolean(KEY_SELF_LEARNING_ENABLED, true),
             onlyOnWifi = prefs.getBoolean(KEY_ONLY_WIFI, true),
             pauseOnLowBattery = prefs.getBoolean(KEY_PAUSE_LOW_BATTERY, true),
             intervalHours = safeInterval,
             notificationsEnabled = prefs.getBoolean(KEY_NOTIFICATIONS_ENABLED, true),
             autoFocusTopics = readFocusTopics(),
             lastRunMs = prefs.getLong(KEY_LAST_RUN_MS, 0L),
-            lastSummary = prefs.getString(KEY_LAST_SUMMARY, "").orEmpty(),
+            lastSummary = prefs.getString(KEY_LAST_SUMMARY, "").orEmpty().take(280),
             lastLearnedCount = prefs.getInt(KEY_LAST_LEARNED_COUNT, 0),
             lastXpGained = prefs.getInt(KEY_LAST_XP_GAINED, 0),
-            lastAdjustmentSummary = prefs.getString(KEY_LAST_ADJUSTMENT, "").orEmpty(),
+            lastAdjustmentSummary = prefs.getString(KEY_LAST_ADJUSTMENT, "").orEmpty().take(280),
             lastAdjustmentMs = prefs.getLong(KEY_LAST_ADJUSTMENT_MS, 0L)
         )
     }
@@ -174,7 +178,7 @@ class BackgroundLearningPrefs(context: Context) {
         return runCatching {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
-                arr.optString(i).trim().takeIf { it.length >= 2 }
+                arr.optString(i).trim().take(120).takeIf { it.length >= 2 }
             }.distinctBy { it.lowercase() }.take(MAX_FOCUS_TOPICS)
         }.getOrDefault(emptyList())
     }

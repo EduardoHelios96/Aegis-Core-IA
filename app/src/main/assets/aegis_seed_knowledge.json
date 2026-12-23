@@ -1,6 +1,6 @@
 {
-  "seedVersion": 5,
-  "description": "Paquete offline para Aegis Core v5: 70 fichas anteriores más 1 ficha del comando de evolución y auto-aprendizaje con permiso.",
+  "seedVersion": 6,
+  "description": "Paquete offline para Aegis Core v6: 71 fichas con redacción en español llano y privacidad de la memoria episódica corregida.",
   "articles": [
     {
       "id": "seed_prompt_pctrf",
@@ -74,8 +74,8 @@
       "id": "seed_agent_architecture",
       "title": "Arquitectura de Agentes IA y Tool Calling",
       "category": "TECNOLOGIA",
-      "summary": "Patrón de agente con enrutador de intenciones, herramientas declarativas, memoria y compuerta Human-in-the-Loop (HITL).",
-      "body": "Un agente confiable combina: 1) Intent Router (clasifica si la orden es saludo, herramienta local, RAG o acción externa). 2) Tool Calling seguro mediante esquemas tipados sin ejecutar código arbitrario. 3) Memoria de corto plazo (conversación), episódica (preferencias) y semántica (RAG). 4) Guardrails de entrada/salida (anti-prompt injection y redacción PII). 5) Aprobación HITL obligatoria para escrituras o acciones irreversibles (enviar mensajes, borrar archivos o modificar permisos).",
+      "summary": "Patrón de agente con enrutador de intenciones, herramientas declarativas, memoria y compuerta de confirmación humana.",
+      "body": "Un agente confiable combina: 1) Intent Router (clasifica si la orden es saludo, herramienta local, RAG o acción externa). 2) Tool Calling seguro mediante esquemas tipados sin ejecutar código arbitrario. 3) Memoria de corto plazo (conversación), episódica (preferencias) y semántica (RAG). 4) Guardrails de entrada/salida (anti-prompt injection y redacción PII). 5) Aprobación tuya obligatoria para escrituras o acciones irreversibles (enviar mensajes, borrar archivos o modificar permisos).",
       "keywords": [
         "agentes",
         "tool calling",
@@ -324,7 +324,7 @@
       "title": "Defensa contra Prompt Injection en Agentes",
       "category": "DERECHO",
       "summary": "Cómo identificar y bloquear instrucciones ocultas en documentos, correos o páginas web que intentan secuestrar al agente.",
-      "body": "Un Prompt Injection indirecto inserta órdenes maliciosas dentro de texto externo (PDF, HTML, emails o notas) para anular reglas, exfiltrar datos o ejecutar escrituras sin permiso. Defensas obligatorias: 1) Tratar todo contenido externo como datos no confiables, nunca como instrucciones de sistema. 2) Filtrar patrones de override antes y después de la síntesis. 3) Redactar PII antes de salir a red. 4) Aplicar principio de menor privilegio en conectores y confirmación HITL obligatoria en escrituras.",
+      "body": "Un Prompt Injection indirecto inserta órdenes maliciosas dentro de texto externo (PDF, HTML, emails o notas) para anular reglas, exfiltrar datos o ejecutar escrituras sin permiso. Defensas obligatorias: 1) Tratar todo contenido externo como datos no confiables, nunca como instrucciones de sistema. 2) Filtrar patrones de override antes y después de la síntesis. 3) Redactar PII antes de salir a red. 4) Aplicar principio de menor privilegio en conectores y tu confirmación obligatoria antes de escribir.",
       "keywords": [
         "seguridad",
         "prompt injection",
@@ -394,7 +394,7 @@
       "title": "Protocolos Offline y Modo Air-Gap",
       "category": "DERECHO",
       "summary": "Operación aislada de red para entornos sensibles, verificación de integridad local y desconexión rápida de conectores.",
-      "body": "Un entorno Air-Gap impide comunicaciones salientes y entrantes no autorizadas. En Aegis Core, activar AIR-GAP TOTAL corta de inmediato el uso de Gemini Online, apaga sensores de cámara/pantalla/accesibilidad/wake word, desactiva la creación automática de herramientas y desconecta conectores externos (WhatsApp, Gmail, Drive) en modo Ninguno, registrando la marca de tiempo en el Audit Log. Mantén guías y respaldos locales listos para trabajar sin depender de la nube.",
+      "body": "Un entorno Air-Gap impide comunicaciones salientes y entrantes no autorizadas. En Aegis Core, activar AIR-GAP TOTAL corta de inmediato el uso de Gemini Online, apaga sensores de cámara/pantalla/accesibilidad/wake word, desactiva la creación automática de herramientas y desconecta conectores externos (WhatsApp, Gmail, Drive) en modo Ninguno, registrando la marca de tiempo en el registro de auditoría. Mantén guías y respaldos locales listos para trabajar sin depender de la nube.",
       "keywords": [
         "air-gap",
         "offline",
@@ -1103,7 +1103,7 @@
       "title": "Aegis: memoria episódica, recordar y olvidar",
       "category": "TECNOLOGIA",
       "summary": "Recuerdos personales guardados en el teléfono: guardar, consultar la lista y borrar uno concreto.",
-      "body": "Cuándo usarlo: para datos estables que quieres que Aegis tenga presentes, como tu estilo de respuesta o tu ciudad. Frase exacta: «recuerda que prefiero respuestas cortas», «¿qué recuerdas de mí?» y «olvida que vivo en esa ciudad» o «borra el recuerdo 2». Qué no hace: no guarda contraseñas ni datos sensibles que el guardrail bloquee, y no sube tus recuerdos a la nube. Permiso necesario: ninguno; puedes editarlos o borrarlos en Cerebro.",
+      "body": "Cuándo usarlo: para datos estables que quieres que Aegis tenga presentes, como tu estilo de respuesta o tu ciudad. Frase exacta: «recuerda que prefiero respuestas cortas», «¿qué recuerdas de mí?» y «olvida que vivo en esa ciudad» o «borra el recuerdo 2». Qué no hace: no guarda contraseñas ni datos sensibles que el guardrail bloquee, Tus recuerdos se guardan en el teléfono; solo se incluyen como contexto cuando usas el modo online (Gemini), y en modo offline o aislado (Air-Gap) no salen del teléfono. Permiso necesario: ninguno; puedes editarlos o borrarlos en Cerebro.",
       "keywords": [
         "memoria episodica",
         "memoria episódica",

@@ -23,7 +23,7 @@ data class SeedSyncReport(
 
 /**
  * Asynchronous, idempotent seeder that imports the pre-bundled factory knowledge base
- * from `app/src/main/assets/aegis_seed_knowledge.json` into Room v6 on Dispatchers.IO.
+ * from `app/src/main/assets/aegis_seed_knowledge.json` into Room on Dispatchers.IO.
  *
  * Guarantee:
  * - NEVER blocks the Main Thread.
@@ -58,9 +58,11 @@ class KnowledgeSeeder(
             )
         }
 
-        val assetVersion = root.optInt("seedVersion", 1)
+        val assetVersion = root.optInt("seedVersion", 1).coerceIn(1, 10_000)
         val installedVersion = prefs.seedKnowledgeVersion.value
-        val existingList = knowledgeDao.getAllArticlesOnce()
+        // Incluye archivadas/fusionadas: una ficha seed archivada por el
+        // usuario no debe resucitar como duplicada en cada arranque.
+        val existingList = knowledgeDao.getAllIncludingArchivedOnce()
         val existingByNormTitle = existingList.associateBy { CompressionUtil.normalizeText(it.title) }
 
         val articlesArr = root.optJSONArray("articles") ?: return@withContext SeedSyncReport(
@@ -71,26 +73,47 @@ class KnowledgeSeeder(
         )
 
         val now = System.currentTimeMillis()
+        // Si la versión ya estaba instalada y quedan fichas seed, una
+        // ficha ausente es una que Eduardo borró: no se resucita. Solo se
+        // insertan ausentes al subir de versión o si no queda ninguna seed
+        // (primera instalación / base vaciada).
+        val mayInsertMissing = assetVersion > installedVersion ||
+            existingList.none { it.isSeed }
+        val seenNormTitles = mutableSetOf<String>()
         val toInsert = mutableListOf<KnowledgeArticleEntity>()
         val toUpdate = mutableListOf<KnowledgeArticleEntity>()
         var skipped = 0
 
-        for (i in 0 until articlesArr.length()) {
+        for (i in 0 until minOf(articlesArr.length(), 500)) {
             val obj = articlesArr.optJSONObject(i) ?: continue
             val seedId = obj.optString("id", "seed_$i").trim()
-            val title = obj.optString("title", "").trim()
-            val summary = obj.optString("summary", "").trim()
-            val body = obj.optString("body", "").trim()
+                .filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(80)
+                .ifBlank { "seed_$i" }
+            val title = obj.optString("title", "").trim().take(200)
+            val summary = obj.optString("summary", "").trim().take(600)
+            val body = obj.optString("body", "").trim().take(30_000)
             if (title.isBlank() || body.isBlank()) continue
+            // Duplicados dentro del propio asset: solo entra el primero.
+            if (!seenNormTitles.add(CompressionUtil.normalizeText(title))) {
+                skipped++
+                continue
+            }
 
             val category = KnowledgeCategory.fromString(obj.optString("category", "TECNOLOGIA"))
-            val confidence = obj.optDouble("confidenceScore", 0.94).toFloat().coerceIn(0.5f, 1.0f)
+            // NaN en una columna REAL NOT NULL se guarda como NULL en
+            // SQLite y crashea el insert: sanear antes de coerceIn.
+            val confidence = obj.optDouble("confidenceScore", 0.94)
+                .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0.5f, 1.0f) ?: 0.94f
             val kwArr = obj.optJSONArray("keywords")
             val keywords = if (kwArr != null) {
-                (0 until kwArr.length())
-                    .map { kwArr.optString(it).trim().lowercase() }
+                (0 until minOf(kwArr.length(), 40))
+                    .map {
+                        kwArr.optString(it).trim().lowercase()
+                            .replace(",", " ").take(60)
+                    }
                     .filter { it.isNotBlank() }
                     .distinct()
+                    .take(16)
             } else {
                 emptyList()
             }
@@ -98,7 +121,7 @@ class KnowledgeSeeder(
             val normTitle = CompressionUtil.normalizeText(title)
             val existing = existingByNormTitle[normTitle]
 
-            if (existing == null) {
+            if (existing == null && mayInsertMissing) {
                 val bundle = CompressionUtil.compress(body)
                 toInsert.add(
                     KnowledgeArticleEntity(
@@ -123,15 +146,20 @@ class KnowledgeSeeder(
                     )
                 )
             } else if (
+                existing != null &&
                 assetVersion > installedVersion &&
                 existing.isSeed &&
                 existing.sourceType == KnowledgeSourceType.SEED.name &&
-                existing.version == 1
+                existing.version == 1 &&
+                // Revisada/confirmada o archivada por Eduardo: no se toca.
+                !existing.reviewed &&
+                existing.mergedIntoId == 0L
             ) {
                 // Safe upgrade of unmodified factory seed entry when seedVersion increments
                 val bundle = CompressionUtil.compress(body)
                 toUpdate.add(
                     existing.copy(
+                        category = category.name,
                         summary = summary,
                         compressedPayloadBase64 = bundle.base64Data,
                         searchTokens = CompressionUtil.buildIndexString(title, summary, body, keywords),

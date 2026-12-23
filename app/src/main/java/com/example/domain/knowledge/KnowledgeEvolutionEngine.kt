@@ -47,13 +47,14 @@ object KnowledgeEvolutionEngine {
      * Strips quotes, hyphens, wildcards, punctuation, diacritics, and reserved FTS operators.
      */
     fun sanitizeSearchQuery(raw: String): String {
-        val normalized = CompressionUtil.normalizeText(raw)
+        val normalized = CompressionUtil.normalizeText(raw.take(2_000))
         val safeChars = normalized.replace(Regex("[^a-z0-9\\s]"), " ")
         val tokens = safeChars
             .split(Regex("\\s+"))
             .map { it.trim() }
             .filter { it.length >= 2 && it !in FTS_RESERVED_WORDS }
             .distinct()
+            .take(32)
         return tokens.joinToString(" ")
     }
 
@@ -67,8 +68,8 @@ object KnowledgeEvolutionEngine {
     ): KnowledgeArticleEntity? {
         val normTitle = CompressionUtil.normalizeText(title)
         val titleTokens = CompressionUtil.tokenize(title).toSet()
-        val incomingKeywords = keywords
-            .map { CompressionUtil.normalizeText(it) }
+        val incomingKeywords = keywords.take(24)
+            .map { CompressionUtil.normalizeText(it.take(80)) }
             .filter { it.length >= 2 }
             .toSet()
 
@@ -84,9 +85,10 @@ object KnowledgeEvolutionEngine {
                 if (titleJaccard >= DUPLICATE_TITLE_JACCARD_THRESHOLD) {
                     return@mapNotNull candidate to titleJaccard
                 }
-                val existingKeywords = candidate.tagsCsv
+                val existingKeywords = candidate.tagsCsv.take(2_000)
                     .split(",")
-                    .map { CompressionUtil.normalizeText(it) }
+                    .take(32)
+                    .map { CompressionUtil.normalizeText(it.take(80)) }
                     .filter { it.length >= 2 }
                     .toSet()
                 val keywordJaccard = jaccard(incomingKeywords, existingKeywords)
@@ -110,14 +112,19 @@ object KnowledgeEvolutionEngine {
         existingArticles: List<KnowledgeArticleEntity>,
         nowMs: Long = System.currentTimeMillis()
     ): EvolutionOutcome {
-        val cleanTitle = incoming.title.trim()
-        val cleanSummary = incoming.summary.trim()
-        val cleanBody = incoming.body.trim()
+        val cleanTitle = incoming.title.trim().take(200)
+        val cleanSummary = incoming.summary.trim().take(600)
+        val cleanBody = incoming.body.trim().take(30_000)
         val cleanKeywords = incoming.keywords
-            .map { it.trim().lowercase() }
+            .map { it.trim().lowercase().replace(",", " ").take(60) }
             .filter { it.isNotBlank() }
             .distinct()
             .take(12)
+        val cleanSourceLabel = incoming.sourceLabel.trim().take(120)
+            .ifBlank { "Aprendido" }
+        val cleanSourceUrl = incoming.sourceUrl.trim().take(2_048)
+        val cleanConfidence = incoming.confidenceScore
+            .takeIf { it.isFinite() }?.coerceIn(0.1f, 1.0f) ?: 0.5f
 
         val duplicate = findBestDuplicateCandidate(cleanTitle, cleanKeywords, existingArticles)
         if (duplicate != null) {
@@ -130,11 +137,11 @@ object KnowledgeEvolutionEngine {
                 cleanBody.isBlank() -> prevBody
                 normPrevBody.contains(normNewBody) && normNewBody.length >= 40 -> prevBody
                 normSummary.length >= 30 && normPrevBody.contains(normSummary) && cleanBody.length <= prevBody.length -> prevBody
-                else -> "$prevBody\n\nActualización v${duplicate.version + 1} (${incoming.sourceLabel}):\n$cleanBody".trim()
+                else -> "$prevBody\n\nActualización v${duplicate.version.coerceIn(1, 1_000_000) + 1} ($cleanSourceLabel):\n$cleanBody".trim().take(60_000)
             }
 
-            val mergedKeywords = (duplicate.tagsCsv.split(",") + cleanKeywords)
-                .map { it.trim().lowercase() }
+            val mergedKeywords = (duplicate.tagsCsv.take(2_000).split(",") + cleanKeywords)
+                .map { it.trim().lowercase().replace(",", " ").take(60) }
                 .filter { it.isNotBlank() }
                 .distinct()
                 .take(14)
@@ -146,7 +153,9 @@ object KnowledgeEvolutionEngine {
             }
 
             val bundle = CompressionUtil.compress(mergedBody)
-            val updatedConfidence = min(0.99f, maxOf(duplicate.confidenceScore, incoming.confidenceScore) + 0.02f)
+            val prevConfidence = duplicate.confidenceScore
+                .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.5f
+            val updatedConfidence = min(0.99f, maxOf(prevConfidence, cleanConfidence) + 0.02f)
 
             val updatedEntity = duplicate.copy(
                 summary = improvedSummary,
@@ -158,7 +167,7 @@ object KnowledgeEvolutionEngine {
                     mergedKeywords
                 ),
                 tagsCsv = mergedKeywords.joinToString(","),
-                sourceLabel = "${incoming.sourceLabel} (v${duplicate.version + 1})",
+                sourceLabel = "$cleanSourceLabel (v${duplicate.version.coerceIn(1, 1_000_000) + 1})",
                 sourceType = if (duplicate.isSeed && incoming.sourceType != KnowledgeSourceType.SEED) {
                     // Preserve origin evolution visibly as learned/updated when enriched online
                     incoming.sourceType.name
@@ -166,12 +175,16 @@ object KnowledgeEvolutionEngine {
                     duplicate.sourceType
                 },
                 confidenceScore = updatedConfidence,
-                version = duplicate.version + 1,
+                // El contenido nuevo no está revisado aunque la ficha
+                // anterior sí lo estuviera.
+                reviewed = false,
+                version = duplicate.version.coerceIn(1, 1_000_000) + 1,
                 updatedAtMs = nowMs,
                 originalBytes = bundle.originalBytes,
                 compressedBytes = bundle.compressedBytes,
                 compressionRatioPercent = bundle.ratioPercent,
-                createdAtMs = nowMs
+                // La fecha de creación original no se reescribe al fusionar.
+                createdAtMs = duplicate.createdAtMs.takeIf { it > 0L } ?: nowMs
             )
 
             return EvolutionOutcome(
@@ -192,15 +205,15 @@ object KnowledgeEvolutionEngine {
             compressedPayloadBase64 = bundle.base64Data,
             searchTokens = CompressionUtil.buildIndexString(cleanTitle, cleanSummary, cleanBody, cleanKeywords),
             tagsCsv = cleanKeywords.joinToString(","),
-            sourceLabel = incoming.sourceLabel,
-            sourceUrl = incoming.sourceUrl,
+            sourceLabel = cleanSourceLabel,
+            sourceUrl = cleanSourceUrl,
             originalBytes = bundle.originalBytes,
             compressedBytes = bundle.compressedBytes,
             compressionRatioPercent = bundle.ratioPercent,
             createdAtMs = nowMs,
             isSeed = incoming.sourceType == KnowledgeSourceType.SEED,
             sourceType = incoming.sourceType.name,
-            confidenceScore = incoming.confidenceScore.coerceIn(0.1f, 1.0f),
+            confidenceScore = cleanConfidence,
             accessCount = 0,
             version = 1,
             updatedAtMs = nowMs
@@ -217,7 +230,7 @@ object KnowledgeEvolutionEngine {
     }
 
     fun recordAccess(entity: KnowledgeArticleEntity): KnowledgeArticleEntity {
-        return entity.copy(accessCount = entity.accessCount + 1)
+        return entity.copy(accessCount = (entity.accessCount.coerceAtLeast(0) + 1).coerceAtMost(1_000_000_000))
     }
 
     private fun jaccard(a: Set<String>, b: Set<String>): Double {

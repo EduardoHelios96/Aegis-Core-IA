@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.data.model.AttachedFileSummary
 import com.example.domain.security.SafetyEngine
+import com.example.domain.web.PublicKnowledgeClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -18,7 +19,9 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.InetAddress
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
@@ -38,7 +41,10 @@ class FileReaderEngine(
         OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(true)
+            // Redirecciones MANUALES y revalidadas: seguirlas a ciegas
+            // permitía que una URL pública redirigiera a la red local
+            // (192.168.x.x, localhost) saltándose la validación SSRF.
+            .followRedirects(false)
             .followSslRedirects(false)
             .build()
     }
@@ -56,43 +62,72 @@ class FileReaderEngine(
                 ) {
                     throw IllegalArgumentException("Solo se permiten URLs con esquema http:// o https://.")
                 }
-                val request = Request.Builder()
-                    .url(cleanUrl)
-                    .header("User-Agent", "AegisCore-Android/1.0")
-                    .header("Accept", "text/html,text/plain,application/json;q=0.9,*/*;q=0.5")
-                    .build()
-
                 val extracted = executeWithExponentialBackoff(maxRetries = 2) {
-                    httpClient.newCall(request).execute().use { response ->
-                        if (response.code in TRANSIENT_HTTP_CODES) {
-                            throw IOException("HTTP ${response.code} transitorio al consultar la URL.")
-                        }
-                        if (!response.isSuccessful) {
-                            throw IllegalStateException("HTTP ${response.code} (${response.message}) al descargar la URL.")
-                        }
-                        val body = response.body ?: throw IllegalStateException("La URL devolvió un cuerpo vacío.")
-                        val contentType = body.contentType()?.toString().orEmpty().lowercase()
-                        if (contentType.isNotBlank() &&
-                            !contentType.startsWith("text/") &&
-                            !contentType.contains("json") &&
-                            !contentType.contains("xml") &&
-                            !contentType.contains("javascript")
+                    var currentUrl = cleanUrl
+                    var redirects = 0
+                    var resultText: String? = null
+                    while (resultText == null) {
+                        // SSRF: solo hosts públicos, sin credenciales embebidas
+                        // y sin resolver a direcciones privadas/locales. Se
+                        // revalida en cada redirección.
+                        if (!PublicKnowledgeClient.isSafePublicHttpUrl(currentUrl) ||
+                            resolvesToPrivateAddress(currentUrl)
                         ) {
-                            throw IllegalStateException("Esa URL no devuelve texto legible ($contentType).")
+                            throw IllegalArgumentException(
+                                "Esa URL apunta a una dirección local o privada y no la descargo por seguridad."
+                            )
                         }
-                        val bytes = body.byteStream().use { stream ->
-                            readBytesCapped(stream, maxBytes = 1024 * 1024)
+                        val request = Request.Builder()
+                            .url(currentUrl)
+                            .header("User-Agent", "AegisCore-Android/1.0")
+                            .header("Accept", "text/html,text/plain,application/json;q=0.9,*/*;q=0.5")
+                            .build()
+                        httpClient.newCall(request).execute().use { response ->
+                            if (response.code in REDIRECT_HTTP_CODES) {
+                                val location = response.header("Location")?.trim().orEmpty()
+                                if (location.isBlank() || redirects >= MAX_REDIRECTS) {
+                                    throw IllegalStateException("La URL redirige demasiadas veces o sin destino válido.")
+                                }
+                                val next = URI(currentUrl).resolve(location).toString()
+                                if (currentUrl.startsWith("https://", ignoreCase = true) &&
+                                    next.startsWith("http://", ignoreCase = true)
+                                ) {
+                                    throw IllegalStateException("La URL intenta bajar de https a http y no la sigo por seguridad.")
+                                }
+                                currentUrl = next
+                                redirects++
+                            } else {
+                                if (response.code in TRANSIENT_HTTP_CODES) {
+                                    throw IOException("HTTP ${response.code} transitorio al consultar la URL.")
+                                }
+                                if (!response.isSuccessful) {
+                                    throw IllegalStateException("HTTP ${response.code} al descargar la URL.")
+                                }
+                                val body = response.body ?: throw IllegalStateException("La URL devolvió un cuerpo vacío.")
+                                val contentType = body.contentType()?.toString().orEmpty().lowercase()
+                                if (contentType.isNotBlank() &&
+                                    !contentType.startsWith("text/") &&
+                                    !contentType.contains("json") &&
+                                    !contentType.contains("xml")
+                                ) {
+                                    throw IllegalStateException("Esa URL no devuelve texto legible.")
+                                }
+                                val bytes = body.byteStream().use { stream ->
+                                    readBytesCapped(stream, maxBytes = 1024 * 1024)
+                                }
+                                val raw = String(bytes, StandardCharsets.UTF_8)
+                                val text = when {
+                                    contentType.contains("html") || raw.contains("<html", ignoreCase = true) -> stripHtml(raw)
+                                    else -> raw.replace(Regex("\\s+"), " ").trim()
+                                }
+                                if (text.isBlank()) {
+                                    throw IllegalStateException("No se encontró texto legible en la URL.")
+                                }
+                                resultText = text
+                            }
                         }
-                        val raw = String(bytes, StandardCharsets.UTF_8)
-                        val text = when {
-                            contentType.contains("html") || raw.contains("<html", ignoreCase = true) -> stripHtml(raw)
-                            else -> raw.replace(Regex("\\s+"), " ").trim()
-                        }
-                        if (text.isBlank()) {
-                            throw IllegalStateException("No se encontró texto legible en la URL.")
-                        }
-                        text
                     }
+                    resultText!!
                 }
                 val safety = safetyEngine.evaluateInput(
                     rawText = extracted.take(6500),
@@ -137,8 +172,23 @@ class FileReaderEngine(
         throw lastError ?: IOException("Error de red tras reintentos.")
     }
 
+    /** DNS del host no debe caer en red privada/local (fail-closed). */
+    private fun resolvesToPrivateAddress(rawUrl: String): Boolean = try {
+        val host = URI(rawUrl).host ?: return true
+        InetAddress.getAllByName(host).any { addr ->
+            addr.isLoopbackAddress || addr.isSiteLocalAddress ||
+                addr.isLinkLocalAddress || addr.isAnyLocalAddress ||
+                addr.isMulticastAddress
+        }
+    } catch (_: Exception) {
+        true
+    }
+
     private companion object {
         val TRANSIENT_HTTP_CODES = setOf(429, 502, 503, 504)
+        val REDIRECT_HTTP_CODES = setOf(301, 302, 303, 307, 308)
+        const val MAX_REDIRECTS = 3
+        const val MAX_ZIP_ENTRIES = 200
     }
 
     suspend fun readUriOffline(uri: Uri, strictShield: Boolean = true): Result<AttachedFileSummary> =
@@ -155,7 +205,7 @@ class FileReaderEngine(
                     readBytesCapped(stream, maxBytes = 8 * 1024 * 1024, failIfTruncated = true)
                 } ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado.")
 
-                val actualSize = if (reportedSize > 0L) reportedSize else bytes.size.toLong()
+                val actualSize = maxOf(reportedSize, bytes.size.toLong())
 
                 val (rawText, details) = when {
                     ext in listOf("txt", "md", "log") -> {
@@ -196,7 +246,7 @@ class FileReaderEngine(
                         val extracted = extractPdfTextBestEffort(bytes)
                         val info = "PDF · $pageCount página(s)" + if (extracted.length > 40) " · texto detectado" else " · vista estructural"
                         (extracted.ifBlank {
-                            "Documento PDF de $pageCount página(s) leído offline. Si es un PDF escaneado como imagen, utiliza la pestaña Online o Cámara OCR."
+                            "PDF de $pageCount página(s) sin texto extraíble con el lector local (puede ser escaneado como imagen). No invento su contenido: prueba con la cámara/OCR si necesitas leerlo."
                         }) to info
                     }
                     mime.startsWith("image/") || ext in listOf("png", "jpg", "jpeg", "webp") -> {
@@ -207,8 +257,8 @@ class FileReaderEngine(
                         } else {
                             "dimensiones no legibles"
                         }
-                        val text = "Imagen offline analizada localmente ($dims, formato ${ext.uppercase().ifBlank { "IMG" }}). " +
-                            "Lista para vista previa y análisis multimodal si activas el modo Online o adjuntas una descripción."
+                        val text = "Imagen adjunta ($dims, formato ${ext.uppercase().ifBlank { "IMG" }}). " +
+                            "Solo leí sus dimensiones en el teléfono; no analicé su contenido. Usa OCR si quieres extraer el texto que se ve en ella."
                         text to "Imagen · $dims"
                     }
                     else -> {
@@ -252,7 +302,7 @@ class FileReaderEngine(
                     piiRedactedCount = safety.piiCount,
                     injectionBlocked = safety.promptInjectionDetected || !safety.isAllowed
                 )
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
     private fun queryMeta(uri: Uri): Pair<String, Long> {
@@ -269,7 +319,7 @@ class FileReaderEngine(
                     if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
                 }
             }
-        return name to size
+        return name.filter { it.code >= 32 }.take(160).ifBlank { "archivo" } to size
     }
 
     private fun readBytesCapped(
@@ -310,7 +360,9 @@ class FileReaderEngine(
     }
 
     private fun stripHtml(html: String): String {
-        return html
+        // Tope previo: las regex de etiquetas sobre MB de HTML sin cerrar
+        // pueden volverse cuadráticas y comerse la batería.
+        return html.take(300_000)
             .replace(Regex("(?is)<script.*?</script>"), " ")
             .replace(Regex("(?is)<style.*?</style>"), " ")
             .replace(Regex("<[^>]+>"), " ")
@@ -327,7 +379,9 @@ class FileReaderEngine(
         runCatching {
             ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
                 var entry = zis.nextEntry
-                while (entry != null) {
+                var entriesSeen = 0
+                while (entry != null && entriesSeen < MAX_ZIP_ENTRIES) {
+                    entriesSeen++
                     if (entry.name.startsWith(targetEntryPrefix, ignoreCase = true) && entry.name.endsWith(".xml")) {
                         val xmlBytes = readBytesCapped(zis, 1024 * 1024)
                         val xml = String(xmlBytes, StandardCharsets.UTF_8)
