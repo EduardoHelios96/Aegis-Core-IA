@@ -4,6 +4,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -94,7 +98,7 @@ fun RouterDebugPanel(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
-    var testPhrase by remember { mutableStateOf("¿Cómo optimizar Room FTS5 en Kotlin?") }
+    var testPhrase by remember { mutableStateOf("¿Qué recuerdas de mí?") }
     var isRunning by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<RouterDebugReport?>(null) }
 
@@ -109,7 +113,10 @@ fun RouterDebugPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { expanded = !expanded }
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .semantics {
+                        stateDescription = if (expanded) "Diagnóstico abierto" else "Diagnóstico cerrado"
+                    }
                     .testTag("router_debug_toggle"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -126,13 +133,13 @@ fun RouterDebugPanel(
                     )
                     Column {
                         Text(
-                            text = "DIAGNÓSTICO DE INTENTROUTER",
+                            text = "DIAGNÓSTICO DEL ENRUTADOR",
                             style = MaterialTheme.typography.labelMedium,
                             color = AegisCyan,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Sandbox en seco · 0 tokens de Gemini",
+                            text = "Prueba sin enviar nada · no gasta Gemini",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary
                         )
@@ -140,7 +147,7 @@ fun RouterDebugPanel(
                 }
                 Icon(
                     imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "Contraer diagnóstico" else "Expandir diagnóstico",
+                    contentDescription = null,
                     tint = TextSecondary
                 )
             }
@@ -195,7 +202,7 @@ fun RouterDebugPanel(
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (isRunning) "Analizando..." else "Simular enrutamiento (0 tokens)")
+                        Text(if (isRunning) "Analizando…" else "Simular sin enviar nada")
                     }
 
                     report?.let { r ->
@@ -213,17 +220,17 @@ fun RouterDebugPanel(
                                 DebugKvLine("Intención:", r.intentLabel, AegisCyan)
                                 DebugKvLine("Motor elegido:", r.selectedEngineLabel, NeuralEmerald)
                                 DebugKvLine(
-                                    "Circuit Breaker:",
-                                    if (r.circuitState == CircuitState.OPEN) "OPEN (${r.circuitRemainingSec}s)" else r.circuitState.name,
+                                    "Pausa de Gemini:",
+                                    if (r.circuitState == CircuitState.OPEN) "En pausa (${r.circuitRemainingSec} s)" else "Sin pausa",
                                     if (r.circuitState == CircuitState.OPEN) GuardAmber else NeuralEmerald
                                 )
                                 DebugKvLine(
                                     "Similitud caché:",
-                                    String.format("%.2f (umbral 0.88)", r.bestCacheSimilarity),
+                                    String.format(java.util.Locale("es", "ES"), "%.2f (umbral 0,88)", r.bestCacheSimilarity),
                                     if (r.bestCacheSimilarity >= 0.88f) NeuralEmerald else TextSecondary
                                 )
                                 Text(
-                                    text = "Stopwords filtradas: ${
+                                    text = "Palabras ignoradas: ${
                                         if (r.filteredStopwords.isEmpty()) "ninguna"
                                         else r.filteredStopwords.joinToString(", ")
                                     }",
@@ -237,14 +244,14 @@ fun RouterDebugPanel(
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "Top 3 candidatos BM25 local:",
+                                    text = "Fichas que mejor coinciden:",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = AegisCyan,
                                     fontWeight = FontWeight.Bold
                                 )
                                 if (r.topCandidates.isEmpty()) {
                                     Text(
-                                        text = "• Sin coincidencias BM25 sobre umbral.",
+                                        text = "• Ninguna ficha coincide lo bastante.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextSecondary
                                     )
@@ -261,13 +268,15 @@ fun RouterDebugPanel(
                                                 horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
                                                 Text(
-                                                    text = "${idx + 1}. ${cand.title.take(30)}",
+                                                    text = "${idx + 1}. ${cand.title}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = TextPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f)
                                                 )
                                                 Text(
-                                                    text = String.format("%.2f", cand.score),
+                                                    text = String.format(java.util.Locale("es", "ES"), "%.2f", cand.score),
                                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                                     color = NeuralEmerald
                                                 )
@@ -293,6 +302,9 @@ private fun DebugKvLine(label: String, value: String, valueColor: androidx.compo
         Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
         Text(
             text = value,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
             style = MaterialTheme.typography.labelSmall.copy(
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold
@@ -369,14 +381,14 @@ private suspend fun runDryDiagnostic(
     val topScore = topCandidates.firstOrNull()?.score ?: 0.0
 
     val chosenEngine = when {
-        prefs.airGappedMode.value -> "AIR-GAPPED · Local FTS5"
-        configuredEngine == QueryEngineMode.OFFLINE -> "OFFLINE · Room FTS5"
-        routed.type.name != "ENCYCLOPEDIA_QUERY" -> "Local (${routed.type.name})"
-        bestSim >= 0.88f -> "Caché Semántica (0 tokens)"
+        prefs.airGappedMode.value -> "Aislado · en tu teléfono"
+        configuredEngine == QueryEngineMode.OFFLINE -> "Sin conexión · en tu teléfono"
+        routed.type.name != "ENCYCLOPEDIA_QUERY" -> "En tu teléfono"
+        bestSim >= 0.88f -> "Respuesta guardada (sin gastar Gemini)"
         configuredEngine == QueryEngineMode.AUTO && topScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD ->
-            "LOCAL · Room FTS5"
+            "En tu teléfono"
         telemetry.circuitState == CircuitState.OPEN ->
-            "Respaldo CB (Local / Wikipedia / DDG)"
+            "Respaldo local o web"
         else -> configuredEngine.label
     }
 

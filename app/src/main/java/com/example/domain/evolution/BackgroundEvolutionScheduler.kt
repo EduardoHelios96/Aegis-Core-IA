@@ -67,7 +67,9 @@ object BackgroundEvolutionScheduler {
 
         val request = OneTimeWorkRequestBuilder<AutonomousEvolutionWorker>()
             .setConstraints(constraints)
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10L, TimeUnit.SECONDS)
+            // Backoff real: 10 s reintentaba casi al instante con batería/
+            // temperatura aún malas; 5 min da tiempo a que se recupere.
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5L, TimeUnit.MINUTES)
             .setInputData(
                 workDataOf(
                     AutonomousEvolutionWorker.KEY_TRIGGER_SOURCE to "manual-bg",
@@ -77,9 +79,11 @@ object BackgroundEvolutionScheduler {
             .addTag(UNIQUE_ONETIME_WORK)
             .build()
 
+        // KEEP, no REPLACE: REPLACE cancelaba el ciclo en curso y lo
+        // reiniciaba (trabajo duplicado si se pulsa dos veces).
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             UNIQUE_ONETIME_WORK,
-            ExistingWorkPolicy.REPLACE,
+            ExistingWorkPolicy.KEEP,
             request
         )
     }

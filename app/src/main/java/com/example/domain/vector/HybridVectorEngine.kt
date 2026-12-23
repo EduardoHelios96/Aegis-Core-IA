@@ -67,23 +67,53 @@ class HybridVectorEngine(
             runCatching {
                 val externalModel = File(ctx.filesDir, "models/$ONNX_MODEL_FILENAME")
                 val externalVocab = File(ctx.filesDir, "models/$VOCAB_FILENAME")
+                // Sin vocab.txt real la tokenización sería ids hash aleatorios:
+                // embeddings sin sentido presentados como MiniLM. Exigir vocab
+                // con [CLS]/[SEP]/[UNK] para cargar ONNX; si no, hash-128.
+                fun usableVocab(vocab: Map<String, Long>?): Boolean =
+                    vocab != null && vocab.size > 100 &&
+                        "[CLS]" in vocab && "[SEP]" in vocab && "[UNK]" in vocab
                 val session = when {
-                    externalModel.exists() && externalModel.length() > 1024L -> {
-                        val env = OrtEnvironment.getEnvironment()
-                        ortEnv = env
-                        vocabMap = if (externalVocab.exists()) loadVocab(externalVocab.readLines()) else null
-                        env.createSession(externalModel.absolutePath, OrtSession.SessionOptions())
-                    }
-                    assetExists(ctx, "models/$ONNX_MODEL_FILENAME") -> {
-                        val bytes = ctx.assets.open("models/$ONNX_MODEL_FILENAME").use { it.readBytes() }
-                        val env = OrtEnvironment.getEnvironment()
-                        ortEnv = env
-                        if (assetExists(ctx, "models/$VOCAB_FILENAME")) {
-                            vocabMap = ctx.assets.open("models/$VOCAB_FILENAME").bufferedReader().useLines {
-                                loadVocab(it.toList())
+                    externalModel.exists() && externalModel.length() in 1025..MAX_MODEL_BYTES &&
+                        externalVocab.exists() -> {
+                        val vocab = loadVocab(externalVocab.readLines())
+                        if (!usableVocab(vocab)) {
+                            null
+                        } else {
+                            val env = OrtEnvironment.getEnvironment()
+                            ortEnv = env
+                            vocabMap = vocab
+                            val options = OrtSession.SessionOptions()
+                            try {
+                                env.createSession(externalModel.absolutePath, options)
+                            } finally {
+                                runCatching { options.close() }
                             }
                         }
-                        env.createSession(bytes, OrtSession.SessionOptions())
+                    }
+                    assetExists(ctx, "models/$ONNX_MODEL_FILENAME") &&
+                        assetExists(ctx, "models/$VOCAB_FILENAME") -> {
+                        val vocab = ctx.assets.open("models/$VOCAB_FILENAME").bufferedReader().useLines {
+                            loadVocab(it.toList())
+                        }
+                        if (!usableVocab(vocab)) {
+                            null
+                        } else {
+                            val bytes = ctx.assets.open("models/$ONNX_MODEL_FILENAME").use { input ->
+                                val data = input.readBytes()
+                                check(data.size in 1025..MAX_MODEL_BYTES) { "Modelo ONNX fuera de tamaño seguro" }
+                                data
+                            }
+                            val env = OrtEnvironment.getEnvironment()
+                            ortEnv = env
+                            vocabMap = vocab
+                            val options = OrtSession.SessionOptions()
+                            try {
+                                env.createSession(bytes, options)
+                            } finally {
+                                runCatching { options.close() }
+                            }
+                        }
                     }
                     else -> null
                 }
@@ -97,8 +127,22 @@ class HybridVectorEngine(
         val session = ortSession
         val env = ortEnv
         if (session != null && env != null) {
-            runCatching {
-                return runMiniLmOnnx(env, session, text)
+            try {
+                val vec = runMiniLmOnnx(env, session, text)
+                if (vec.isNotEmpty() && vec.all { it.isFinite() }) return vec
+                throw IllegalStateException("Salida ONNX inválida")
+            } catch (_: Exception) {
+                // Desactivar la sesión: devolver vectores hash-128 mientras
+                // activeModelId dice ONNX contaminaba Room/caché semántica
+                // con vectores de otra dimensión bajo el modelo equivocado.
+                synchronized(this) {
+                    if (ortSession === session) {
+                        runCatching { session.close() }
+                        ortSession = null
+                        ortEnv = null
+                        vocabMap = null
+                    }
+                }
             }
         }
         return computeHashedEmbedding(text, HASH_DIMENSION)
@@ -106,6 +150,9 @@ class HybridVectorEngine(
 
     suspend fun getOrComputeArticleVector(article: KnowledgeArticleEntity): FloatArray {
         val dao = vectorDao
+        // Calentar ANTES de leer activeModelId: si no, el primer vector ONNX
+        // se guardaba etiquetado como hash-128 (y viceversa en la caché).
+        warmUpIfAvailable()
         val currentModel = activeModelId
         if (dao != null && article.id > 0L) {
             val cached = dao.getByArticleId(article.id)
@@ -195,10 +242,10 @@ class HybridVectorEngine(
                         when (firstBatch) {
                             is Array<*> -> meanPool(firstBatch)
                             is FloatArray -> firstBatch.copyOf()
-                            else -> computeHashedEmbedding(text, HASH_DIMENSION)
+                            else -> throw IllegalStateException("Forma de salida ONNX no soportada")
                         }
                     }
-                    else -> computeHashedEmbedding(text, HASH_DIMENSION)
+                    else -> throw IllegalStateException("Forma de salida ONNX no soportada")
                 }
                 return l2Normalize(pooled)
             }
@@ -247,17 +294,20 @@ class HybridVectorEngine(
         val ids = ArrayList<Long>(words.size + 2)
         ids.add(vocab?.get("[CLS]") ?: 101L)
         for (w in words) {
-            val id = vocab?.get(w) ?: ((fnv1a32(w) and 0x7FFF).toLong() + 1000L).coerceAtMost(30_000L)
-            ids.add(id)
+            ids.add(vocab?.get(w) ?: vocab?.get("[UNK]") ?: 100L)
         }
         ids.add(vocab?.get("[SEP]") ?: 102L)
         return ids.toLongArray()
     }
 
     fun close() {
-        runCatching { ortSession?.close() }
-        ortSession = null
-        ortEnv = null
+        synchronized(this) {
+            runCatching { ortSession?.close() }
+            ortSession = null
+            ortEnv = null
+            vocabMap = null
+            onnxInitialized = false
+        }
     }
 
     companion object {
@@ -267,6 +317,7 @@ class HybridVectorEngine(
         const val HASH_MODEL_ID = "local-hash-ngram-128-v1"
         const val HASH_DIMENSION = 128
         private const val MAX_SEQ_LEN = 96
+        private const val MAX_MODEL_BYTES = 256L * 1024L * 1024L
         private const val RRF_K = 60.0
 
         /**
@@ -274,7 +325,7 @@ class HybridVectorEngine(
          * and character 3-grams, L2-normalized for cosine similarity.
          */
         fun computeHashedEmbedding(text: String, dimension: Int = HASH_DIMENSION): FloatArray {
-            val vector = FloatArray(dimension)
+            val vector = FloatArray(dimension.coerceIn(8, 4096))
             val norm = CompressionUtil.normalizeText(text)
             val tokens = CompressionUtil.tokenize(norm)
             if (tokens.isEmpty()) return vector
@@ -327,7 +378,8 @@ class HybridVectorEngine(
                 nb += b[i] * b[i]
             }
             val denom = sqrt(na * nb)
-            return if (denom <= 1e-6) 0f else (dot / denom).toFloat().coerceIn(-1f, 1f)
+            if (!denom.isFinite() || denom <= 1e-6 || !dot.isFinite()) return 0f
+            return (dot / denom).toFloat().coerceIn(-1f, 1f)
         }
 
         /**
@@ -342,22 +394,28 @@ class HybridVectorEngine(
             val allIds = (bm25Scores.keys + cosineSimilarities.keys).distinct()
             if (allIds.isEmpty()) return emptyList()
 
+            val safeBm25Weight = bm25Weight.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.60
+            val safeVectorWeight = vectorWeight.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.40
+            fun bm25Of(id: Long): Double =
+                bm25Scores[id]?.takeIf { it.isFinite() } ?: 0.0
+            fun simOf(id: Long): Float =
+                cosineSimilarities[id]?.takeIf { it.isFinite() } ?: 0f
             val bm25Order = allIds
-                .sortedByDescending { bm25Scores[it] ?: 0.0 }
+                .sortedByDescending { bm25Of(it) }
                 .withIndex()
                 .associate { it.value to (it.index + 1) }
             val vecOrder = allIds
-                .sortedByDescending { cosineSimilarities[it] ?: 0f }
+                .sortedByDescending { simOf(it) }
                 .withIndex()
                 .associate { it.value to (it.index + 1) }
 
             return allIds.map { id ->
                 val bRank = bm25Order.getValue(id)
                 val vRank = vecOrder.getValue(id)
-                val bScore = bm25Scores[id] ?: 0.0
-                val vSim = cosineSimilarities[id] ?: 0f
-                val rrf = (if (bScore > 0.0) bm25Weight / (RRF_K + bRank) else 0.0) +
-                    (if (vSim > 0.08f) vectorWeight / (RRF_K + vRank) else 0.0)
+                val bScore = bm25Of(id)
+                val vSim = simOf(id)
+                val rrf = (if (bScore > 0.0) safeBm25Weight / (RRF_K + bRank) else 0.0) +
+                    (if (vSim > 0.08f) safeVectorWeight / (RRF_K + vRank) else 0.0)
                 HybridRankEntry(
                     articleId = id,
                     bm25Rank = bRank,
@@ -376,11 +434,18 @@ class HybridVectorEngine(
 
         fun decodeVectorBase64(encoded: String): FloatArray {
             return runCatching {
+                // Tope de dimensión: un vector corrupto/importado no debe
+                // asignar memoria sin límite ni meter NaN en el ranking.
+                if (encoded.length > MAX_VECTOR_BASE64_CHARS) return@runCatching FloatArray(0)
                 val bytes = Base64.decode(encoded, Base64.NO_WRAP)
+                if (bytes.size % 4 != 0) return@runCatching FloatArray(0)
                 val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
                 val count = bytes.size / 4
-                FloatArray(count) { buffer.float }
+                val vec = FloatArray(count) { buffer.float }
+                if (vec.any { !it.isFinite() }) FloatArray(0) else vec
             }.getOrDefault(FloatArray(0))
         }
+
+        private const val MAX_VECTOR_BASE64_CHARS = 4096 * 4 * 4 / 3 + 16
     }
 }

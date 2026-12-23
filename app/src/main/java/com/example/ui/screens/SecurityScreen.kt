@@ -73,6 +73,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -85,7 +88,6 @@ import com.example.data.model.ResourceProfile
 import com.example.data.model.ResourceTelemetry
 import com.example.data.model.SafetyEvaluation
 import com.example.data.model.SafetySeverity
-import com.example.domain.device.NativeAndroidIntegrationSpec
 import com.example.domain.perf.ThermalGuard
 import com.example.domain.security.AegisVaultManager
 import com.example.domain.vector.HudTelemetryTracker
@@ -110,8 +112,10 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.ThreatCrimson
 import com.example.ui.theme.VoidBlack
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -154,6 +158,7 @@ fun SecurityScreen(
     backgroundLearningConfig: BackgroundLearningConfig = BackgroundLearningConfig(),
     isBackgroundEvolutionRunning: Boolean = false,
     onToggleBgLearning: (Boolean) -> Unit = {},
+    onToggleSelfLearning: (Boolean) -> Unit = {},
     onToggleBgOnlyWifi: (Boolean) -> Unit = {},
     onToggleBgPauseLowBattery: (Boolean) -> Unit = {},
     onToggleBgNotifications: (Boolean) -> Unit = {},
@@ -201,8 +206,8 @@ fun SecurityScreen(
                     } ?: error("No se pudo abrir el destino.")
                 }.onSuccess {
                     onNotify("Respaldo .json guardado correctamente.")
-                }.onFailure { err ->
-                    onNotify("Error al guardar respaldo: ${err.localizedMessage ?: "desconocido"}")
+                }.onFailure {
+                    onNotify("No se pudo guardar el respaldo. Prueba con otra carpeta.")
                 }
             }
         }
@@ -212,13 +217,17 @@ fun SecurityScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                    ?: error("No se pudo leer el archivo.")
-            }.onSuccess { raw ->
-                onImportJson(raw)
-            }.onFailure { err ->
-                onNotify("Error al abrir archivo: ${err.localizedMessage ?: "desconocido"}")
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                            ?: error("No se pudo leer el archivo.")
+                    }
+                }.onSuccess { raw ->
+                    onImportJson(raw)
+                }.onFailure {
+                    onNotify("No se pudo abrir ese archivo. Comprueba que es un respaldo .json de Aegis.")
+                }
             }
         }
     }
@@ -267,7 +276,7 @@ fun SecurityScreen(
                         color = TextPrimary
                     )
                     Text(
-                        text = "Cámara, Pantalla, Accesibilidad, Wake Word y Guardrails",
+                        text = "Qué puede usar Aegis y qué queda bloqueado. Tú mandas.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -290,7 +299,7 @@ fun SecurityScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Warning,
-                                contentDescription = "Botón de pánico Air-Gap Total",
+                                contentDescription = null,
                                 tint = ThreatCrimson,
                                 modifier = Modifier.size(20.dp)
                             )
@@ -302,7 +311,7 @@ fun SecurityScreen(
                             )
                         }
                         Text(
-                            text = "Un toque fuerza AIR-GAPPED, apaga Cámara/Pantalla/Accesibilidad/Wake Word/ToolForge, desconecta WhatsApp, Gmail y Drive (permiso Ninguno) y registra el evento en el Audit Log.",
+                            text = "Un toque lo aísla todo: sin internet, sin cámara ni pantalla, sin escucha en segundo plano y sin conectores. Queda registrado en Conectores.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -320,7 +329,7 @@ fun SecurityScreen(
                         ) {
                             Icon(Icons.Rounded.AirplanemodeActive, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("AIR-GAP TOTAL", fontWeight = FontWeight.ExtraBold)
+                            Text("AISLAR TODO AHORA", fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -351,6 +360,7 @@ fun SecurityScreen(
                     onAddFocusTopic = onAddBgFocusTopic,
                     onRemoveFocusTopic = onRemoveBgFocusTopic,
                     onRunNow = onRunBgEvolutionNow,
+                    onToggleSelfLearning = onToggleSelfLearning,
                     testTagPrefix = "security_bg_learning"
                 )
             }
@@ -383,7 +393,7 @@ fun SecurityScreen(
                             Icon(Icons.Rounded.Psychology, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(20.dp))
                             Column {
                                 Text(
-                                    text = "Memoria Episódica ($episodicCount)",
+                                    text = "Recuerdos sobre ti ($episodicCount)",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = TextPrimary
                                 )
@@ -432,19 +442,19 @@ fun SecurityScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.AirplanemodeActive,
-                                    contentDescription = "Modo Air-Gapped",
+                                    contentDescription = null,
                                     tint = if (airGappedMode) GuardAmber else AegisCyan
                                 )
                             }
                             Column {
                                 Text(
-                                    text = "Modo Offline Air-Gapped",
+                                    text = "Modo aislado (sin internet)",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = TextPrimary
                                 )
                                 Text(
-                                    text = if (airGappedMode) "ACTIVO · Bloqueo total de llamadas online."
-                                    else "Permite activar Gemini bajo demanda.",
+                                    text = if (airGappedMode) "Activo · nada sale de tu teléfono."
+                                    else "Apagado · Gemini solo se usa cuando tú lo pides.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
@@ -453,7 +463,9 @@ fun SecurityScreen(
                         Switch(
                             checked = airGappedMode,
                             onCheckedChange = onToggleAirGapped,
-                            modifier = Modifier.testTag("air_gapped_switch"),
+                            modifier = Modifier
+                                .semantics { contentDescription = "Modo aislado sin internet" }
+                                .testTag("air_gapped_switch"),
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = VoidBlack,
                                 checkedTrackColor = GuardAmber,
@@ -478,17 +490,17 @@ fun SecurityScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "PERMISOS DE HARDWARE Y CONTROL",
+                                text = "PERMISOS DEL TELÉFONO",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = AegisCyan
                             )
-                            StatusPill(label = "OFF POR DEFECTO", accent = GuardAmber, showDot = false)
+                            StatusPill(label = "APAGADOS POR DEFECTO", accent = GuardAmber, showDot = false)
                         }
 
                         DevicePermRow(
                             icon = Icons.Rounded.PhotoCamera,
                             title = "Acceso a Cámara",
-                            desc = "Captura puntual para analizar documentos/objetos.",
+                            desc = "Solo cuando tú lo pides en Modo Live, con la cámara del sistema.",
                             checked = devicePermissions.cameraAccess,
                             onCheckedChange = onToggleCameraPerm,
                             testTag = "perm_camera_switch"
@@ -496,7 +508,7 @@ fun SecurityScreen(
                         DevicePermRow(
                             icon = Icons.Rounded.ScreenShare,
                             title = "Lectura de Pantalla",
-                            desc = "Simulador local · MediaProjection en APK nativo.",
+                            desc = "Aún no funciona de verdad: este interruptor solo guarda tu preferencia.",
                             checked = devicePermissions.screenRead,
                             onCheckedChange = onToggleScreenPerm,
                             testTag = "perm_screen_switch"
@@ -504,15 +516,15 @@ fun SecurityScreen(
                         DevicePermRow(
                             icon = Icons.Rounded.AccessibilityNew,
                             title = "Control de Apps y Botones",
-                            desc = "Simulador · AccessibilityService en APK nativo.",
+                            desc = "Aún no funciona de verdad: Aegis no puede tocar botones de otras apps.",
                             checked = devicePermissions.accessibilityControl,
                             onCheckedChange = onToggleAccessibilityPerm,
                             testTag = "perm_accessibility_switch"
                         )
                         DevicePermRow(
                             icon = Icons.Rounded.Mic,
-                            title = "Voz en Segundo Plano",
-                            desc = "Wake word configurable · ForegroundService en APK.",
+                            title = "Escucha en segundo plano",
+                            desc = "Aún no funciona de verdad: por ahora toca el micrófono para hablar.",
                             checked = devicePermissions.backgroundWakeWord,
                             onCheckedChange = onToggleWakeWordPerm,
                             testTag = "perm_wake_word_switch"
@@ -520,7 +532,7 @@ fun SecurityScreen(
                         DevicePermRow(
                             icon = Icons.Rounded.AutoFixHigh,
                             title = "Auto-generar herramientas",
-                            desc = "ToolForge declarativo seguro (sin eval). Requiere aprobación HITL.",
+                            desc = "Propone herramientas nuevas y te pide aprobación antes de guardarlas.",
                             checked = devicePermissions.toolForgeEnabled,
                             onCheckedChange = onToggleToolForgePerm,
                             testTag = "perm_tool_forge_switch"
@@ -528,7 +540,7 @@ fun SecurityScreen(
                         DevicePermRow(
                             icon = Icons.Rounded.PhonelinkSetup,
                             title = "Permitir acciones del teléfono",
-                            desc = "Apps, linterna, alarmas, ajustes y volumen. Llamadas/SMS/correo SIEMPRE piden confirmación. Protegido por Constitución Aegis.",
+                            desc = "Apps, linterna, alarmas, ajustes y volumen. Llamadas, mensajes y correo siempre piden tu confirmación.",
                             checked = devicePermissions.phoneActionsEnabled,
                             onCheckedChange = onTogglePhoneActionsPerm,
                             testTag = "perm_phone_actions_switch"
@@ -543,7 +555,7 @@ fun SecurityScreen(
                                 value = wakeWordDraft,
                                 onValueChange = { wakeWordDraft = it },
                                 modifier = Modifier.weight(1f),
-                                label = { Text("Wake word") },
+                                label = { Text("Palabra de activación") },
                                 singleLine = true,
                                 shape = RoundedCornerShape(10.dp),
                                 colors = OutlinedTextFieldDefaults.colors(
@@ -556,7 +568,7 @@ fun SecurityScreen(
                             OutlinedButton(
                                 onClick = {
                                     onUpdateWakeWord(wakeWordDraft)
-                                    onNotify("Wake word actualizado a «${wakeWordDraft.trim().ifBlank { "Oye Aegis" }}».")
+                                    onNotify("Palabra de activación guardada: «${wakeWordDraft.trim().ifBlank { "Oye Aegis" }}». Recuerda: la escucha en segundo plano aún no está disponible.")
                                 },
                                 border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.6f))
                             ) {
@@ -580,30 +592,30 @@ fun SecurityScreen(
                         ) {
                             Icon(Icons.Rounded.Shield, contentDescription = null, tint = NeuralEmerald, modifier = Modifier.size(18.dp))
                             Text(
-                                text = "GUARDRAILS DE SEGURIDAD",
+                                text = "PROTECCIONES",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = NeuralEmerald
                             )
                         }
                         GuardrailRow("Filtro de contenido dañino", "Siempre activo.", "FIJO", NeuralEmerald)
-                        GuardrailRow("Confirmación Human-in-the-Loop", "Obligatoria antes de escribir.", "FIJO", NeuralEmerald)
+                        GuardrailRow("Confirmación antes de actuar", "Obligatoria antes de enviar o escribir fuera.", "FIJO", NeuralEmerald)
                         GuardrailToggleRow(
-                            title = "Escudo estricto Anti-Prompt Injection",
-                            desc = "Bloquea intentos de sobrescribir instrucciones.",
+                            title = "Escudo contra instrucciones ocultas",
+                            desc = "Bloquea textos que intentan cambiar las órdenes de Aegis.",
                             checked = strictPromptShield,
                             onCheckedChange = onToggleStrictShield,
                             testTag = "strict_shield_switch"
                         )
                         GuardrailToggleRow(
-                            title = "Enmascaramiento PII automático",
-                            desc = "Oculta emails, teléfonos, tarjetas y claves.",
+                            title = "Ocultar datos personales",
+                            desc = "Oculta correos, teléfonos, tarjetas y claves antes de guardar o enviar.",
                             checked = piiRedactionEnabled,
                             onCheckedChange = onTogglePiiRedaction,
                             testTag = "pii_redaction_switch"
                         )
                         GuardrailToggleRow(
-                            title = "Auto-guardar respuestas Online en Cerebro Offline",
-                            desc = "Sanitiza, comprime y deduplica respuestas útiles.",
+                            title = "Guardar respuestas en línea en tu Cerebro",
+                            desc = "Limpia datos personales y evita duplicados.",
                             checked = autoCacheOnline,
                             onCheckedChange = onToggleAutoCache,
                             testTag = "auto_cache_online_switch_security"
@@ -612,8 +624,8 @@ fun SecurityScreen(
                         val telemetryPrefs = remember(telemetryCtx) { PreferencesManager(telemetryCtx) }
                         val showTelemetryBar by telemetryPrefs.showTelemetryBar.collectAsStateWithLifecycle()
                         GuardrailToggleRow(
-                            title = "Mini-barra de telemetría del HUD",
-                            desc = "Muestra latencia, RAM aprox., acierto de caché y respaldo.",
+                            title = "Mini-barra de estado",
+                            desc = "Muestra tiempos de respuesta y memoria usada en el chat.",
                             checked = showTelemetryBar,
                             onCheckedChange = { enabled ->
                                 telemetryPrefs.setShowTelemetryBar(enabled)
@@ -633,11 +645,20 @@ fun SecurityScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "CAPA NATIVA PARA EXPORTAR APK",
+                            text = "FUNCIONES AÚN NO DISPONIBLES",
                             style = MaterialTheme.typography.labelMedium,
                             color = AegisCyan
                         )
-                        NativeAndroidIntegrationSpec.summaryPoints.forEach { pt ->
+                        Text(
+                            text = "Estas funciones necesitan permisos especiales de Android y todavía no están activas:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        listOf(
+                            "Leer la pantalla de otras apps.",
+                            "Tocar botones en otras apps por ti.",
+                            "Escuchar la palabra de activación en segundo plano."
+                        ).forEach { pt ->
                             Text(
                                 text = "• $pt",
                                 style = MaterialTheme.typography.bodySmall,
@@ -661,7 +682,7 @@ fun SecurityScreen(
                         ) {
                             Icon(Icons.Rounded.PrivacyTip, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(18.dp))
                             Text(
-                                text = "LABORATORIO DE GUARDRAILS",
+                                text = "PROBAR EL FILTRO DE SEGURIDAD",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = AegisCyan
                             )
@@ -694,7 +715,7 @@ fun SecurityScreen(
                         ) {
                             Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Evaluar con SafetyEngine")
+                            Text("Probar el filtro")
                         }
 
                         lastSafetyTest?.let { res ->
@@ -713,11 +734,18 @@ fun SecurityScreen(
                                     modifier = Modifier.padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    StatusPill(label = res.severity.name, accent = color)
+                                    StatusPill(
+                                        label = when (res.severity) {
+                                            SafetySeverity.SAFE -> "SEGURO"
+                                            SafetySeverity.CAUTION -> "PRECAUCIÓN"
+                                            SafetySeverity.BLOCKED -> "BLOQUEADO"
+                                        },
+                                        accent = color
+                                    )
                                     Text(res.reason, style = MaterialTheme.typography.bodySmall, color = TextPrimary)
                                     if (res.sanitizedText.isNotBlank()) {
                                         Text(
-                                            text = "Salida sanitizada: ${res.sanitizedText}",
+                                            text = "Texto limpio: ${res.sanitizedText}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = TextSecondary
                                         )
@@ -742,16 +770,16 @@ fun SecurityScreen(
                         ) {
                             Icon(Icons.Rounded.Memory, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(18.dp))
                             Text(
-                                text = "PERFIL DE HARDWARE EDGE",
+                                text = "TU TELÉFONO",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = AegisCyan
                             )
                         }
                         DiagLine("Dispositivo", diagnostics.modelName)
                         DiagLine("Sistema", diagnostics.androidVersion)
-                        DiagLine("Núcleos CPU", "${diagnostics.cpuCores} hilos")
-                        DiagLine("Memoria RAM", "${diagnostics.availableRamGb} libres / ${diagnostics.totalRamGb}")
-                        DiagLine("Motor futuro", diagnostics.edgeRuntimeTarget)
+                        DiagLine("Procesador", "${diagnostics.cpuCores} núcleos")
+                        DiagLine("Memoria", "${diagnostics.availableRamGb} libres / ${diagnostics.totalRamGb}")
+                        DiagLine("Modelo local futuro", diagnostics.edgeRuntimeTarget)
                     }
                 }
             }
@@ -764,7 +792,7 @@ fun SecurityScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "GESTIÓN DE MEMORIA LOCAL",
+                            text = "RESPALDO Y BORRADO",
                             style = MaterialTheme.typography.labelMedium,
                             color = TextSecondary
                         )
@@ -779,9 +807,9 @@ fun SecurityScreen(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.6f))
                             ) {
-                                Icon(Icons.Rounded.FileDownload, contentDescription = "Exportar respaldo JSON", tint = AegisCyan, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.FileDownload, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Exportar .json", color = AegisCyan, maxLines = 1, softWrap = false)
+                                Text("Exportar respaldo", color = AegisCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             OutlinedButton(
                                 onClick = { importJsonLauncher.launch(arrayOf("application/json", "text/*")) },
@@ -789,9 +817,9 @@ fun SecurityScreen(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 border = BorderStroke(1.dp, NeuralEmerald.copy(alpha = 0.6f))
                             ) {
-                                Icon(Icons.Rounded.FileUpload, contentDescription = "Importar respaldo JSON", tint = NeuralEmerald, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.FileUpload, contentDescription = null, tint = NeuralEmerald, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Importar .json", color = NeuralEmerald, maxLines = 1, softWrap = false)
+                                Text("Importar respaldo", color = NeuralEmerald, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             OutlinedButton(
                                 onClick = { showWipeConfirm = true },
@@ -799,9 +827,9 @@ fun SecurityScreen(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 border = BorderStroke(1.dp, ThreatCrimson.copy(alpha = 0.6f))
                             ) {
-                                Icon(Icons.Rounded.DeleteForever, contentDescription = "Reiniciar memoria", tint = ThreatCrimson, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.DeleteForever, contentDescription = null, tint = ThreatCrimson, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Reiniciar", color = ThreatCrimson, maxLines = 1, softWrap = false)
+                                Text("Borrar memoria", color = ThreatCrimson, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -826,19 +854,26 @@ fun SecurityScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(Icons.Rounded.Lock, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(18.dp))
-                                Text("Bóveda Cifrada (.aegis)", style = MaterialTheme.typography.titleMedium, color = TextPrimary, fontWeight = FontWeight.Bold)
+                                Text("Respaldo cifrado (.aegis)", style = MaterialTheme.typography.titleMedium, color = TextPrimary, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             StatusPill(
-                                label = if (hasKeystore) "KEYSTORE OK" else "AES-256-GCM",
+                                label = if (hasKeystore) "CIFRADO ACTIVO" else "CIFRADO",
                                 accent = NeuralEmerald,
                                 showDot = true
                             )
                         }
                         Text(
-                            text = "Exporta o restaura todo tu Cerebro (artículos FTS5, sinapsis, etiquetas User Twin y rango evolutivo) comprimido y cifrado con AES-256-GCM (opcionalmente protegido con contraseña portátil PBKDF2).",
+                            text = "Guarda o restaura todo tu Cerebro en un archivo cifrado. Puedes ponerle una contraseña para abrirlo en otro teléfono.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
+                        if (isVaultBusy) {
+                            Text(
+                                text = "Trabajando en el respaldo… no cierres la app.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = GuardAmber
+                            )
+                        }
                         FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -851,9 +886,9 @@ fun SecurityScreen(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.7f))
                             ) {
-                                Icon(Icons.Rounded.FileDownload, contentDescription = "Exportar Cerebro (.aegis)", tint = AegisCyan, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.FileDownload, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Exportar Cerebro (.aegis)", color = AegisCyan, maxLines = 1, softWrap = false)
+                                Text("Exportar Cerebro", color = AegisCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             OutlinedButton(
                                 onClick = { importVaultLauncher.launch(arrayOf("*/*")) },
@@ -862,9 +897,9 @@ fun SecurityScreen(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 border = BorderStroke(1.dp, NeuralEmerald.copy(alpha = 0.7f))
                             ) {
-                                Icon(Icons.Rounded.FileUpload, contentDescription = "Importar Cerebro (.aegis)", tint = NeuralEmerald, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.FileUpload, contentDescription = null, tint = NeuralEmerald, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Importar Cerebro (.aegis)", color = NeuralEmerald, maxLines = 1, softWrap = false)
+                                Text("Importar Cerebro", color = NeuralEmerald, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -888,12 +923,14 @@ fun SecurityScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, tint = NeuralEmerald, modifier = Modifier.size(18.dp))
-                                Text("Perfil de Voz Local (TTS)", style = MaterialTheme.typography.titleMedium, color = TextPrimary, fontWeight = FontWeight.Bold)
+                                Text("Voz de Aegis", style = MaterialTheme.typography.titleMedium, color = TextPrimary, fontWeight = FontWeight.Bold)
                             }
                             Switch(
                                 checked = ttsEnabled,
                                 onCheckedChange = { ttsPrefs.setTtsEnabled(it) },
-                                modifier = Modifier.testTag("tts_enabled_switch"),
+                                modifier = Modifier
+                                    .semantics { contentDescription = "Voz de Aegis" }
+                                    .testTag("tts_enabled_switch"),
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = VoidBlack,
                                     checkedTrackColor = NeuralEmerald
@@ -901,7 +938,7 @@ fun SecurityScreen(
                             )
                         }
                         Text(
-                            text = "Usa el motor local Android TTS con corte instantáneo (barge-in) al tocar el orbe o el micrófono mientras habla.",
+                            text = "La voz sale de tu teléfono. Si tocas el orbe o el micrófono mientras habla, se calla al instante.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -915,7 +952,7 @@ fun SecurityScreen(
                             onValueChange = { ttsPrefs.setTtsSpeechRate(it) },
                             valueRange = 0.6f..1.8f,
                             enabled = ttsEnabled,
-                            modifier = Modifier.testTag("tts_rate_slider"),
+                            modifier = Modifier.semantics { contentDescription = "Velocidad de la voz" }.testTag("tts_rate_slider"),
                             colors = SliderDefaults.colors(thumbColor = AegisCyan, activeTrackColor = AegisCyan)
                         )
                         Text(
@@ -928,7 +965,7 @@ fun SecurityScreen(
                             onValueChange = { ttsPrefs.setTtsPitch(it) },
                             valueRange = 0.6f..1.6f,
                             enabled = ttsEnabled,
-                            modifier = Modifier.testTag("tts_pitch_slider"),
+                            modifier = Modifier.semantics { contentDescription = "Tono de la voz" }.testTag("tts_pitch_slider"),
                             colors = SliderDefaults.colors(thumbColor = NeuralEmerald, activeTrackColor = NeuralEmerald)
                         )
                     }
@@ -968,7 +1005,7 @@ fun SecurityScreen(
                         )
                         if (thermalStatus.shouldThrottleBackground) {
                             Text(
-                                text = "Protección activa: auto-aprendizaje pospuesto y animaciones HUD reducidas.",
+                                text = "Protección activa: aprendizaje en segundo plano pospuesto y animaciones reducidas.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = GuardAmber
                             )
@@ -992,12 +1029,12 @@ fun SecurityScreen(
                     ) {
                         JarvisCoreOrb(size = 92.dp, state = OrbState.IDLE)
                         Text(
-                            text = "Aegis Core · HUD Turquesa",
+                            text = "Aegis Core · Turquesa",
                             style = MaterialTheme.typography.titleLarge,
                             color = TextPrimary
                         )
                         Text(
-                            text = "Núcleo holográfico con anillos contrarrotativos y marcas de telemetría en modo oscuro AMOLED.",
+                            text = "El orbe turquesa de Aegis sobre fondo oscuro.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -1008,7 +1045,7 @@ fun SecurityScreen(
                             ColorSwatch("Fondo", "#03090C", VoidBlack, Modifier.weight(1f))
                             ColorSwatch("Turquesa", "#00F5D4", AegisCyan, Modifier.weight(1f))
                             ColorSwatch("Cian", "#00D4C8", NeuralEmerald, Modifier.weight(1f))
-                            ColorSwatch("Teal", "#008B8B", DeepTeal, Modifier.weight(1f))
+                            ColorSwatch("Verde azulado", "#008B8B", DeepTeal, Modifier.weight(1f))
                         }
                     }
                 }
@@ -1020,10 +1057,10 @@ fun SecurityScreen(
         AlertDialog(
             onDismissRequest = { showWipeConfirm = false },
             containerColor = ObsidianSurface,
-            title = { Text("¿Reiniciar memoria local?", color = TextPrimary) },
+            title = { Text("¿Borrar la memoria local?", color = TextPrimary) },
             text = {
                 Text(
-                    "Se eliminarán el historial del chat, registros de auditoría y fichas aprendidas, restaurando las ${SeedKnowledge.articles.size} fichas semilla.",
+                    "Se borrarán el historial del chat, el registro de actividad y las fichas aprendidas. Solo quedarán las ${SeedKnowledge.articles.size} fichas precargadas. No se puede deshacer.",
                     color = TextSecondary
                 )
             },
@@ -1035,7 +1072,7 @@ fun SecurityScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ThreatCrimson, contentColor = VoidBlack)
                 ) {
-                    Text("Reiniciar")
+                    Text("Sí, borrar")
                 }
             },
             dismissButton = {
@@ -1051,11 +1088,11 @@ fun SecurityScreen(
         AlertDialog(
             onDismissRequest = { pendingVaultExportUri = null },
             containerColor = ObsidianSurface,
-            title = { Text("Cifrar respaldo .aegis", color = TextPrimary) },
+            title = { Text("Exportar respaldo cifrado", color = TextPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Introduce una contraseña opcional para hacerlo portátil entre dispositivos (PBKDF2 + AES-256-GCM). Si la dejas vacía, se cifra con la llave local de Android Keystore.",
+                        "Pon una contraseña si quieres abrir este respaldo en otro teléfono. Si la dejas vacía, solo se podrá abrir en este teléfono. No la olvides: sin ella no hay forma de recuperarlo.",
                         color = TextSecondary,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -1086,9 +1123,9 @@ fun SecurityScreen(
                             val res = vaultManager.exportBrainToUri(targetUri, pwd)
                             isVaultBusy = false
                             res.onSuccess { sum ->
-                                onNotify("Cerebro exportado: ${sum.articleCount} fichas, ${sum.synapseCount} sinapsis (${sum.byteSize / 1024} KB).")
-                            }.onFailure { err ->
-                                onNotify("Error al exportar bóveda: ${err.localizedMessage ?: "desconocido"}")
+                                onNotify("Respaldo guardado: ${sum.articleCount} fichas (${sum.byteSize / 1024} KB).")
+                            }.onFailure {
+                                onNotify("No se pudo exportar el respaldo. Prueba con otra carpeta.")
                             }
                         }
                     },
@@ -1110,11 +1147,11 @@ fun SecurityScreen(
         AlertDialog(
             onDismissRequest = { pendingVaultImportUri = null },
             containerColor = ObsidianSurface,
-            title = { Text("Importar respaldo .aegis", color = TextPrimary) },
+            title = { Text("Importar respaldo cifrado", color = TextPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Si el archivo fue protegido con contraseña, introdúcela aquí. Déjala vacía si se exportó con la llave local del dispositivo.",
+                        "Si pusiste contraseña al exportarlo, escríbela aquí. Si lo exportaste sin contraseña en este teléfono, déjala vacía.",
                         color = TextSecondary,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -1145,9 +1182,9 @@ fun SecurityScreen(
                             val res = vaultManager.importBrainFromUri(targetUri, pwd)
                             isVaultBusy = false
                             res.onSuccess { sum ->
-                                onNotify("Cerebro restaurado: ${sum.articlesRestored} fichas, ${sum.synapsesRestored} sinapsis.")
-                            }.onFailure { err ->
-                                onNotify("Error al importar bóveda: ${err.localizedMessage ?: "clave o archivo inválido"}")
+                                onNotify("Cerebro restaurado: ${sum.articlesRestored} fichas.")
+                            }.onFailure {
+                                onNotify("No se pudo importar: revisa la contraseña y que el archivo sea un respaldo .aegis.")
                             }
                         }
                     },
@@ -1193,7 +1230,7 @@ private fun DevicePermRow(
             ) {
                 Icon(
                     imageVector = icon,
-                    contentDescription = title,
+                    contentDescription = null,
                     tint = if (checked) AegisCyan else TextSecondary,
                     modifier = Modifier.size(18.dp)
                 )
@@ -1206,7 +1243,9 @@ private fun DevicePermRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            modifier = Modifier.testTag(testTag),
+            modifier = Modifier
+                .semantics { contentDescription = title }
+                .testTag(testTag),
             colors = SwitchDefaults.colors(
                 checkedThumbColor = VoidBlack,
                 checkedTrackColor = AegisCyan,
@@ -1259,7 +1298,9 @@ private fun GuardrailToggleRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            modifier = Modifier.testTag(testTag),
+            modifier = Modifier
+                .semantics { contentDescription = title }
+                .testTag(testTag),
             colors = SwitchDefaults.colors(
                 checkedThumbColor = VoidBlack,
                 checkedTrackColor = NeuralEmerald,
@@ -1277,7 +1318,15 @@ private fun DiagLine(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(label, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-        Text(value, style = MaterialTheme.typography.labelMedium, color = TextPrimary, fontWeight = FontWeight.Medium)
+        Text(
+            value,
+            style = MaterialTheme.typography.labelMedium,
+            color = TextPrimary,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
     }
 }
 
@@ -1296,7 +1345,7 @@ private fun ColorSwatch(name: String, hex: String, color: Color, modifier: Modif
             color = color,
             border = BorderStroke(1.dp, StructuralBorder)
         ) {}
-        Text(name, style = MaterialTheme.typography.labelSmall, color = TextPrimary, maxLines = 1)
-        Text(hex, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1)
+        Text(name, style = MaterialTheme.typography.labelSmall, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(hex, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

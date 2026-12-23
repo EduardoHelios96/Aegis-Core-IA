@@ -32,7 +32,18 @@ class AegisVoiceSynthesizer(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var tts: TextToSpeech? = null
+
+    @Volatile
     private var isReady = false
+
+    // Utterances en curso: con QUEUE_ADD, el onDone de la primera no debe
+    // apagar isSpeaking mientras la segunda sigue sonando.
+    private val activeUtterances = mutableSetOf<String>()
+
+    // Texto pedido antes de que TTS termine de inicializar: se dice al estar listo
+    // en vez de perderse en silencio.
+    @Volatile
+    private var pendingSpeech: String? = null
     private var pulseJob: Job? = null
 
     private var speechRate: Float = initialRate.coerceIn(0.6f, 1.8f)
@@ -58,27 +69,24 @@ class AegisVoiceSynthesizer(
                     instance.setPitch(pitch)
                     instance.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
+                            utteranceId?.let { synchronized(activeUtterances) { activeUtterances.add(it) } }
                             _isSpeaking.value = true
                             startAmplitudePulse()
                         }
 
-                        override fun onDone(utteranceId: String?) {
-                            stopAmplitudePulse()
-                            _isSpeaking.value = false
-                        }
+                        override fun onDone(utteranceId: String?) = onUtteranceFinished(utteranceId)
 
                         @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            stopAmplitudePulse()
-                            _isSpeaking.value = false
-                        }
+                        override fun onError(utteranceId: String?) = onUtteranceFinished(utteranceId)
 
-                        override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                            stopAmplitudePulse()
-                            _isSpeaking.value = false
-                        }
+                        override fun onStop(utteranceId: String?, interrupted: Boolean) =
+                            onUtteranceFinished(utteranceId)
                     })
                     isReady = true
+                    pendingSpeech?.let { queued ->
+                        pendingSpeech = null
+                        speak(queued)
+                    }
                 }
             }
         }
@@ -93,11 +101,25 @@ class AegisVoiceSynthesizer(
         }
     }
 
+    private fun onUtteranceFinished(utteranceId: String?) {
+        val remaining = synchronized(activeUtterances) {
+            utteranceId?.let { activeUtterances.remove(it) }
+            activeUtterances.size
+        }
+        if (remaining == 0) {
+            stopAmplitudePulse()
+            _isSpeaking.value = false
+        }
+    }
+
     fun speak(rawText: String, flush: Boolean = true) {
         val clean = sanitizeForSpeech(rawText)
         if (clean.isBlank()) return
         val instance = tts ?: return
-        if (!isReady) return
+        if (!isReady) {
+            pendingSpeech = clean
+            return
+        }
         val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         val utteranceId = "aegis_${UUID.randomUUID()}"
         runCatching {
@@ -114,6 +136,8 @@ class AegisVoiceSynthesizer(
      * cuando el usuario toca el orbe o activa el micrófono.
      */
     fun bargeInStop() {
+        pendingSpeech = null
+        synchronized(activeUtterances) { activeUtterances.clear() }
         stopAmplitudePulse()
         _isSpeaking.value = false
         runCatching { tts?.stop() }
@@ -135,7 +159,7 @@ class AegisVoiceSynthesizer(
                 val wave = 0.42f + (sin(tick * 2.1f) * 0.25f) + (sin(tick * 4.7f) * 0.18f)
                 _speechAmplitude.value = wave.coerceIn(0.18f, 0.95f)
                 tick += 0.35f
-                delay(60L)
+                delay(100L)
             }
             _speechAmplitude.value = 0f
         }
@@ -150,6 +174,8 @@ class AegisVoiceSynthesizer(
     companion object {
         fun sanitizeForSpeech(text: String): String {
             return text
+                .replace(Regex("\\[([^\\]]+)\\]\\([^)]*\\)"), "$1")
+                .replace(Regex("(?m)^#{1,6}\\s+"), "")
                 .replace("**", "")
                 .replace("__", "")
                 .replace("`", "")

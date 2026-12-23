@@ -13,6 +13,7 @@ import com.example.domain.security.CryptoAuditChain
 import com.example.domain.security.CryptoChainVerification
 import com.example.domain.security.SafetyEngine
 import com.example.service.WhatsAppNotificationListener
+import kotlinx.coroutines.CancellationException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -167,7 +168,7 @@ class ConnectorsManager(
                 type = type,
                 operation = AuditOperation.READ,
                 reason = "Conector desconectado",
-                detail = "Consulta de lectura rechazada: '${query.take(60)}'."
+                detail = "Consulta de lectura rechazada (conector desconectado)."
             )
         }
         if (!mode.allowsRead()) {
@@ -281,7 +282,7 @@ class ConnectorsManager(
                 type = type,
                 operation = AuditOperation.WRITE,
                 reason = "Conector desconectado",
-                detail = "Escritura hacia '$target' bloqueada."
+                detail = "Escritura bloqueada (conector desconectado)."
             )
         }
 
@@ -301,7 +302,7 @@ class ConnectorsManager(
                 operation = AuditOperation.WRITE,
                 decision = AuditDecision.PENDING_HITL,
                 reason = "Aprobación Human-in-the-Loop obligatoria",
-                detail = "Acción retenida antes de ejecutarse hacia '$target'."
+                detail = "Acción retenida antes de ejecutarse (destino omitido en auditoría)."
             )
             return ConnectorExecutionResult(
                 allowed = false,
@@ -336,7 +337,7 @@ class ConnectorsManager(
             operation = AuditOperation.WRITE,
             decision = AuditDecision.BLOCKED,
             reason = "Sin conexión real: escritura no ejecutada",
-            detail = "Destino: '$target' · Aprobado por HITL pero sin cuenta real vinculada; no se envió ni se guardó nada."
+            detail = "Aprobado por HITL pero sin cuenta real vinculada; no se envió ni se guardó nada."
         )
         return ConnectorExecutionResult(
             allowed = false,
@@ -368,25 +369,34 @@ class ConnectorsManager(
         detail: String
     ) {
         val now = System.currentTimeMillis()
+        // La auditoría es persistente y visible: nunca debe guardar secretos
+        // ni PII que un llamador haya metido en reason/detail.
+        val safeReason = safetyEngine.maskSensitiveData(reason).first.take(160)
+        val safeDetail = safetyEngine.maskSensitiveData(detail).first.take(280)
+        val safeService = service.take(80)
         auditLogDao.insert(
             AuditLogEntity(
                 timestampMs = now,
-                service = service,
+                service = safeService,
                 operation = operation.name,
                 decision = decision.name,
-                reason = reason,
-                detail = detail
+                reason = safeReason,
+                detail = safeDetail
             )
         )
-        runCatching {
+        try {
             cryptoAuditChain?.append(
                 timestampMs = now,
-                service = service,
+                service = safeService,
                 operation = operation.name,
                 decision = decision.name,
-                reason = reason,
-                detail = detail
+                reason = safeReason,
+                detail = safeDetail
             )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // La cadena cripto es un espejo: si falla, el log principal ya quedó.
         }
     }
 

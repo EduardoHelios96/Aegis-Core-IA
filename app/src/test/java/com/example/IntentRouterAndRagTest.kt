@@ -761,6 +761,14 @@ class IntentRouterAndRagTest {
         assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("mejórate").type)
         assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("evolusiona").type)
         assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("busca lo que necesites para aprender").type)
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("aprende todo lo que creas que necesites").type)
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("revísate y mejora").type)
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("revisate y mejorate").type)
+        assertEquals(IntentType.AUTONOMOUS_EVOLVE, IntentRouter.route("busca tus carencias y errores").type)
+        // Negación y pregunta no disparan el comando
+        assertTrue(IntentRouter.route("no evoluciones").type != IntentType.AUTONOMOUS_EVOLVE)
+        assertTrue(IntentRouter.route("no quiero que evoluciones").type != IntentType.AUTONOMOUS_EVOLVE)
+        assertTrue(IntentRouter.route("¿puedes evolucionar?").type != IntentType.AUTONOMOUS_EVOLVE)
 
         // Specific learn requests MUST stay LEARN_KNOWLEDGE
         assertEquals(IntentType.LEARN_KNOWLEDGE, IntentRouter.route("aprende sobre física cuántica").type)

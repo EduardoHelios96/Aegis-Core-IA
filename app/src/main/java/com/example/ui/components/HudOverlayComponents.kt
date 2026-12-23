@@ -10,6 +10,12 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,11 +23,9 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -104,7 +108,11 @@ fun HudToastPill(
                     spotColor = AegisCyan.copy(alpha = 0.35f)
                 )
                 .clip(RoundedCornerShape(50))
-                .clickable(onClick = onDismiss)
+                .clickable(role = Role.Button, onClick = onDismiss)
+                .semantics(mergeDescendants = true) {
+                    liveRegion = LiveRegionMode.Polite
+                    contentDescription = "Aviso: $text. Toca para cerrar."
+                }
                 .testTag("hud_toast_pill"),
             shape = RoundedCornerShape(50),
             color = Color.Transparent,
@@ -136,7 +144,7 @@ fun HudToastPill(
                     style = MaterialTheme.typography.labelLarge,
                     color = TextPrimary,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -179,14 +187,14 @@ fun DeltaSyncBanner(
             } else {
                 Icon(
                     imageVector = Icons.Rounded.CloudSync,
-                    contentDescription = "Cola Delta Sync",
+                    contentDescription = null,
                     tint = AegisCyan,
                     modifier = Modifier.size(18.dp)
                 )
             }
             Text(
                 text = if (isSyncing) {
-                    "Procesando cola diferencial..."
+                    "Sincronizando tareas pendientes…"
                 } else {
                     val word = if (pendingCount == 1) "tarea pendiente" else "tareas pendientes"
                     "Tienes $pendingCount $word"
@@ -264,7 +272,10 @@ fun RagCitationTelemetryBar(
                 .fillMaxWidth()
                 .minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(10.dp))
-                .clickable { expanded = !expanded }
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .semantics {
+                    stateDescription = if (expanded) "Fuente visible" else "Fuente oculta"
+                }
                 .testTag("rag_telemetry_bar"),
             shape = RoundedCornerShape(10.dp),
             color = GraphiteElevated.copy(alpha = 0.72f),
@@ -279,7 +290,7 @@ fun RagCitationTelemetryBar(
             ) {
                 Icon(
                     imageVector = if (isOnline) Icons.Rounded.AutoAwesome else Icons.Rounded.Speed,
-                    contentDescription = "Telemetría RAG",
+                    contentDescription = null,
                     tint = accent,
                     modifier = Modifier.size(13.dp)
                 )
@@ -289,7 +300,7 @@ fun RagCitationTelemetryBar(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = "${telemetry.confidencePercent}%",
+                        text = "Confianza ${telemetry.confidencePercent}%",
                         style = MaterialTheme.typography.labelSmall,
                         color = accent,
                         fontWeight = FontWeight.Bold
@@ -302,13 +313,17 @@ fun RagCitationTelemetryBar(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "· ${telemetry.engineTag}",
+                        text = "· " + when {
+                            telemetry.engineTag.contains("GEMINI", ignoreCase = true) -> "Gemini"
+                            telemetry.engineTag.contains("ONLINE", ignoreCase = true) -> "En línea"
+                            else -> "En tu teléfono"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary,
                         maxLines = 1
                     )
                     Text(
-                        text = "· ${telemetry.latencyMs} ms",
+                        text = "· tardó ${telemetry.latencyMs} ms",
                         style = MaterialTheme.typography.labelSmall,
                         color = AegisCyan,
                         maxLines = 1
@@ -316,7 +331,7 @@ fun RagCitationTelemetryBar(
                 }
                 Icon(
                     imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "Ocultar cita" else "Ver fragmento citado",
+                    contentDescription = null,
                     tint = TextSecondary,
                     modifier = Modifier.size(16.dp)
                 )
@@ -349,7 +364,7 @@ fun RagCitationTelemetryBar(
                             modifier = Modifier.size(13.dp)
                         )
                         Text(
-                            text = "FUENTE CITADA · $dateLabel",
+                            text = "FUENTE · $dateLabel",
                             style = MaterialTheme.typography.labelSmall,
                             color = accent,
                             fontWeight = FontWeight.Bold
@@ -363,7 +378,7 @@ fun RagCitationTelemetryBar(
                         )
                     } else {
                         Text(
-                            text = "Respuesta sintetizada en vivo sin fragmento estático previo.",
+                            text = "Respuesta creada al momento, sin una ficha previa que citar.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -440,7 +455,7 @@ fun PhoneActionConfirmationCard(
 
             if (action.resolved) {
                 Text(
-                    text = if (action.approved) "Confirmado y abierto en la app del sistema." else "Cancelado por el usuario.",
+                    text = if (action.approved) "Confirmado. Si se abrió otra app, termina allí." else "Cancelado. No se hizo nada.",
                     style = MaterialTheme.typography.labelMedium,
                     color = accent,
                     fontWeight = FontWeight.Bold
@@ -461,7 +476,7 @@ fun PhoneActionConfirmationCard(
                         ),
                         shape = RoundedCornerShape(10.dp)
                     ) {
-                        Text("Confirmar", fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text("Sí, continuar", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = onCancel,

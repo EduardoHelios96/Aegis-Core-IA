@@ -330,6 +330,23 @@ data class CustomToolDefinition(
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
+/**
+ * Tarjeta HITL de búsqueda online de auto-aprendizaje: muestra exactamente
+ * qué temas se buscarían (máx. 5) y en qué fuentes antes de salir a internet.
+ * Sin aprobación no hay búsqueda; caduca como el resto de tarjetas (30 min).
+ */
+data class PendingEvolutionSearch(
+    val requestId: String,
+    val topics: List<String>,
+    val reasons: List<String> = emptyList(),
+    val sourceHints: List<String> = emptyList(),
+    val summary: String,
+    val warning: String,
+    val resolved: Boolean = false,
+    val approved: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
 data class PendingCustomToolProposal(
     val proposalId: String,
     val tool: CustomToolDefinition,
@@ -360,6 +377,7 @@ data class ChatMessageUi(
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
     val pendingToolProposal: PendingCustomToolProposal? = null,
+    val pendingEvolutionSearch: PendingEvolutionSearch? = null,
     val pendingPhoneAction: PendingPhoneAction? = null,
     val ragTelemetry: RagTelemetry? = null,
     val userFeedback: Int = 0, // 0 = none, 1 = thumbs up, -1 = thumbs down

@@ -24,14 +24,15 @@ class EvolutionEngine(
     private val evolutionDao: EvolutionDao,
     private val resourceGovernor: ResourceGovernor
 ) {
-    private val mutex = Mutex()
+    // Compartido entre instancias (worker crea su propio repositorio):
+    // sin esto dos recordEvent concurrentes perdían actualizaciones.
 
     val stateFlow: Flow<EvolutionStateUi> = evolutionDao.observeState().map { entity ->
         entity?.toUi() ?: EvolutionStateUi()
     }
 
     suspend fun ensureInitialized() = withContext(resourceGovernor.ioDispatcher()) {
-        mutex.withLock {
+        MUTEX.withLock {
             if (evolutionDao.getStateOnce() == null) {
                 evolutionDao.upsert(EvolutionStateEntity())
             }
@@ -49,12 +50,13 @@ class EvolutionEngine(
         event: XpEvent,
         customDetail: String = ""
     ): LevelUpEvent? = withContext(resourceGovernor.ioDispatcher()) {
-        mutex.withLock {
+        MUTEX.withLock {
             val now = System.currentTimeMillis()
             val current = evolutionDao.getStateOnce() ?: EvolutionStateEntity(updatedAtMs = now)
             val prevLevel = current.level.coerceAtLeast(1)
             val prevRank = EvolutionStage.forLevel(prevLevel)
-            val nextXp = (current.xpTotal + event.xpDelta).coerceAtLeast(0)
+            val nextXp = (current.xpTotal.toLong() + event.xpDelta)
+                .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
             val nextLevel = EvolutionStage.levelForXp(nextXp)
             val nextRank = EvolutionStage.forLevel(nextLevel)
             val nextLabel = EvolutionStage.formatLabel(nextLevel)
@@ -147,7 +149,7 @@ class EvolutionEngine(
     }
 
     suspend fun importJson(obj: JSONObject) = withContext(resourceGovernor.ioDispatcher()) {
-        mutex.withLock {
+        MUTEX.withLock {
             val current = evolutionDao.getStateOnce() ?: EvolutionStateEntity()
             val incomingXp = obj.optInt("xpTotal", 0).coerceAtLeast(0)
             // Non-destructive: keep the higher XP milestone so restoring never downgrades progress
@@ -155,16 +157,17 @@ class EvolutionEngine(
             val level = EvolutionStage.levelForXp(mergedXp)
             val label = EvolutionStage.formatLabel(level)
             val incomingLogArr = obj.optJSONArray("evolutionLog") ?: JSONArray()
-            val incomingLog = (0 until incomingLogArr.length()).mapNotNull { i ->
-                val e = incomingLogArr.optJSONObject(i) ?: return@mapNotNull null
-                EvolutionLogEntry(
-                    timestampMs = e.optLong("ts", 0L),
-                    eventLabel = e.optString("ev").ifBlank { return@mapNotNull null },
-                    xpDelta = e.optInt("xp", 0),
-                    newLevel = e.optInt("lv", 1),
-                    stageName = e.optString("st", EvolutionStage.formatLabel(1))
-                )
-            }
+            val incomingLog = (0 until minOf(incomingLogArr.length(), MAX_LOG_ENTRIES))
+                .mapNotNull { i ->
+                    val e = incomingLogArr.optJSONObject(i) ?: return@mapNotNull null
+                    EvolutionLogEntry(
+                        timestampMs = e.optLong("ts", 0L),
+                        eventLabel = e.optString("ev").take(140).ifBlank { return@mapNotNull null },
+                        xpDelta = e.optInt("xp", 0),
+                        newLevel = e.optInt("lv", 1).coerceAtLeast(1),
+                        stageName = e.optString("st", EvolutionStage.formatLabel(1)).take(80)
+                    )
+                }
             val mergedLog = (decodeLog(current.evolutionLogJson) + incomingLog)
                 .distinctBy { "${it.timestampMs}_${it.eventLabel}" }
                 .sortedByDescending { it.timestampMs }
@@ -176,13 +179,13 @@ class EvolutionEngine(
                     xpTotal = mergedXp,
                     level = level,
                     stageName = label,
-                    knowledgeCreated = maxOf(current.knowledgeCreated, obj.optInt("knowledgeCreated", 0)),
-                    knowledgeMerged = maxOf(current.knowledgeMerged, obj.optInt("knowledgeMerged", 0)),
-                    offlineHits = maxOf(current.offlineHits, obj.optInt("offlineHits", 0)),
-                    onlineAssists = maxOf(current.onlineAssists, obj.optInt("onlineAssists", 0)),
-                    positiveFeedbackCount = maxOf(current.positiveFeedbackCount, obj.optInt("positiveFeedbackCount", 0)),
-                    negativeFeedbackCount = maxOf(current.negativeFeedbackCount, obj.optInt("negativeFeedbackCount", 0)),
-                    reflectionsCompleted = maxOf(current.reflectionsCompleted, obj.optInt("reflectionsCompleted", 0)),
+                    knowledgeCreated = maxOf(current.knowledgeCreated, obj.optInt("knowledgeCreated", 0)).coerceAtLeast(0),
+                    knowledgeMerged = maxOf(current.knowledgeMerged, obj.optInt("knowledgeMerged", 0)).coerceAtLeast(0),
+                    offlineHits = maxOf(current.offlineHits, obj.optInt("offlineHits", 0)).coerceAtLeast(0),
+                    onlineAssists = maxOf(current.onlineAssists, obj.optInt("onlineAssists", 0)).coerceAtLeast(0),
+                    positiveFeedbackCount = maxOf(current.positiveFeedbackCount, obj.optInt("positiveFeedbackCount", 0)).coerceAtLeast(0),
+                    negativeFeedbackCount = maxOf(current.negativeFeedbackCount, obj.optInt("negativeFeedbackCount", 0)).coerceAtLeast(0),
+                    reflectionsCompleted = maxOf(current.reflectionsCompleted, obj.optInt("reflectionsCompleted", 0)).coerceAtLeast(0),
                     evolutionLogJson = encodeLog(mergedLog),
                     updatedAtMs = System.currentTimeMillis()
                 )
@@ -191,6 +194,7 @@ class EvolutionEngine(
     }
 
     companion object {
+        private val MUTEX = Mutex()
         private const val MAX_LOG_ENTRIES = 60
 
         fun encodeLog(entries: List<EvolutionLogEntry>): String {
@@ -212,14 +216,14 @@ class EvolutionEngine(
             if (json.isBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(json)
-                (0 until arr.length()).mapNotNull { i ->
+                (0 until minOf(arr.length(), MAX_LOG_ENTRIES)).mapNotNull { i ->
                     val o = arr.optJSONObject(i) ?: return@mapNotNull null
                     EvolutionLogEntry(
                         timestampMs = o.optLong("ts", 0L),
-                        eventLabel = o.optString("ev").ifBlank { return@mapNotNull null },
+                        eventLabel = o.optString("ev").take(140).ifBlank { return@mapNotNull null },
                         xpDelta = o.optInt("xp", 0),
-                        newLevel = o.optInt("lv", 1),
-                        stageName = o.optString("st", EvolutionStage.formatLabel(1))
+                        newLevel = o.optInt("lv", 1).coerceAtLeast(1),
+                        stageName = o.optString("st", EvolutionStage.formatLabel(1)).take(80)
                     )
                 }
             }.getOrDefault(emptyList())

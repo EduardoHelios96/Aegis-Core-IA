@@ -31,6 +31,11 @@ class LocalToolsCoordinator(
     private val prefs: PreferencesManager,
     private val customToolsCountProvider: suspend () -> Int = { 0 }
 ) {
+    // Confirmación en dos pasos para borrar: primer «borra nota N» muestra el texto
+    // y pide repetir el comando; solo el segundo, idéntico y antes de caducar, borra.
+    @Volatile private var pendingDeleteId: Long = -1L
+    @Volatile private var pendingDeleteIndex: Int = -1
+    @Volatile private var pendingDeleteExpiresMs: Long = 0L
     suspend fun buildCapabilitiesSnapshot(): CapabilitiesCardSummary {
         val articles = knowledgeDao.getAllArticlesOnce()
         val notes = localNoteDao.getAllOnce()
@@ -172,7 +177,7 @@ class LocalToolsCoordinator(
     }
 
     private suspend fun addNoteOrTask(rawContent: String, isTask: Boolean): AgentResponseEnvelope {
-        val clean = rawContent.trim()
+        val clean = rawContent.trim().take(4_000)
         if (clean.isBlank()) {
             return AgentResponseEnvelope(
                 content = "Dime el texto que deseas guardar. Ejemplo: **guarda una nota: revisar permisos**.",
@@ -227,6 +232,26 @@ class LocalToolsCoordinator(
             )
         }
         val target = all[indexOneBased - 1]
+        val nowMs = System.currentTimeMillis()
+        val confirmed = pendingDeleteId == target.id &&
+            pendingDeleteIndex == indexOneBased &&
+            nowMs <= pendingDeleteExpiresMs
+        if (!confirmed) {
+            pendingDeleteId = target.id
+            pendingDeleteIndex = indexOneBased
+            pendingDeleteExpiresMs = nowMs + 120_000L
+            return AgentResponseEnvelope(
+                content = "¿Seguro que quieres borrar la #$indexOneBased: «${target.content}»? " +
+                    "Repite **borra nota $indexOneBased** en los próximos 2 minutos para confirmar; " +
+                    "si no, no borro nada.",
+                engineBadge = "Confirmación requerida",
+                utilityCard = buildNotesCard(all, highlightTitle = "Mis Notas y Tareas (${all.size})"),
+                compactSocial = true
+            )
+        }
+        pendingDeleteId = -1L
+        pendingDeleteIndex = -1
+        pendingDeleteExpiresMs = 0L
         localNoteDao.deleteById(target.id)
         connectorsManager.logAudit(
             service = "Notas Offline",
@@ -266,7 +291,7 @@ class LocalToolsCoordinator(
     }
 
     private fun buildNotesCard(items: List<LocalNoteEntity>, highlightTitle: String): LocalUtilityCardSummary {
-        val bullets = items.mapIndexed { idx, n ->
+        val bullets = items.take(50).mapIndexed { idx, n ->
             val marker = when {
                 n.isTask && n.isDone -> "[✓]"
                 n.isTask -> "[ ]"
@@ -281,7 +306,7 @@ class LocalToolsCoordinator(
             title = highlightTitle,
             primaryValue = if (items.isEmpty()) "0 elementos" else "${items.size} guardado(s)",
             subtitle = if (taskCount > 0) "$doneCount/$taskCount tareas completadas" else "Persistidas en SQLite/Room local",
-            bullets = bullets,
+            bullets = if (items.size > 50) bullets + "… y ${items.size - 50} más (ábrelo en Notas)" else bullets,
             disclaimer = if (items.isNotEmpty()) "Comandos: «borra nota 1» · «completa tarea 1» · «añade tarea: ...»" else ""
         )
     }
@@ -374,9 +399,13 @@ class LocalToolsCoordinator(
             val currentCfg = connectorsManager.getConfig(conn)
             val currentMode = PermissionMode.fromString(currentCfg.permissionMode)
 
-            // Narrowing or keeping non-write -> safe to apply immediately!
-            val escalatesToWrite = newMode.allowsWrite() && (!currentMode.allowsWrite() || !currentCfg.isConnected)
-            if (!escalatesToWrite) {
+            // Solo se aplica al instante lo que restringe o no amplía nada.
+            // Ampliar a lectura (o conectar) también exige confirmación explícita.
+            val widens = newMode != PermissionMode.NONE &&
+                (!currentCfg.isConnected ||
+                    (newMode.allowsRead() && !currentMode.allowsRead()) ||
+                    (newMode.allowsWrite() && !currentMode.allowsWrite()))
+            if (!widens) {
                 connectorsManager.setPermissionMode(conn, newMode)
                 if (newMode == PermissionMode.NONE) {
                     connectorsManager.setConnected(conn, false)
@@ -394,7 +423,7 @@ class LocalToolsCoordinator(
                 )
             }
 
-            // Escalating to WRITE / READ_WRITE -> MANDATORY explicit user confirmation!
+            // Widening (read or write) -> MANDATORY explicit user confirmation!
             connectorsManager.logAudit(
                 service = conn.displayName,
                 operation = AuditOperation.SECURITY,
@@ -412,7 +441,7 @@ class LocalToolsCoordinator(
                     connectorType = conn,
                     requestedConnectorMode = newMode,
                     summary = "Cambiar ${conn.displayName} a ${newMode.displayName}",
-                    warning = "Esto autoriza preparar acciones de escritura (siempre bajo confirmación HITL)."
+                    warning = "Esto amplía el acceso de ${conn.displayName} a ${newMode.displayName} (las acciones de escritura seguirán pidiendo confirmación)."
                 ),
                 isSecurityBlocked = false
             )

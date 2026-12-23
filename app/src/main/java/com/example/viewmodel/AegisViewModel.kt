@@ -659,6 +659,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun resolveEvolutionSearch(message: ChatMessageUi, approve: Boolean) {
+        viewModelScope.launch {
+            val res = repo.resolveEvolutionSearch(message, approve)
+            res.onSuccess { msg ->
+                _statusToast.value = msg
+            }.onFailure { err ->
+                _statusToast.value = err.localizedMessage ?: "No se pudo resolver la búsqueda."
+            }
+            repo.backgroundLearningPrefs.refresh()
+        }
+    }
+
     fun deleteCustomTool(id: String) {
         viewModelScope.launch {
             repo.deleteCustomTool(id)
@@ -1107,6 +1119,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setSelfLearningEnabled(enabled: Boolean) {
+        repo.backgroundLearningPrefs.setSelfLearningEnabled(enabled)
+        repo.syncBackgroundEvolutionSchedule()
+        _statusToast.value = if (enabled) {
+            "Auto-aprendizaje activado. Online solo buscaré con tu permiso o si activas el segundo plano."
+        } else {
+            "Auto-aprendizaje apagado: no aprendo ni busco fuera."
+        }
+    }
+
     fun setBackgroundOnlyOnWifi(onlyWifi: Boolean) {
         repo.backgroundLearningPrefs.setOnlyOnWifi(onlyWifi)
         repo.syncBackgroundEvolutionSchedule()
@@ -1142,6 +1164,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerAutonomousEvolutionNow() {
         if (_isForegroundEvolving.value) return
+        if (!backgroundLearningConfig.value.selfLearningEnabled) {
+            _statusToast.value = "Auto-aprendizaje apagado: enciéndelo para aprender."
+            return
+        }
         if (airGappedMode.value) {
             _statusToast.value = "Bloqueado por modo Air-Gapped."
             return

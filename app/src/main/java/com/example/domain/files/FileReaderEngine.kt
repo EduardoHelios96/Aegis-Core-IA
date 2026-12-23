@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.data.model.AttachedFileSummary
 import com.example.domain.security.SafetyEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -29,15 +30,16 @@ import java.util.zip.ZipInputStream
  * Every extracted text payload passes through SafetyEngine to catch hidden prompt injections.
  */
 class FileReaderEngine(
-    private val context: Context,
+    context: Context,
     private val safetyEngine: SafetyEngine
 ) {
+    private val context: Context = context.applicationContext
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
-            .followSslRedirects(true)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -70,6 +72,14 @@ class FileReaderEngine(
                         }
                         val body = response.body ?: throw IllegalStateException("La URL devolvió un cuerpo vacío.")
                         val contentType = body.contentType()?.toString().orEmpty().lowercase()
+                        if (contentType.isNotBlank() &&
+                            !contentType.startsWith("text/") &&
+                            !contentType.contains("json") &&
+                            !contentType.contains("xml") &&
+                            !contentType.contains("javascript")
+                        ) {
+                            throw IllegalStateException("Esa URL no devuelve texto legible ($contentType).")
+                        }
                         val bytes = body.byteStream().use { stream ->
                             readBytesCapped(stream, maxBytes = 1024 * 1024)
                         }
@@ -92,8 +102,11 @@ class FileReaderEngine(
                 if (!safety.isAllowed) {
                     throw IllegalStateException("Contenido externo bloqueado por SafetyEngine: ${safety.reason}")
                 }
-                safety.sanitizedText.ifBlank { extracted.take(6000) }
-            }
+                // Fail-closed: si el saneado queda vacío no se devuelve el texto crudo.
+                safety.sanitizedText.ifBlank {
+                    throw IllegalStateException("El contenido de la URL quedó bloqueado por seguridad.")
+                }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
     private suspend fun <T> executeWithExponentialBackoff(
@@ -107,6 +120,8 @@ class FileReaderEngine(
         for (attempt in 0..maxRetries) {
             try {
                 return block()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 lastError = e
                 val isTransient = e is SocketTimeoutException ||
@@ -133,8 +148,11 @@ class FileReaderEngine(
                 val ext = fileName.substringAfterLast('.', "").lowercase()
                 val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
 
+                if (reportedSize > 8L * 1024 * 1024) {
+                    throw IllegalStateException("El archivo es demasiado grande para leerlo aquí (máximo 8 MB).")
+                }
                 val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    readBytesCapped(stream, maxBytes = 8 * 1024 * 1024)
+                    readBytesCapped(stream, maxBytes = 8 * 1024 * 1024, failIfTruncated = true)
                 } ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado.")
 
                 val actualSize = if (reportedSize > 0L) reportedSize else bytes.size.toLong()
@@ -184,7 +202,11 @@ class FileReaderEngine(
                     mime.startsWith("image/") || ext in listOf("png", "jpg", "jpeg", "webp") -> {
                         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                        val dims = "${opts.outWidth}×${opts.outHeight} px"
+                        val dims = if (opts.outWidth > 0 && opts.outHeight > 0) {
+                            "${opts.outWidth}×${opts.outHeight} px"
+                        } else {
+                            "dimensiones no legibles"
+                        }
                         val text = "Imagen offline analizada localmente ($dims, formato ${ext.uppercase().ifBlank { "IMG" }}). " +
                             "Lista para vista previa y análisis multimodal si activas el modo Online o adjuntas una descripción."
                         text to "Imagen · $dims"
@@ -207,8 +229,13 @@ class FileReaderEngine(
                     strictShield = strictShield,
                     redactPii = true
                 )
-                val safeText = if (safety.sanitizedText.isNotBlank()) safety.sanitizedText else rawText.take(4000)
-                val summary = buildCompactSummary(safeText, fileName, details)
+                // Fail-closed: bloqueado = sin texto extraído (antes se devolvía el crudo).
+                val safeText = if (safety.isAllowed) safety.sanitizedText else ""
+                val summary = if (safety.isAllowed) {
+                    buildCompactSummary(safeText, fileName, details)
+                } else {
+                    "Contenido bloqueado por seguridad: ${safety.reason.ifBlank { "posible inyección de instrucciones en el archivo" }}."
+                }
 
                 AttachedFileSummary(
                     fileName = fileName,
@@ -216,10 +243,14 @@ class FileReaderEngine(
                     sizeBytes = actualSize,
                     summary = summary,
                     extractedText = safeText.take(4500),
-                    statusLabel = if (safety.promptInjectionDetected) "SANITIZADO OFFLINE" else "LEÍDO OFFLINE",
+                    statusLabel = when {
+                        !safety.isAllowed -> "BLOQUEADO POR SEGURIDAD"
+                        safety.promptInjectionDetected -> "SANITIZADO OFFLINE"
+                        else -> "LEÍDO OFFLINE"
+                    },
                     detailsLine = details,
                     piiRedactedCount = safety.piiCount,
-                    injectionBlocked = safety.promptInjectionDetected
+                    injectionBlocked = safety.promptInjectionDetected || !safety.isAllowed
                 )
             }
         }
@@ -232,14 +263,20 @@ class FileReaderEngine(
                 if (cursor.moveToFirst()) {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) name = cursor.getString(nameIdx)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                    }
                     if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
                 }
             }
         return name to size
     }
 
-    private fun readBytesCapped(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+    private fun readBytesCapped(
+        stream: java.io.InputStream,
+        maxBytes: Int,
+        failIfTruncated: Boolean = false
+    ): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
         var total = 0
@@ -248,6 +285,9 @@ class FileReaderEngine(
             if (read <= 0) break
             out.write(buf, 0, read)
             total += read
+        }
+        if (failIfTruncated && total >= maxBytes && stream.read() != -1) {
+            throw IllegalStateException("El archivo es demasiado grande para leerlo aquí (máximo ${maxBytes / (1024 * 1024)} MB).")
         }
         return out.toByteArray()
     }
@@ -297,6 +337,7 @@ class FileReaderEngine(
                             .replace(Regex("\\s+"), " ")
                             .trim()
                         if (text.isNotBlank()) sb.appendLine(text)
+                        if (sb.length > 12_000) break
                     }
                     entry = zis.nextEntry
                 }

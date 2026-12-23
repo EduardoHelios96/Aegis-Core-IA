@@ -41,6 +41,13 @@ class DeviceControlBridge(
     ): DeviceActionResult {
         // Opening the in-app Live Mode overlay never requires Android Accessibility permission
         if (request.kind == DeviceActionKind.OPEN_LIVE_MODE) {
+            connectorsManager.logAudit(
+                service = "Control Dispositivo",
+                operation = AuditOperation.WRITE,
+                decision = AuditDecision.ALLOWED,
+                reason = "Modo Live abierto por orden explícita",
+                detail = request.rawCommand.take(70)
+            )
             return DeviceActionResult(
                 allowed = true,
                 message = "Iniciando interfaz holográfica **Modo Live Offline**.",

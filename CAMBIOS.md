@@ -65,3 +65,36 @@ Falta compilar y probar en el teléfono de Eduardo.
 - Fallback ante 403/404 puede añadir latencia antes de fallar.
 - Muchas correcciones pueden copar el presupuesto de memoria episódica.
 - Reinstalar/cambiar de móvil pierde datos locales (backup desactivado a propósito).
+
+## Auto-aprendizaje, auto-mejora y comando de evolución (2026-12-23, segunda pasada)
+- Comando: «evoluciona», «revísate y mejora», «busca tus carencias y errores»,
+  «aprende todo lo que creas que necesites» y variantes sin acentos. Negación
+  o pregunta («no evoluciones», «¿puedes evolucionar?») no dispara.
+- Flujo: autodiagnóstico local (errores de auditoría, correcciones, fichas de
+  confianza baja/sin uso, consultas sin respuesta, 👍/👎, rechazos,
+  herramientas/macros) → plan priorizado sin temas de relleno → online solo
+  con tarjeta de confirmación «Sí, busca» con los temas exactos, salvo
+  aprendizaje en segundo plano ya activado por Eduardo. Tope 5 búsquedas por
+  sesión, solo wifi si así está ajustado, fuentes públicas existentes.
+- Lo aprendido online entra como ficha **borrador sin verificar** (confianza
+  0,45, fuente y fecha, etiqueta visible en Cerebro), nunca fusionado sobre
+  seed/revisadas/confianza alta/notas, y sin refinado con Gemini. Tope de 60
+  borradores. La propuesta de «reforzar confianza» ya no sube confianza sin
+  verificar ni blanquea borradores al fusionar.
+- Auto-evaluación: 👍/👎 ajusta prioridad de fichas citadas de forma acotada
+  y reversible al cambiar la valoración, con registro en auditoría y último
+  ajuste visible en la tarjeta de aprendizaje.
+- Herramienta propia propuesta (checklist de revisión) solo con señal real,
+  sin código ni permisos nuevos, guardada solo si Eduardo aprueba la tarjeta
+  ToolForge existente; macros/herramientas siguen visibles y borrables.
+- Interruptor maestro de auto-aprendizaje en la tarjeta de Cerebro/Seguridad:
+  apagado detiene correcciones guardadas, ajustes por 👍/👎, caché automática,
+  segundo plano y búsqueda online (no borra lo aprendido ni bloquea
+  «recuerda que…» explícito). Tope de 200 recuerdos episódicos retirando el
+  más antiguo de contexto/preferencia, nunca correcciones ni perfil.
+- Informe final en el chat en español: carencias, qué buscó, qué aprendió,
+  propuestas y qué necesita aprobación; sin permiso online, informe local.
+- Seed v5: 71 fichas (1 nueva que explica el comando); test actualizado.
+- Sin migración Room: la tarjeta viaja en el JSON de metadatos del chat y los
+  ajustes en las prefs existentes. Sin compilar (sin Java/SDK): verificación
+  estática y simulación de regex/normalización.

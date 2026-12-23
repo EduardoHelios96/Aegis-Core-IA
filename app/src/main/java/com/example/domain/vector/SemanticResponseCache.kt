@@ -3,6 +3,7 @@ package com.example.domain.vector
 import com.example.data.local.SemanticCacheDao
 import com.example.data.local.SemanticCacheEntryEntity
 import com.example.domain.knowledge.CompressionUtil
+import kotlinx.coroutines.CancellationException
 import java.security.MessageDigest
 
 data class SemanticCacheHit(
@@ -39,6 +40,9 @@ class SemanticResponseCache(
         val expiresAtMs: Long
     )
 
+    private val effectiveThreshold: Float =
+        similarityThreshold.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: SIMILARITY_THRESHOLD
+
     private val memoryLru = LinkedHashMap<String, MemoryCacheItem>(64, 0.75f, true)
     private var hydratedFromDb = false
 
@@ -58,6 +62,7 @@ class SemanticResponseCache(
         val normQuery = CompressionUtil.normalizeText(rawQuery).trim()
         if (normQuery.length < MIN_QUERY_LEN) return null
 
+        vectorEngine?.warmUpIfAvailable()
         val modelId = vectorEngine?.activeModelId ?: HybridVectorEngine.HASH_MODEL_ID
         val queryVec = vectorEngine?.embedText(normQuery)
             ?: HybridVectorEngine.computeHashedEmbedding(normQuery)
@@ -66,8 +71,7 @@ class SemanticResponseCache(
         // Hydrate memory LRU lazily from Room once per session
         val dao = cacheDao
         if (!hydratedFromDb && dao != null) {
-            hydratedFromDb = true
-            runCatching {
+            try {
                 dao.deleteExpired(nowMs)
                 dao.getActiveOnce(modelId = modelId, nowMs = nowMs, limit = MAX_MEMORY_ENTRIES)
                     .forEach { entity ->
@@ -89,6 +93,11 @@ class SemanticResponseCache(
                             )
                         }
                     }
+                hydratedFromDb = true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Sin marcar hidratado: se reintenta en la próxima consulta.
             }
         }
 
@@ -104,7 +113,13 @@ class SemanticResponseCache(
 
         HudTelemetryTracker.recordCacheLookup(isHit = true, nowMs = nowMs)
         if (dao != null && hit.entryId > 0L) {
-            runCatching { dao.recordHit(hit.entryId, nowMs) }
+            try {
+                dao.recordHit(hit.entryId, nowMs)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // El hit en memoria ya es válido aunque falle el contador.
+            }
         }
         return hit
     }
@@ -119,18 +134,23 @@ class SemanticResponseCache(
         val cleanResp = responseText.trim()
         if (normQuery.length < MIN_QUERY_LEN || cleanResp.length < MIN_RESPONSE_LEN) return false
 
+        vectorEngine?.warmUpIfAvailable()
         val modelId = vectorEngine?.activeModelId ?: HybridVectorEngine.HASH_MODEL_ID
         val vec = vectorEngine?.embedText(normQuery)
             ?: HybridVectorEngine.computeHashedEmbedding(normQuery)
         if (vec.all { it == 0f }) return false
 
         val hash = sha256Hex("$modelId|$normQuery").take(32)
-        val expiresAt = if (ttlMs > 0L) nowMs + ttlMs else 0L
+        val expiresAt = if (ttlMs > 0L) {
+            if (nowMs > Long.MAX_VALUE - ttlMs) Long.MAX_VALUE else nowMs + ttlMs
+        } else {
+            0L
+        }
 
         var insertedId = 0L
         val dao = cacheDao
         if (dao != null) {
-            insertedId = runCatching {
+            insertedId = try {
                 val entity = SemanticCacheEntryEntity(
                     queryHash = hash,
                     normalizedQuery = normQuery.take(300),
@@ -148,7 +168,11 @@ class SemanticResponseCache(
                 dao.deleteExpired(nowMs)
                 dao.pruneExcess(MAX_DB_ENTRIES)
                 id
-            }.getOrDefault(0L)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                0L
+            }
         }
 
         putMemoryLru(
@@ -168,10 +192,24 @@ class SemanticResponseCache(
         return true
     }
 
+    /**
+     * Limpia solo la memoria; la próxima consulta rehidrata desde Room.
+     * Para invalidar de verdad (p. ej. tras una corrección del usuario)
+     * usar [clearAll] o borrar la tabla antes de llamar a esto.
+     */
     @Synchronized
     fun clearMemory() {
         memoryLru.clear()
         hydratedFromDb = false
+    }
+
+    /** Invalidación completa: memoria + Room, sin rehidratación posterior. */
+    suspend fun clearAll() {
+        synchronized(this) {
+            memoryLru.clear()
+            hydratedFromDb = true
+        }
+        cacheDao?.clearAll()
     }
 
     @Synchronized
@@ -184,9 +222,14 @@ class SemanticResponseCache(
         var bestItem: MemoryCacheItem? = null
         var bestSim = -1f
 
-        for ((key, item) in memoryLru.entries) {
+        val iterator = memoryLru.entries.iterator()
+        while (iterator.hasNext()) {
+            val (key, item) = iterator.next()
+            if (item.expiresAtMs in 1..nowMs) {
+                iterator.remove()
+                continue
+            }
             if (item.modelId != modelId) continue
-            if (item.expiresAtMs in 1..nowMs) continue
             val sim = HybridVectorEngine.cosineSimilarity(queryVec, item.vector)
             if (sim > bestSim) {
                 bestSim = sim
@@ -195,7 +238,7 @@ class SemanticResponseCache(
             }
         }
 
-        if (bestItem == null || bestKey == null || bestSim < similarityThreshold) return null
+        if (bestItem == null || bestKey == null || bestSim < effectiveThreshold) return null
         bestItem.hitCount += 1
         bestItem.lastHitAtMs = nowMs
         // Access in LinkedHashMap to refresh LRU order

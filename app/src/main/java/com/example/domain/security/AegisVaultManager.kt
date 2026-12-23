@@ -12,6 +12,7 @@ import com.example.data.local.EvolutionStateEntity
 import com.example.data.local.KnowledgeArticleEntity
 import com.example.data.local.KnowledgeSynapseEntity
 import com.example.data.local.UserTwinProfileEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -57,7 +58,10 @@ data class VaultImportSummary(
  */
 class AegisVaultManager(private val context: Context) {
 
-    private val encryptedPrefs: SharedPreferences by lazy {
+    // Sin fallback en claro: si EncryptedSharedPreferences/Keystore falla,
+    // la bóveda queda indisponible en vez de guardar secretos sin cifrar en
+    // SharedPreferences normales (antes ocurría en silencio en producción).
+    private val encryptedPrefs: SharedPreferences? by lazy {
         runCatching {
             val masterKey = MasterKey.Builder(context.applicationContext)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -69,20 +73,22 @@ class AegisVaultManager(private val context: Context) {
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
-        }.getOrElse {
-            // Safe fallback only for Robolectric / devices lacking hardware Keystore
-            context.applicationContext.getSharedPreferences(VAULT_PREFS_FALLBACK, Context.MODE_PRIVATE)
-        }
+        }.getOrNull()
     }
 
     fun putSecret(key: String, value: String) {
-        encryptedPrefs.edit().putString(key, value).apply()
+        val prefs = encryptedPrefs
+            ?: throw IllegalStateException(
+                "Bóveda cifrada no disponible en este dispositivo; no se guardó el secreto sin cifrar."
+            )
+        prefs.edit().putString(key, value).apply()
     }
 
-    fun getSecret(key: String): String? = encryptedPrefs.getString(key, null)
+    fun getSecret(key: String): String? =
+        runCatching { encryptedPrefs?.getString(key, null) }.getOrNull()
 
     fun removeSecret(key: String) {
-        encryptedPrefs.edit().remove(key).apply()
+        runCatching { encryptedPrefs?.edit()?.remove(key)?.apply() }
     }
 
     fun hasKeystoreBackedPrefs(): Boolean = runCatching {
@@ -94,7 +100,20 @@ class AegisVaultManager(private val context: Context) {
         uri: Uri,
         password: String?
     ): Result<VaultExportSummary> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            Result.success(exportBrainBlocking(uri, password))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun exportBrainBlocking(
+        uri: Uri,
+        password: String?
+    ): VaultExportSummary {
+        return run {
             val db = AegisDatabase.getInstance(context)
             val articles = db.knowledgeDao().getAllIncludingArchivedOnce()
             val synapses = db.synapseDao().getAllOnce()
@@ -199,7 +218,20 @@ class AegisVaultManager(private val context: Context) {
         uri: Uri,
         password: String?
     ): Result<VaultImportSummary> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            Result.success(importBrainBlocking(uri, password))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun importBrainBlocking(
+        uri: Uri,
+        password: String?
+    ): VaultImportSummary {
+        return run {
             val rawBytes = context.contentResolver.openInputStream(uri)?.use { input ->
                 readCappedBytes(input, MAX_BACKUP_FILE_BYTES)
             } ?: throw IllegalStateException("No se pudo leer el archivo .aegis seleccionado.")
@@ -212,6 +244,9 @@ class AegisVaultManager(private val context: Context) {
 
             val db = AegisDatabase.getInstance(context)
             val articlesArr = root.optJSONArray("articles") ?: JSONArray()
+            if (articlesArr.length() > MAX_IMPORT_ARTICLES) {
+                throw IllegalArgumentException("El respaldo contiene demasiadas fichas.")
+            }
             val restoredArticles = mutableListOf<KnowledgeArticleEntity>()
             for (i in 0 until articlesArr.length()) {
                 val obj = articlesArr.optJSONObject(i) ?: continue
@@ -232,9 +267,10 @@ class AegisVaultManager(private val context: Context) {
                         createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
                         isSeed = obj.optBoolean("isSeed", false),
                         sourceType = obj.optString("sourceType", "USER_NOTE"),
-                        confidenceScore = obj.optDouble("confidenceScore", 0.85).toFloat(),
-                        accessCount = obj.optInt("accessCount", 0),
-                        version = obj.optInt("version", 1),
+                        confidenceScore = obj.optDouble("confidenceScore", 0.85)
+                            .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 0.85f,
+                        accessCount = obj.optInt("accessCount", 0).coerceAtLeast(0),
+                        version = obj.optInt("version", 1).coerceAtLeast(1),
                         updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
                         mergedIntoId = obj.optLong("mergedIntoId", 0L),
                         reviewed = obj.optBoolean("reviewed", false)
@@ -246,6 +282,9 @@ class AegisVaultManager(private val context: Context) {
             }
 
             val synArr = root.optJSONArray("synapses") ?: JSONArray()
+            if (synArr.length() > MAX_IMPORT_SYNAPSES) {
+                throw IllegalArgumentException("El respaldo contiene demasiadas sinapsis.")
+            }
             val restoredSynapses = mutableListOf<KnowledgeSynapseEntity>()
             for (i in 0 until synArr.length()) {
                 val obj = synArr.optJSONObject(i) ?: continue
@@ -255,7 +294,8 @@ class AegisVaultManager(private val context: Context) {
                         id = id,
                         sourceArticleId = obj.optLong("sourceArticleId"),
                         targetArticleId = obj.optLong("targetArticleId"),
-                        strength = obj.optDouble("strength", 0.5).toFloat(),
+                        strength = obj.optDouble("strength", 0.5)
+                            .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f,
                         reasonLabel = obj.optString("reasonLabel"),
                         updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
                     )
@@ -269,7 +309,7 @@ class AegisVaultManager(private val context: Context) {
             val twinRestored = if (twinObj != null) {
                 db.userTwinDao().upsert(
                     UserTwinProfileEntity(
-                        id = twinObj.optInt("id", 1),
+                        id = 1,
                         stylePreference = twinObj.optString("stylePreference", "BALANCEADO"),
                         tonePreference = twinObj.optString("tonePreference", "TECNICO"),
                         preferredLanguage = twinObj.optString("preferredLanguage", "Español"),
@@ -286,9 +326,9 @@ class AegisVaultManager(private val context: Context) {
             val evoRestored = if (evoObj != null) {
                 db.evolutionDao().upsert(
                     EvolutionStateEntity(
-                        id = evoObj.optInt("id", 1),
-                        xpTotal = evoObj.optInt("xpTotal", 0),
-                        level = evoObj.optInt("level", 1),
+                        id = 1,
+                        xpTotal = evoObj.optInt("xpTotal", 0).coerceAtLeast(0),
+                        level = evoObj.optInt("level", 1).coerceAtLeast(1),
                         stageName = evoObj.optString("stageName", "Iniciado"),
                         knowledgeCreated = evoObj.optInt("knowledgeCreated", 0),
                         knowledgeMerged = evoObj.optInt("knowledgeMerged", 0),
@@ -350,7 +390,7 @@ class AegisVaultManager(private val context: Context) {
                 var offset = MAGIC_BYTES.size + 1
                 val ivLen = rawBytes[offset].toInt() and 0xFF
                 offset += 1
-                if (rawBytes.size < offset + ivLen + 16) {
+                if (ivLen !in 12..16 || rawBytes.size < offset + ivLen + 16) {
                     throw IllegalArgumentException("Bloque cifrado incompleto.")
                 }
                 val iv = rawBytes.copyOfRange(offset, offset + ivLen)
@@ -386,7 +426,6 @@ class AegisVaultManager(private val context: Context) {
 
     companion object {
         private const val VAULT_PREFS_NAME = "aegis_encrypted_vault"
-        private const val VAULT_PREFS_FALLBACK = "aegis_vault_fallback_prefs"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val BACKUP_KEY_ALIAS = "aegis_core_backup_aes256"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
@@ -398,6 +437,8 @@ class AegisVaultManager(private val context: Context) {
         private const val IV_BYTES = 12
         private const val MAX_BACKUP_FILE_BYTES = 16 * 1024 * 1024
         private const val MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+        private const val MAX_IMPORT_ARTICLES = 20_000
+        private const val MAX_IMPORT_SYNAPSES = 50_000
 
         private val MAGIC_BYTES = "AEGISBKP1".toByteArray(Charsets.US_ASCII)
         private const val MODE_PASSWORD: Byte = 0x01
@@ -442,10 +483,16 @@ class AegisVaultManager(private val context: Context) {
             var offset = MAGIC_BYTES.size + 1
             val saltLen = rawBytes[offset].toInt() and 0xFF
             offset += 1
+            if (saltLen !in 8..64 || rawBytes.size < offset + saltLen + 1) {
+                throw IllegalArgumentException("Cabecera .aegis inválida (sal).")
+            }
             val salt = rawBytes.copyOfRange(offset, offset + saltLen)
             offset += saltLen
             val ivLen = rawBytes[offset].toInt() and 0xFF
             offset += 1
+            if (ivLen !in 12..16 || rawBytes.size < offset + ivLen + 16) {
+                throw IllegalArgumentException("Cabecera .aegis inválida (IV).")
+            }
             val iv = rawBytes.copyOfRange(offset, offset + ivLen)
             offset += ivLen
             val cipherText = rawBytes.copyOfRange(offset, rawBytes.size)
@@ -462,7 +509,8 @@ class AegisVaultManager(private val context: Context) {
             val factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM)
             val keyBytes = factory.generateSecret(spec).encoded
             spec.clearPassword()
-            return SecretKeySpec(keyBytes, "AES")
+            // SecretKeySpec copia los bytes; limpiar el array intermedio.
+            return SecretKeySpec(keyBytes, "AES").also { keyBytes.fill(0) }
         }
 
         private fun gzipCompress(input: ByteArray): ByteArray {

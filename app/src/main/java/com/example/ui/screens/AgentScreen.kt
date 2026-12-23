@@ -88,6 +88,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,6 +100,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -136,7 +142,6 @@ import com.example.ui.components.ExecutionPlanCard
 import com.example.ui.components.HarvestProgressHudCard
 import com.example.ui.components.HitlApprovalCard
 import com.example.ui.components.HudTelemetryBar
-import com.example.ui.components.JarvisCoreOrb
 import com.example.ui.components.LocalUtilityHudCard
 import com.example.ui.components.MacrosModalBottomSheet
 import com.example.service.FloatingBubbleService
@@ -145,6 +150,7 @@ import com.example.ui.components.PermissionEscalationCard
 import com.example.ui.components.PhoneActionConfirmationCard
 import com.example.ui.components.RagCitationTelemetryBar
 import com.example.ui.components.StatusPill
+import com.example.ui.components.EvolutionSearchConfirmationCard
 import com.example.ui.components.ToolProposalPreviewCard
 import com.example.ui.components.hudCornerBrackets
 import com.example.ui.components.parseBoldMarkdown
@@ -198,6 +204,7 @@ fun AgentScreen(
     onResolveHitl: (ChatMessageUi, Boolean) -> Unit,
     onResolvePermissionChange: (ChatMessageUi, Boolean) -> Unit,
     onResolveToolProposal: (ChatMessageUi, Boolean) -> Unit,
+    onResolveEvolutionSearch: (ChatMessageUi, Boolean) -> Unit = { _, _ -> },
     onResolvePhoneAction: (ChatMessageUi, Boolean) -> Unit = { _, _ -> },
     onInlineAction: (ChatInlineAction, AttachedFileSummary?) -> Unit,
     onNavigateTab: (AppTab) -> Unit,
@@ -245,7 +252,7 @@ fun AgentScreen(
 
     val runOfflineOcr: (Uri) -> Unit = { uri ->
         isOcrProcessing = true
-        onNotify("Extrayendo texto con ML Kit OCR offline…")
+        onNotify("Leyendo el texto de la imagen en tu teléfono…")
         scope.launch {
             val res = ocrEngine.extractTextFromImage(
                 uri = uri,
@@ -254,12 +261,12 @@ fun AgentScreen(
             isOcrProcessing = false
             res.onSuccess { extraction ->
                 if (extraction.injectionBlocked) {
-                    onNotify("OCR bloqueado por escudo de seguridad: ${extraction.safetyReason}")
+                    onNotify("No leí esa imagen: el filtro de seguridad la bloqueó.")
                 } else {
                     pendingOcrResult = extraction
                 }
-            }.onFailure { err ->
-                onNotify("OCR no pudo leer la imagen: ${err.localizedMessage ?: "sin texto"}")
+            }.onFailure {
+                onNotify("No pude leer texto en esa imagen. Prueba con una foto más nítida.")
             }
         }
     }
@@ -281,7 +288,7 @@ fun AgentScreen(
         }
     }
 
-    var inputText by remember { mutableStateOf("") }
+    var inputText by rememberSaveable { mutableStateOf("") }
     var showOrbMenu by remember { mutableStateOf(false) }
     var showMacrosSheet by remember { mutableStateOf(false) }
     var showOverlayPermDialog by remember { mutableStateOf(false) }
@@ -291,7 +298,7 @@ fun AgentScreen(
     val silenceMonitor = remember { VoiceSilenceMonitor(silenceDurationMs = 1_500L) }
     val toggleBubbleMode = {
         if (executionMode == ExecutionMode.AIR_GAPPED && !isBubbleActive) {
-            onNotify("Desactiva el modo Air-Gapped en Seguridad para activar la Burbuja.")
+            onNotify("Desactiva el modo aislado en Seguridad para activar la burbuja.")
         } else if (isBubbleActive) {
             FloatingBubbleService.stop(context)
             onNotify("Burbuja flotante cerrada.")
@@ -517,7 +524,7 @@ fun AgentScreen(
                 QuickChipItem("¿Qué puedes hacer?") { onSendMessage("¿Qué puedes hacer?") },
                 QuickChipItem("Mis notas") { onSendMessage("Mis notas") },
                 QuickChipItem("Recuerdos") { onSendMessage("¿Qué recuerdas de mí?") },
-                QuickChipItem("Activar Online") { onToggleOnline(true) },
+                QuickChipItem("Usar Gemini") { onToggleOnline(true) },
                 QuickChipItem("Adjuntar archivo") {
                     filePickerLauncher.launch(arrayOf("*/*"))
                 },
@@ -530,8 +537,8 @@ fun AgentScreen(
                 QuickChipItem("Mis notas") { onSendMessage("Mis notas") },
                 QuickChipItem("Recuerdos") { onSendMessage("¿Qué recuerdas de mí?") },
                 QuickChipItem("Aprender tema") { inputText = "Aprende sobre " },
-                QuickChipItem("Pasar a Offline") { onToggleOnline(false) },
-                QuickChipItem("Leer Gmail") { onSendMessage("Lee mis correos en Gmail") },
+                QuickChipItem("Solo en el teléfono") { onToggleOnline(false) },
+                QuickChipItem("Conectores") { onNavigateTab(AppTab.CONNECTORS) },
                 QuickChipItem("Adjuntar archivo") {
                     filePickerLauncher.launch(arrayOf("*/*"))
                 }
@@ -541,7 +548,7 @@ fun AgentScreen(
                 QuickChipItem("Modo Live", isAccent = true) { onOpenLiveMode() },
                 QuickChipItem("¿Qué puedes hacer?") { onSendMessage("¿Qué puedes hacer?") },
                 QuickChipItem("Mis notas") { onSendMessage("Mis notas") },
-                QuickChipItem("Pasar a Offline") { onToggleOnline(false) },
+                QuickChipItem("Solo en el teléfono") { onToggleOnline(false) },
                 QuickChipItem("Buscar en Cerebro") { onNavigateTab(AppTab.KNOWLEDGE) }
             )
             ExecutionMode.AIR_GAPPED -> listOf(
@@ -595,12 +602,15 @@ fun AgentScreen(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .clip(CircleShape)
-                                    .clickable {
+                                    .clickable(role = Role.Button) {
                                         if (isTtsSpeaking) {
                                             voiceSynth.bargeInStop()
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         }
                                         showOrbMenu = true
+                                    }
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = "Abrir menú rápido de Aegis"
                                     }
                                     .testTag("orb_quick_menu_trigger"),
                                 contentAlignment = Alignment.Center
@@ -622,7 +632,7 @@ fun AgentScreen(
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            "AIR-GAP TOTAL (Pánico)",
+                                            "AISLAMIENTO TOTAL (pánico)",
                                             color = ThreatCrimson,
                                             fontWeight = FontWeight.Bold
                                         )
@@ -695,13 +705,14 @@ fun AgentScreen(
                             )
                             Text(
                                 text = if (executionMode == ExecutionMode.AIR_GAPPED) {
-                                    "HUD · Air-Gap · ${activeProfile.shortTag}"
+                                    "Aislado · ${activeProfile.shortTag}"
                                 } else {
                                     "${queryEngineMode.headerSubtitle} · ${activeProfile.shortTag}"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -749,10 +760,10 @@ fun AgentScreen(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(50))
-                                .clickable {
+                                .clickable(role = Role.Button) {
                                     when (executionMode) {
                                         ExecutionMode.AIR_GAPPED -> {
-                                            onNotify("Modo Air-Gapped activo. Desactívalo en Seguridad para cambiar.")
+                                            onNotify("Modo aislado activo. Desactívalo en Seguridad para cambiar.")
                                             onNavigateTab(AppTab.SECURITY)
                                         }
                                         ExecutionMode.ONLINE_GEMINI, ExecutionMode.ONLINE_NO_NETWORK -> onToggleOnline(false)
@@ -771,16 +782,16 @@ fun AgentScreen(
                             ) {
                                 Icon(
                                     imageVector = modeIcon,
-                                    contentDescription = executionMode.badgeLabel,
+                                    contentDescription = null,
                                     tint = modeColor,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(
                                     text = when (executionMode) {
-                                        ExecutionMode.AIR_GAPPED -> "AIR"
-                                        ExecutionMode.ONLINE_GEMINI -> "ONLINE"
+                                        ExecutionMode.AIR_GAPPED -> "AISLADO"
+                                        ExecutionMode.ONLINE_GEMINI -> "EN LÍNEA"
                                         ExecutionMode.ONLINE_NO_NETWORK -> "SIN RED"
-                                        ExecutionMode.OFFLINE_LOCAL -> "OFFLINE"
+                                        ExecutionMode.OFFLINE_LOCAL -> "LOCAL"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = modeColor,
@@ -834,7 +845,8 @@ fun AgentScreen(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(50))
-                                .clickable { onSelectQueryEngineMode(mode) }
+                                .clickable(role = Role.RadioButton) { onSelectQueryEngineMode(mode) }
+                                .semantics { selected = isSelected }
                                 .testTag("engine_chip_${mode.name.lowercase()}"),
                             shape = RoundedCornerShape(50),
                             color = if (isSelected) chipAccent.copy(alpha = 0.18f) else ObsidianSurface,
@@ -850,7 +862,7 @@ fun AgentScreen(
                             ) {
                                 Icon(
                                     imageVector = chipIcon,
-                                    contentDescription = mode.label,
+                                    contentDescription = null,
                                     tint = if (isSelected) chipAccent else TextSecondary,
                                     modifier = Modifier.size(13.dp)
                                 )
@@ -889,7 +901,8 @@ fun AgentScreen(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onStopSensors() },
+                        .minimumInteractiveComponentSize()
+                        .clickable(role = Role.Button) { onStopSensors() },
                     color = AegisCyan.copy(alpha = 0.12f),
                     border = BorderStroke(0.5.dp, AegisCyan.copy(alpha = 0.45f))
                 ) {
@@ -941,10 +954,33 @@ fun AgentScreen(
                             border = BorderStroke(0.6.dp, AegisCyan.copy(alpha = 0.35f))
                         ) {
                             Text(
-                                text = "Mostrando los últimos ${displayedMessages.size} mensajes (límite RAM ${activeProfile.label}). +$hiddenHistoryCount archivado(s) en Room · Toca para ajustar.",
+                                text = "Mostrando los últimos ${displayedMessages.size} mensajes para ahorrar memoria. Hay $hiddenHistoryCount más guardado(s). Toca para ajustar.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+                if (displayedMessages.isEmpty() && !isBusy) {
+                    item(key = "empty_chat_state") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 32.dp, horizontal = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Hola, soy Aegis",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Escríbeme o toca el micrófono. Puedo ayudarte con tus notas, recuerdos y tareas del teléfono; antes de enviar o llamar siempre te pediré confirmación.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
                             )
                         }
                     }
@@ -957,6 +993,7 @@ fun AgentScreen(
                         onResolveHitl = onResolveHitl,
                         onResolvePermissionChange = onResolvePermissionChange,
                         onResolveToolProposal = onResolveToolProposal,
+                        onResolveEvolutionSearch = onResolveEvolutionSearch,
                         onResolvePhoneAction = onResolvePhoneAction,
                         onInlineAction = { action ->
                             if (action.type == InlineActionType.OPEN_MACROS) {
@@ -975,7 +1012,7 @@ fun AgentScreen(
                     )
                 }
                 if (isBusy) {
-                    item {
+                    item(key = "busy_indicator") {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = modeColor.copy(alpha = 0.08f),
@@ -993,14 +1030,14 @@ fun AgentScreen(
                                 )
                                 Text(
                                     text = when {
-                                        executionMode == ExecutionMode.AIR_GAPPED -> "Procesando en núcleo local..."
-                                        queryEngineMode == QueryEngineMode.WIKIPEDIA -> "Consultando Wikipedia REST..."
-                                        queryEngineMode == QueryEngineMode.DUCKDUCKGO -> "Consultando DuckDuckGo..."
-                                        queryEngineMode == QueryEngineMode.ARXIV -> "Consultando arXiv..."
-                                        queryEngineMode == QueryEngineMode.OFFLINE -> "Procesando en núcleo local..."
-                                        queryEngineMode == QueryEngineMode.AUTO -> "Procesando (Local → Gemini → Web)..."
-                                        executionMode.canUseCloud() -> "Procesando con Gemini Online..."
-                                        else -> "Procesando en núcleo local..."
+                                        executionMode == ExecutionMode.AIR_GAPPED -> "Pensando en tu teléfono…"
+                                        queryEngineMode == QueryEngineMode.WIKIPEDIA -> "Consultando Wikipedia…"
+                                        queryEngineMode == QueryEngineMode.DUCKDUCKGO -> "Buscando en la web…"
+                                        queryEngineMode == QueryEngineMode.ARXIV -> "Consultando arXiv…"
+                                        queryEngineMode == QueryEngineMode.OFFLINE -> "Pensando en tu teléfono…"
+                                        queryEngineMode == QueryEngineMode.AUTO -> "Pensando…"
+                                        executionMode.canUseCloud() -> "Consultando a Gemini…"
+                                        else -> "Pensando en tu teléfono…"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = modeColor
@@ -1028,8 +1065,9 @@ fun AgentScreen(
                         val chipAccent = if (chip.isAccent) AegisCyan else StructuralBorder
                         Surface(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(50))
-                                .clickable {
+                                .clickable(role = Role.Button) {
                                     if (!isBusy) chip.onClick()
                                 }
                                 .testTag("chip_${chip.label.lowercase().replace(" ", "_")}"),
@@ -1097,7 +1135,7 @@ fun AgentScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AttachFile,
-                            contentDescription = "Adjuntar archivo offline",
+                            contentDescription = "Adjuntar archivo o imagen",
                             tint = AegisCyan,
                             modifier = Modifier.size(19.dp)
                         )
@@ -1238,14 +1276,14 @@ fun AgentScreen(
         AlertDialog(
             onDismissRequest = {},
             containerColor = ObsidianSurface,
-            title = { Text("Procesando imagen OCR…", color = TextPrimary) },
+            title = { Text("Leyendo la imagen…", color = TextPrimary) },
             text = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(22.dp), color = AegisCyan, strokeWidth = 2.dp)
-                    Text("Analizando texto localmente con ML Kit (100% offline).", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                    Text("Lo hago en tu teléfono, sin enviar la imagen a internet.", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {}
@@ -1256,11 +1294,11 @@ fun AgentScreen(
         AlertDialog(
             onDismissRequest = { pendingOcrResult = null },
             containerColor = ObsidianSurface,
-            title = { Text("OCR Offline · ${ocr.fileName}", color = AegisCyan) },
+            title = { Text("Texto leído de ${ocr.fileName}", color = AegisCyan, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "${ocr.blockCount} bloque(s) detectado(s)${if (ocr.piiRedactedCount > 0) " · ${ocr.piiRedactedCount} dato(s) PII redactado(s)" else ""}",
+                        "Texto encontrado en la imagen${if (ocr.piiRedactedCount > 0) " · oculté ${ocr.piiRedactedCount} dato(s) personal(es)" else ""}",
                         style = MaterialTheme.typography.labelSmall,
                         color = NeuralEmerald
                     )
@@ -1282,7 +1320,7 @@ fun AgentScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        val prompt = "Resume y analiza el siguiente texto extraído por OCR offline de «${ocr.fileName}»:\n\n${ocr.extractedText.take(2_500)}"
+                        val prompt = "Resume y analiza el siguiente texto leído de la imagen «${ocr.fileName}»:\n\n${ocr.extractedText.take(2_500)}"
                         pendingOcrResult = null
                         onSendMessage(prompt)
                     },
@@ -1296,7 +1334,7 @@ fun AgentScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
                         onClick = {
-                            val title = "OCR: ${ocr.fileName.substringBeforeLast('.').ifBlank { "Captura" }.take(60)}"
+                            val title = "Texto de imagen: ${ocr.fileName.substringBeforeLast('.').ifBlank { "Captura" }.take(60)}"
                             val body = ocr.extractedText
                             val summary = body.replace(Regex("\\s+"), " ").take(220)
                             pendingOcrResult = null
@@ -1319,7 +1357,7 @@ fun AgentScreen(
                                                 compressedPayloadBase64 = bundle.base64Data,
                                                 searchTokens = tokens,
                                                 tagsCsv = "ocr,captura,mlkit",
-                                                sourceLabel = "ML Kit OCR Offline",
+                                                sourceLabel = "Texto de imagen (sin conexión)",
                                                 sourceUrl = "local://ocr/${System.currentTimeMillis()}",
                                                 originalBytes = bundle.originalBytes,
                                                 compressedBytes = bundle.compressedBytes,
@@ -1333,8 +1371,8 @@ fun AgentScreen(
                                     }
                                 }.isSuccess
                                 onNotify(
-                                    if (ok) "Ficha OCR guardada en Cerebro FTS5."
-                                    else "No se pudo guardar la ficha OCR."
+                                    if (ok) "Texto guardado en tu Cerebro."
+                                    else "No se pudo guardar el texto. Inténtalo de nuevo."
                                 )
                             }
                         },
@@ -1357,6 +1395,7 @@ private fun ChatMessageBubble(
     onResolveHitl: (ChatMessageUi, Boolean) -> Unit,
     onResolvePermissionChange: (ChatMessageUi, Boolean) -> Unit,
     onResolveToolProposal: (ChatMessageUi, Boolean) -> Unit,
+    onResolveEvolutionSearch: (ChatMessageUi, Boolean) -> Unit = { _, _ -> },
     onResolvePhoneAction: (ChatMessageUi, Boolean) -> Unit = { _, _ -> },
     onInlineAction: (ChatInlineAction) -> Unit,
     onFeedback: (Int) -> Unit = {},
@@ -1391,6 +1430,7 @@ private fun ChatMessageBubble(
             message.utilityCard != null ||
             message.harvestProgress != null ||
             message.pendingToolProposal != null ||
+            message.pendingEvolutionSearch != null ||
             message.pendingPhoneAction != null ||
             message.pendingAction != null ||
             message.pendingPermissionChange != null ||
@@ -1448,7 +1488,11 @@ private fun ChatMessageBubble(
                                 modifier = Modifier.size(13.dp)
                             )
                             StatusPill(
-                                label = message.engineBadge,
+                                label = message.engineBadge
+                                    .replace("HITL", "CONFIRMACIÓN")
+                                    .replace("AIR-GAPPED", "AISLADO")
+                                    .replace("ONLINE", "EN LÍNEA")
+                                    .replace("OFFLINE", "LOCAL"),
                                 accent = badgeAccent,
                                 showDot = false
                             )
@@ -1470,7 +1514,7 @@ private fun ChatMessageBubble(
                 }
 
                 Text(
-                    text = parseBoldMarkdown(message.content),
+                    text = remember(message.content) { parseBoldMarkdown(message.content) },
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextPrimary
                 )
@@ -1555,6 +1599,14 @@ private fun ChatMessageBubble(
                     )
                 }
 
+                message.pendingEvolutionSearch?.let { evolutionSearch ->
+                    EvolutionSearchConfirmationCard(
+                        pending = evolutionSearch,
+                        onApprove = { onResolveEvolutionSearch(message, true) },
+                        onReject = { onResolveEvolutionSearch(message, false) }
+                    )
+                }
+
                 message.pendingPhoneAction?.let { phonePending ->
                     val cardHaptic = LocalHapticFeedback.current
                     PhoneActionConfirmationCard(
@@ -1589,7 +1641,7 @@ private fun ChatMessageBubble(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(12.dp))
-                                    .clickable { onInlineAction(action) }
+                                    .clickable(role = Role.Button) { onInlineAction(action) }
                                     .testTag("inline_action_${action.type.name.lowercase()}"),
                                 shape = RoundedCornerShape(12.dp),
                                 color = if (isPrimary) AegisCyan.copy(alpha = 0.16f) else GraphiteElevated,
@@ -1608,8 +1660,8 @@ private fun ChatMessageBubble(
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (isPrimary) AegisCyan else TextPrimary,
                                         fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 1,
-                                        softWrap = false
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
@@ -1648,28 +1700,32 @@ private fun ChatMessageBubble(
                             color = when {
                                 upSelected -> NeuralEmerald
                                 downSelected -> GuardAmber
-                                else -> TextSecondary.copy(alpha = 0.72f)
+                                else -> TextSecondary
                             }
                         )
                         IconButton(
                             onClick = { onFeedback(if (upSelected) 0 else 1) },
-                            modifier = Modifier.testTag("feedback_up_${message.id}")
+                            modifier = Modifier
+                                .semantics { selected = upSelected }
+                                .testTag("feedback_up_${message.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.ThumbUp,
                                 contentDescription = "Respuesta útil",
-                                tint = if (upSelected) NeuralEmerald else TextSecondary.copy(alpha = 0.75f),
+                                tint = if (upSelected) NeuralEmerald else TextSecondary,
                                 modifier = Modifier.size(15.dp)
                             )
                         }
                         IconButton(
                             onClick = { onFeedback(if (downSelected) 0 else -1) },
-                            modifier = Modifier.testTag("feedback_down_${message.id}")
+                            modifier = Modifier
+                                .semantics { selected = downSelected }
+                                .testTag("feedback_down_${message.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.ThumbDown,
                                 contentDescription = "Respuesta mejorable",
-                                tint = if (downSelected) GuardAmber else TextSecondary.copy(alpha = 0.75f),
+                                tint = if (downSelected) GuardAmber else TextSecondary,
                                 modifier = Modifier.size(15.dp)
                             )
                         }
@@ -1707,7 +1763,8 @@ private fun AttachedFileHudCard(file: AttachedFileSummary) {
                         text = file.fileName,
                         style = MaterialTheme.typography.titleSmall,
                         color = TextPrimary,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "${file.extension} · ${CompressionUtil.formatBytes(file.sizeBytes)}${if (file.detailsLine.isNotBlank()) " · ${file.detailsLine}" else ""}",
@@ -1724,7 +1781,7 @@ private fun AttachedFileHudCard(file: AttachedFileSummary) {
                 )
                 if (file.piiRedactedCount > 0) {
                     StatusPill(
-                        label = "${file.piiRedactedCount} PII ocultos",
+                        label = "${file.piiRedactedCount} dato(s) personal(es) oculto(s)",
                         accent = NeuralEmerald,
                         showDot = false
                     )
@@ -1762,7 +1819,7 @@ private fun LearnedKnowledgeInlineCard(card: LearnedCardSummary) {
                     modifier = Modifier.size(15.dp)
                 )
                 Text(
-                    text = "INDEXADO EN CEREBRO OFFLINE",
+                    text = "GUARDADO EN TU CEREBRO (SIN CONEXIÓN)",
                     style = MaterialTheme.typography.labelSmall,
                     color = NeuralEmerald,
                     fontWeight = FontWeight.Bold
@@ -1780,7 +1837,7 @@ private fun LearnedKnowledgeInlineCard(card: LearnedCardSummary) {
                 StatusPill(label = card.category, accent = AegisCyan, showDot = false)
                 StatusPill(label = "${card.ratioPercent}% ahorro", accent = NeuralEmerald, showDot = false)
                 Text(
-                    text = "${card.originalBytes}B → ${card.compressedBytes}B",
+                    text = "${CompressionUtil.formatBytes(card.originalBytes.toLong())} → ${CompressionUtil.formatBytes(card.compressedBytes.toLong())}",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )

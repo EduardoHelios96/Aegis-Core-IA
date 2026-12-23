@@ -43,12 +43,19 @@ class KnowledgeHarvester(
         val ratioPercent: Int
     )
 
+    /**
+     * Con [asUnverifiedDraft] lo aprendido online entra como borrador:
+     * confianza baja, etiqueta de no verificado y JAMÁS fusionado sobre una
+     * ficha seed, revisada, de confianza alta o nota del usuario (esas no se
+     * sobrescriben; el borrador convive como ficha aparte).
+     */
     suspend fun upsertDeduplicated(
         synthesized: SynthesizedKnowledge,
         sourceLabel: String,
         sourceUrl: String,
         sourceType: KnowledgeSourceType = KnowledgeSourceType.GEMINI_ONLINE,
-        confidenceScore: Float = 0.88f
+        confidenceScore: Float = 0.88f,
+        asUnverifiedDraft: Boolean = false
     ): Result<UpsertResult> {
         val preBundle = CompressionUtil.compress(synthesized.body)
         val freeBytes = deviceFreeBytesProvider()
@@ -59,6 +66,62 @@ class KnowledgeHarvester(
         }
 
         val allExisting = knowledgeDao.getAllArticlesOnce()
+        if (asUnverifiedDraft) {
+            val duplicate = KnowledgeEvolutionEngine.findBestDuplicateCandidate(
+                title = synthesized.title,
+                keywords = synthesized.tags,
+                existing = allExisting
+            )
+            val protectedExisting = duplicate != null && (
+                duplicate.isSeed || duplicate.reviewed ||
+                    duplicate.confidenceScore >= 0.72f ||
+                    duplicate.sourceType == KnowledgeSourceType.USER_NOTE.name
+                )
+            if (protectedExisting) {
+                val draftTitle = "${synthesized.title.take(100)} (borrador sin verificar)"
+                val alreadyDraft = allExisting.firstOrNull {
+                    CompressionUtil.normalizeText(it.title) == CompressionUtil.normalizeText(draftTitle)
+                }
+                val bundle = CompressionUtil.compress(synthesized.body)
+                val now = System.currentTimeMillis()
+                val tags = (synthesized.tags + listOf("borrador-sin-verificar", "no-verificado"))
+                    .map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct().take(12)
+                val entity = KnowledgeArticleEntity(
+                    id = alreadyDraft?.id ?: 0L,
+                    title = draftTitle,
+                    category = synthesized.category.name,
+                    summary = synthesized.summary,
+                    compressedPayloadBase64 = bundle.base64Data,
+                    searchTokens = CompressionUtil.buildIndexString(
+                        draftTitle, synthesized.summary, synthesized.body, tags
+                    ),
+                    tagsCsv = tags.joinToString(","),
+                    sourceLabel = sourceLabel,
+                    sourceUrl = sourceUrl,
+                    originalBytes = bundle.originalBytes,
+                    compressedBytes = bundle.compressedBytes,
+                    compressionRatioPercent = bundle.ratioPercent,
+                    createdAtMs = alreadyDraft?.createdAtMs ?: now,
+                    isSeed = false,
+                    sourceType = sourceType.name,
+                    confidenceScore = confidenceScore.coerceIn(0.1f, 0.55f),
+                    accessCount = alreadyDraft?.accessCount ?: 0,
+                    version = (alreadyDraft?.version ?: 0) + 1,
+                    updatedAtMs = now,
+                    reviewed = false
+                )
+                if (alreadyDraft != null) knowledgeDao.update(entity) else knowledgeDao.insert(entity)
+                val result = UpsertResult(
+                    title = draftTitle,
+                    merged = alreadyDraft != null,
+                    originalBytes = bundle.originalBytes,
+                    compressedBytes = bundle.compressedBytes,
+                    ratioPercent = bundle.ratioPercent
+                )
+                runCatching { onKnowledgeUpserted?.invoke(result) }
+                return Result.success(result)
+            }
+        }
         val outcome = KnowledgeEvolutionEngine.evolve(
             incoming = KnowledgeEvolutionEngine.EvolutionCandidateInput(
                 title = synthesized.title,
@@ -74,10 +137,23 @@ class KnowledgeHarvester(
             existingArticles = allExisting
         )
 
-        if (outcome.merged) {
-            knowledgeDao.update(outcome.entity)
+        val entityToSave = if (asUnverifiedDraft) {
+            // Fusionar un borrador nunca sube la confianza ni marca revisado.
+            outcome.entity.copy(
+                confidenceScore = minOf(outcome.entity.confidenceScore, 0.55f),
+                reviewed = false,
+                tagsCsv = (outcome.entity.tagsCsv.split(",") +
+                    listOf("borrador-sin-verificar", "no-verificado"))
+                    .map { it.trim().lowercase() }.filter { it.isNotBlank() }
+                    .distinct().take(14).joinToString(",")
+            )
         } else {
-            knowledgeDao.insert(outcome.entity)
+            outcome.entity
+        }
+        if (outcome.merged) {
+            knowledgeDao.update(entityToSave)
+        } else {
+            knowledgeDao.insert(entityToSave)
         }
         val upsertResult = UpsertResult(
             title = outcome.entity.title,

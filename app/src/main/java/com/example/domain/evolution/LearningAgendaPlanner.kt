@@ -5,6 +5,7 @@ import com.example.data.local.KnowledgeArticleEntity
 import com.example.data.model.MessageSender
 import com.example.data.model.UserTwinProfileUi
 import com.example.domain.knowledge.CompressionUtil
+import com.example.domain.security.SafetyEngine
 import com.example.domain.web.PublicKnowledgeClient
 
 enum class LearningSourceHint(val label: String) {
@@ -34,9 +35,10 @@ object LearningAgendaPlanner {
     private const val LOW_CONFIDENCE_THRESHOLD = 0.72f
 
     private val scientificHintRegex = Regex(
-        "\\b(arxiv|paper|algoritmo|cuantic|quantum|neural|neurona|transformer|llm|rag|ciencia|fisica|quimi|biolog|teorema|matemat|entrenamiento|modelo)\\b",
+        "\\b(arxiv|paper\\w*|algoritmo\\w*|cuantic\\w*|cuántic\\w*|quantum|neural\\w*|neurona\\w*|transformer\\w*|llm|rag|ciencia\\w*|fisica|física|quimi\\w*|biolog\\w*|teorema\\w*|matemat\\w*|entrenamiento|modelo\\w*)",
         RegexOption.IGNORE_CASE
     )
+    private val safetyEngine = SafetyEngine()
     private val noMatchMarkers = listOf(
         "no encontré una coincidencia",
         "no encontre una coincidencia",
@@ -45,7 +47,7 @@ object LearningAgendaPlanner {
         "no encontré un resumen"
     )
     private val metaCommandPrefix = Regex(
-        "^(aprende|evoluciona|mejorate|mejórate|busca lo que necesites|hola|gracias|adios|activa|desactiva|pon|mis notas|glosario|ayuda|que puedes hacer)\\b",
+        "^(aprende|evoluciona|mejorate|mejórate|revisate|revísate|busca lo que necesites|busca tus|hola|gracias|adios|activa|desactiva|pon|mis notas|glosario|ayuda|que puedes hacer)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -54,9 +56,12 @@ object LearningAgendaPlanner {
         recentMessagesNewestFirst: List<ChatMessageEntity>,
         userTwin: UserTwinProfileUi,
         focusTopics: List<String>,
-        maxGoals: Int = DEFAULT_MAX_GOALS
+        maxGoals: Int = DEFAULT_MAX_GOALS,
+        allowEvergreenFallback: Boolean = true
     ): List<LearningGoal> {
-        val safeCap = maxGoals.coerceIn(1, 3)
+        // Tope duro de 5 búsquedas por sesión de evolución (ver runner).
+        val safeCap = maxGoals.coerceIn(0, 5)
+        if (safeCap == 0) return emptyList()
         val candidates = mutableListOf<LearningGoal>()
         val seenKeys = mutableSetOf<String>()
 
@@ -69,7 +74,7 @@ object LearningAgendaPlanner {
         }
 
         // Priority 1: User-defined focus topics / GitHub repositories
-        focusTopics.forEachIndexed { idx, raw ->
+        focusTopics.take(10).forEachIndexed { idx, raw ->
             val hint = inferSourceHint(raw)
             tryAdd(
                 topic = raw,
@@ -90,6 +95,12 @@ object LearningAgendaPlanner {
             val userQuery = prev.content.trim()
             if (userQuery.length !in 4..90) continue
             if (metaCommandPrefix.containsMatchIn(userQuery)) continue
+            // Este tema saldrá a Wikipedia/DuckDuckGo en segundo plano:
+            // nunca enviar consultas del chat con PII/secretos ni URLs crudas.
+            if (safetyEngine.maskSensitiveData(userQuery).second > 0) continue
+            if (userQuery.contains("://") &&
+                PublicKnowledgeClient.parseGithubRepoSpec(userQuery) == null
+            ) continue
             tryAdd(
                 topic = userQuery,
                 reason = "Consulta reciente sin respuesta local",
@@ -100,11 +111,14 @@ object LearningAgendaPlanner {
 
         // Priority 3: Low-confidence articles in Room that deserve reinforcement
         articles
-            .filter { it.confidenceScore < LOW_CONFIDENCE_THRESHOLD && it.title.length >= 4 }
+            .filter {
+                it.confidenceScore.isFinite() &&
+                    it.confidenceScore < LOW_CONFIDENCE_THRESHOLD && it.title.length >= 4
+            }
             .sortedBy { it.confidenceScore }
             .take(3)
             .forEach { art ->
-                val pct = (art.confidenceScore * 100).toInt()
+                val pct = (art.confidenceScore.coerceIn(0f, 1f) * 100).toInt()
                 tryAdd(
                     topic = art.title,
                     reason = "Reforzar ficha de baja confianza ($pct%)",
@@ -132,7 +146,7 @@ object LearningAgendaPlanner {
         }
 
         // Priority 5: Safe evergreen fallback when the device is fresh and has no focus/history yet
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && allowEvergreenFallback) {
             tryAdd(
                 topic = "Retrieval augmented generation",
                 reason = "Expansión base de IA local (RAG)",

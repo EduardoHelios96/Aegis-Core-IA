@@ -70,9 +70,11 @@ data class PhoneActionExecutionResult(
  *   links are https-only and maps use geo: intents.
  */
 class PhoneActionExecutor(
-    private val context: Context,
+    context: Context,
     private val connectorsManager: ConnectorsManager
 ) {
+    // Nunca retener una Activity: solo el contexto de aplicación.
+    private val context: Context = context.applicationContext
     suspend fun execute(
         request: PhoneActionRequest,
         phoneActionsEnabled: Boolean,
@@ -164,6 +166,21 @@ class PhoneActionExecutor(
                 badge = "Falta el número"
             )
         }
+        if (request.kind == PhoneActionKind.PREPARE_EMAIL && !EMAIL_REGEX.matches(request.target.trim())) {
+            connectorsManager.logAudit(
+                service = "Acciones Teléfono",
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Correo no válido: acción no preparada",
+                detail = request.kind.displayName
+            )
+            return PhoneActionExecutionResult(
+                allowed = true,
+                executed = false,
+                message = "«${request.target.trim()}» no parece un correo válido. Dime la dirección completa, por ejemplo **envía un correo a nombre@ejemplo.com diciendo hola**.",
+                badge = "Falta el correo"
+            )
+        }
         val summary = when (request.kind) {
             PhoneActionKind.PREPARE_DIAL -> "Abrir marcador para llamar a «${request.target}» (no llama automáticamente)"
             PhoneActionKind.PREPARE_SMS -> "Abrir app de SMS para «${request.target}»${if (request.body.isNotBlank()) " con borrador" else ""}"
@@ -210,19 +227,22 @@ class PhoneActionExecutor(
             val intent = when (action.kind) {
                 PhoneActionKind.PREPARE_DIAL -> {
                     val digitsOnly = action.recipient.filter { it.isDigit() || it == '+' || it == '#' || it == '*' }
-                    val uri = if (digitsOnly.isNotBlank()) Uri.parse("tel:$digitsOnly") else Uri.parse("tel:")
+                    // Uri.fromParts codifica '#'/'*': con Uri.parse, '#' empezaba el fragmento y truncaba el número.
+                    val uri = Uri.fromParts("tel", digitsOnly, null)
                     Intent(Intent.ACTION_DIAL, uri)
                 }
                 PhoneActionKind.PREPARE_SMS -> {
                     val digitsOnly = action.recipient.filter { it.isDigit() || it == '+' }
-                    val uri = if (digitsOnly.isNotBlank()) Uri.parse("smsto:$digitsOnly") else Uri.parse("smsto:")
+                    val uri = Uri.fromParts("smsto", digitsOnly, null)
                     Intent(Intent.ACTION_SENDTO, uri).apply {
                         if (action.body.isNotBlank()) putExtra("sms_body", action.body)
                     }
                 }
                 PhoneActionKind.PREPARE_EMAIL -> {
                     val email = action.recipient.trim()
-                    val uri = Uri.parse("mailto:$email")
+                    require(EMAIL_REGEX.matches(email)) { "Correo no válido." }
+                    // fromParts codifica '?'/'&': sin esto el destinatario podía inyectar ?subject= oculto.
+                    val uri = Uri.fromParts("mailto", email, null)
                     Intent(Intent.ACTION_SENDTO, uri).apply {
                         if (action.subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, action.subject)
                         if (action.body.isNotBlank()) putExtra(Intent.EXTRA_TEXT, action.body)
@@ -332,6 +352,9 @@ class PhoneActionExecutor(
     /** Writes the user-dictated text to the clipboard. Never reads it. */
     private suspend fun executeCopyClipboard(text: String): PhoneActionExecutionResult {
         val clean = text.trim()
+        if (clean.length > MAX_PAYLOAD_CHARS) {
+            return failAndLog("Portapapeles", "El texto es demasiado largo para copiarlo de una vez (${clean.length} caracteres; máximo $MAX_PAYLOAD_CHARS).")
+        }
         if (clean.isBlank()) {
             return failAndLog("Portapapeles", "No me diste texto para copiar. Prueba: **copia esto: tu texto**.")
         }
@@ -360,6 +383,9 @@ class PhoneActionExecutor(
     /** Opens the system share chooser; the user picks the app and confirms there. */
     private suspend fun executeShareText(text: String): PhoneActionExecutionResult {
         val clean = text.trim()
+        if (clean.length > MAX_PAYLOAD_CHARS) {
+            return failAndLog("Compartir", "El texto es demasiado largo para compartirlo de una vez (${clean.length} caracteres; máximo $MAX_PAYLOAD_CHARS).")
+        }
         if (clean.isBlank()) {
             return failAndLog("Compartir", "No me diste texto para compartir. Prueba: **comparte esto: tu texto**.")
         }
@@ -476,7 +502,7 @@ class PhoneActionExecutor(
      * taps Save in that app: that tap is the confirmation.
      */
     private suspend fun executeCreateCalendarEvent(request: PhoneActionRequest): PhoneActionExecutionResult {
-        val title = request.body.ifBlank { request.target }.trim()
+        val title = request.body.ifBlank { request.target }.trim().take(200)
         val hour = request.hour
         val minute = request.minute ?: 0
         if (title.isBlank() || hour == null) {
@@ -486,7 +512,7 @@ class PhoneActionExecutor(
             )
         }
         val cal = Calendar.getInstance().apply {
-            add(Calendar.DAY_OF_YEAR, request.dayOffset ?: 0)
+            add(Calendar.DAY_OF_YEAR, (request.dayOffset ?: 0).coerceIn(0, 366))
             set(Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
             set(Calendar.MINUTE, minute.coerceIn(0, 59))
             set(Calendar.SECOND, 0)
@@ -570,11 +596,14 @@ class PhoneActionExecutor(
 
     private suspend fun executeOpenApp(appName: String): PhoneActionExecutionResult {
         val pm = context.packageManager
-        val normTarget = CompressionUtil.normalizeText(appName)
+        val normTarget = CompressionUtil.normalizeText(appName).trim()
+        if (normTarget.length < 2) {
+            return failAndLog("Abrir App", "¿Qué aplicación quieres que abra? Prueba: **abre WhatsApp**.")
+        }
 
         // 1) Check common curated package aliases (covered by <queries> in AndroidManifest.xml)
         val knownPkg = KNOWN_PACKAGES.entries.firstOrNull { (alias, _) ->
-            normTarget.contains(alias) || alias.contains(normTarget)
+            normTarget == alias || normTarget.split(Regex("\\s+")).contains(alias)
         }?.value
 
         var launchIntent: Intent? = knownPkg?.let { pkg ->
@@ -593,7 +622,7 @@ class PhoneActionExecutor(
             }
             val match = activities.firstOrNull { ri ->
                 val label = CompressionUtil.normalizeText(ri.loadLabel(pm).toString())
-                label == normTarget || label.contains(normTarget) || normTarget.contains(label)
+                label == normTarget || (normTarget.length >= 3 && label.contains(normTarget))
             }
             if (match != null) {
                 resolvedLabel = match.loadLabel(pm).toString()
@@ -633,8 +662,11 @@ class PhoneActionExecutor(
     }
 
     private suspend fun executeSetAlarm(request: PhoneActionRequest): PhoneActionExecutionResult {
-        val hour = (request.hour ?: return failAndLog("Alarma", "No entendí la hora de la alarma.")).coerceIn(0, 23)
-        val minute = (request.minute ?: 0).coerceIn(0, 59)
+        val hour = request.hour ?: return failAndLog("Alarma", "No entendí la hora de la alarma.")
+        val minute = request.minute ?: 0
+        if (hour !in 0..23 || minute !in 0..59) {
+            return failAndLog("Alarma", "Esa hora no es válida (${hour}:${minute}). Prueba: **pon una alarma a las 7:30**.")
+        }
         val label = request.body.ifBlank { "Alarma Aegis Core" }
         val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
             putExtra(AlarmClock.EXTRA_HOUR, hour)
@@ -652,7 +684,10 @@ class PhoneActionExecutor(
     }
 
     private suspend fun executeSetTimer(request: PhoneActionRequest): PhoneActionExecutionResult {
-        val secs = (request.durationSeconds ?: return failAndLog("Temporizador", "No entendí la duración del temporizador.")).coerceAtLeast(1)
+        val secs = request.durationSeconds ?: return failAndLog("Temporizador", "No entendí la duración del temporizador.")
+        if (secs !in 1..86_400) {
+            return failAndLog("Temporizador", "La duración debe estar entre 1 segundo y 24 horas. Prueba: **pon un temporizador de 10 minutos**.")
+        }
         val label = request.body.ifBlank { "Temporizador Aegis Core" }
         val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
             putExtra(AlarmClock.EXTRA_LENGTH, secs)
@@ -672,9 +707,9 @@ class PhoneActionExecutor(
     private suspend fun executeOpenSettings(target: String): PhoneActionExecutionResult {
         val norm = CompressionUtil.normalizeText(target)
         val (action, label) = when {
-            norm.contains("wifi") || norm.contains("wi-fi") || norm.contains("red") ->
+            norm.contains("wifi") || norm.contains("wi-fi") || norm.trim() == "red" ->
                 Settings.ACTION_WIFI_SETTINGS to "Ajustes de Wi-Fi"
-            norm.contains("bluetooth") || norm.contains("bt") ->
+            norm.contains("bluetooth") || norm.trim() == "bt" ->
                 Settings.ACTION_BLUETOOTH_SETTINGS to "Ajustes de Bluetooth"
             norm.contains("pantalla") || norm.contains("brillo") ->
                 Settings.ACTION_DISPLAY_SETTINGS to "Ajustes de Pantalla"
@@ -702,10 +737,11 @@ class PhoneActionExecutor(
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
                     "Volumen multimedia **reducido**."
                 }
-                else -> {
+                norm.contains("sube") || norm.contains("subir") || norm.contains("aumenta") || norm.contains("mas") || norm.contains("desmute") || norm.contains("activa el sonido") -> {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
                     "Volumen multimedia **aumentado**."
                 }
+                else -> return failAndLog("Volumen", "¿Quieres que **suba**, **baje** o **silencie** el volumen?")
             }
             connectorsManager.logAudit(
                 service = "Volumen",
@@ -831,6 +867,18 @@ class PhoneActionExecutor(
 
         /** Minimum digits to prepare a call/SMS (allows short codes like 112). */
         private const val MIN_PHONE_DIGITS = 3
+
+        private const val MAX_PAYLOAD_CHARS = 50_000
+
+        private val EMAIL_REGEX = Regex("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
+
+        // Negación o pregunta explicativa delante del verbo de acción (texto ya normalizado, sin acentos).
+        private val negatedOrQuestionRegex = Regex(
+            "\\b(?:no|nunca|jamas|tampoco|sin)\\s+(?:\\w+\\s+){0,2}?(?:enciende|enciendas|apaga|apagues|pon|pongas|crea|crees|llama|llames|llamar|envia|envies|manda|mandes|abre|abras|activa|actives|desactiva|programa|configura|marca|comparte|copia)\\b" +
+                "|\\bcomo\\s+se\\s+(?:llama|hace|pone|crea|envia|manda|abre)\\b" +
+                "|\\bque\\s+(?:pasa|pasaria|ocurre)\\s+si\\b" +
+                "|\\bse\\s+llama\\s+(?:a|al)\\b"
+        )
 
         internal fun phoneDigits(target: String): String = target.filter { it.isDigit() }
 
@@ -978,6 +1026,10 @@ class PhoneActionExecutor(
          */
         fun detectCommand(rawInput: String, norm: String): PhoneActionRequest? {
             val trimmed = stripWakePrefix(rawInput.trim())
+            // «no enciendas la linterna», «¿cómo se llama a…?», «qué pasa si llamas a…»:
+            // son negaciones o preguntas, no órdenes. Sin esto, las regex sin anclar
+            // disparaban la acción dentro de cualquier frase.
+            if (negatedOrQuestionRegex.containsMatchIn(norm)) return null
 
             // Copy/share first: their payload is literal text, never a command.
             detectPayloadCommand(trimmed)?.let { return it }
@@ -1027,10 +1079,20 @@ class PhoneActionExecutor(
             alarmRegex.find(trimmed)?.let { m ->
                 var hour = m.groupValues[1].toIntOrNull() ?: return@let
                 val min = m.groupValues[2].toIntOrNull() ?: 0
+                if (hour !in 0..23 || min !in 0..59) return@let
                 val ampm = m.groupValues[3].lowercase()
                 if (ampm == "pm" && hour in 1..11) hour += 12
                 if (ampm == "am" && hour == 12) hour = 0
-                val label = m.groupValues[4].trim()
+                var label = m.groupValues[4].trim()
+                val labelNorm = CompressionUtil.normalizeText(label)
+                when {
+                    labelNorm.startsWith("la tarde") || labelNorm.startsWith("la noche") -> {
+                        if (hour in 1..11) hour += 12
+                        label = label.drop(8).trim().trimStart(',', ' ')
+                    }
+                    labelNorm.startsWith("la manana") -> label = label.drop(9).trim().trimStart(',', ' ')
+                    labelNorm.startsWith("la madrugada") -> label = label.drop(12).trim().trimStart(',', ' ')
+                }
                 return PhoneActionRequest(
                     kind = PhoneActionKind.SET_ALARM,
                     target = String.format("%02d:%02d", hour, min),
@@ -1050,6 +1112,7 @@ class PhoneActionExecutor(
                     unit.startsWith("m") -> amount * 60
                     else -> amount
                 }
+                if (secs !in 1..86_400) return@let
                 val label = m.groupValues[3].trim()
                 return PhoneActionRequest(
                     kind = PhoneActionKind.SET_TIMER,

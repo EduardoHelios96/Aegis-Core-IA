@@ -45,6 +45,7 @@ import com.example.data.model.MacroActionType
 import com.example.data.model.MacroDefinitionUi
 import com.example.data.model.MessageSender
 import com.example.data.model.PendingCustomToolProposal
+import com.example.data.model.PendingEvolutionSearch
 import com.example.data.model.PendingPermissionChange
 import com.example.data.model.PendingPhoneAction
 import com.example.data.model.PendingSyncTaskUi
@@ -96,6 +97,7 @@ import com.example.domain.evolution.AutonomousEvolutionRunner
 import com.example.domain.evolution.BackgroundEvolutionScheduler
 import com.example.domain.evolution.EvolutionEngine
 import com.example.domain.evolution.LearningAgendaPlanner
+import com.example.domain.evolution.SelfImprovementEngine
 import com.example.domain.evolution.SelfReflectionEngine
 import com.example.domain.evolution.UserTwinManager
 import com.example.domain.web.PublicKnowledgeClient
@@ -113,6 +115,9 @@ import org.json.JSONObject
 
 /** Una acción pendiente de confirmación caduca a los 30 minutos de crearse. */
 private const val PENDING_ACTION_TTL_MS: Long = 30L * 60L * 1000L
+
+/** Tope de recuerdos episódicos guardados (correcciones y perfil no se retiran). */
+private const val MAX_EPISODIC_MEMORIES: Int = 200
 
 data class LearnResult(
     val articleTitle: String,
@@ -541,6 +546,16 @@ class AegisRepository(private val context: Context) {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    /** Wifi (o ethernet) real, para no gastar datos móviles aprendiendo. */
+    fun isWifiConnected(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
     fun getDeviceDiagnostics(): DeviceDiagnostics {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
@@ -665,7 +680,9 @@ class AegisRepository(private val context: Context) {
 
         // Refresh constitution cache & observe User Twin locally on IO
         refreshConstitutionHeaderCache()
-        userTwinManager.observeUserPrompt(rawText)
+        if (backgroundLearningPrefs.current.selfLearningEnabled) {
+            userTwinManager.observeUserPrompt(rawText)
+        }
 
         val response = agentOrchestrator.processUserGoal(
             rawInput = rawText.trim(),
@@ -781,6 +798,7 @@ class AegisRepository(private val context: Context) {
                         pendingPermissionChange = response.pendingPermissionChange,
                         harvestProgress = response.harvestProgress,
                         pendingToolProposal = response.pendingToolProposal,
+                        pendingEvolutionSearch = response.pendingEvolutionSearch,
                         pendingPhoneAction = response.pendingPhoneAction,
                         ragTelemetry = response.ragTelemetry,
                         userFeedback = 0,
@@ -824,6 +842,7 @@ class AegisRepository(private val context: Context) {
                 pendingPermissionChange = message.pendingPermissionChange,
                 harvestProgress = message.harvestProgress,
                 pendingToolProposal = message.pendingToolProposal,
+                pendingEvolutionSearch = message.pendingEvolutionSearch,
                 pendingPhoneAction = message.pendingPhoneAction,
                 ragTelemetry = message.ragTelemetry,
                 userFeedback = clamped,
@@ -831,19 +850,40 @@ class AegisRepository(private val context: Context) {
             )
             chatDao.updateUiMetaJson(message.id, updatedMeta)
 
-            // Tune confidence of RAG articles cited in this reply
-            val delta = when {
-                clamped > 0 -> 0.05f
-                clamped < 0 -> -0.06f
+            // Auto-evaluación acotada y reversible: cambiar la valoración
+            // deshace el ajuste anterior (delta = nuevo - anterior). Con el
+            // auto-aprendizaje apagado solo se guarda la valoración.
+            if (!backgroundLearningPrefs.current.selfLearningEnabled) {
+                return@withContext
+            }
+            fun deltaFor(value: Int): Float = when {
+                value > 0 -> 0.05f
+                value < 0 -> -0.06f
                 else -> 0f
             }
+            val delta = deltaFor(clamped) - deltaFor(prev)
+            var tunedTitles = listOf<String>()
             if (delta != 0f) {
-                message.citedArticleIds.forEach { artId ->
-                    val art = knowledgeDao.getById(artId) ?: return@forEach
+                tunedTitles = message.citedArticleIds.mapNotNull { artId ->
+                    val art = knowledgeDao.getById(artId) ?: return@mapNotNull null
                     val nextConf = (art.confidenceScore + delta).coerceIn(0.25f, 1.0f)
                     knowledgeDao.update(art.copy(confidenceScore = nextConf, updatedAtMs = System.currentTimeMillis()))
+                    art.title
                 }
             }
+            val adjustmentNote = when {
+                clamped > 0 -> "👍 subió la prioridad de ${tunedTitles.size} ficha(s) citada(s)"
+                clamped < 0 -> "👎 bajó la prioridad de ${tunedTitles.size} ficha(s) citada(s); si la respuesta era larga, tiendo a responder más corto"
+                else -> "Valoración retirada: ajuste anterior revertido"
+            }
+            backgroundLearningPrefs.recordAdjustment(adjustmentNote)
+            connectorsManager.logAudit(
+                service = "Auto-Evaluación",
+                operation = AuditOperation.KNOWLEDGE,
+                decision = AuditDecision.ALLOWED,
+                reason = adjustmentNote,
+                detail = tunedTitles.joinToString(", ").take(160)
+            )
 
             if (clamped > 0 && prev <= 0) {
                 userTwinManager.applyFeedbackSignal(positive = true, replyContent = message.content)
@@ -986,6 +1026,28 @@ class AegisRepository(private val context: Context) {
     ): Long = withContext(Dispatchers.IO) {
         val clean = factText.trim()
         val resolvedCat = category ?: EpisodicMemoryEngine.classifyCategory(clean)
+        // Tope de almacenamiento: 200 recuerdos. Al llegar, se retira el más
+        // antiguo de contexto/preferencia (nunca correcciones ni perfil) y
+        // queda registrado en auditoría; todo sigue visible/borrable en Cerebro.
+        val existingMemories = infiniteBrainStore.getAllEpisodicOnce()
+        if (existingMemories.size >= MAX_EPISODIC_MEMORIES) {
+            val evictable = existingMemories
+                .filter {
+                    it.category != EpisodicCategory.CORRECCION.name &&
+                        it.category != EpisodicCategory.PERFIL.name
+                }
+                .minByOrNull { it.updatedAtMs }
+            if (evictable != null) {
+                infiniteBrainStore.deleteEpisodic(evictable.id)
+                connectorsManager.logAudit(
+                    service = "Memoria Episódica",
+                    operation = AuditOperation.KNOWLEDGE,
+                    decision = AuditDecision.SANITIZED,
+                    reason = "Tope de $MAX_EPISODIC_MEMORIES recuerdos: retirado el más antiguo",
+                    detail = evictable.keyLabel
+                )
+            }
+        }
         val resolvedKey = keyLabel?.trim().takeIf { !it.isNullOrBlank() } ?: EpisodicMemoryEngine.deriveKeyLabel(clean)
         val id = infiniteBrainStore.insertEpisodic(
             EpisodicMemoryEntity(
@@ -1065,6 +1127,13 @@ class AegisRepository(private val context: Context) {
             }
 
             EpisodicCommandKind.CORRECTION -> {
+                if (!backgroundLearningPrefs.current.selfLearningEnabled) {
+                    return AgentResponseEnvelope(
+                        content = "Tienes razón, perdona. No guardé la corrección porque el **auto-aprendizaje está apagado**; enciéndelo en Cerebro si quieres que la recuerde.",
+                        engineBadge = "Auto-aprendizaje OFF",
+                        compactSocial = true
+                    )
+                }
                 if (cmd.factText.isBlank()) {
                     return AgentResponseEnvelope(
                         content = "Tienes razón, perdona. ¿Cuál es el dato correcto? Escríbelo así: *«corrección: ...»* y lo guardo para no repetir el error.",
@@ -1698,10 +1767,12 @@ class AegisRepository(private val context: Context) {
     }
 
     fun syncBackgroundEvolutionSchedule() {
+        val config = backgroundLearningPrefs.current
         BackgroundEvolutionScheduler.syncSchedule(
             context = context,
-            config = backgroundLearningPrefs.current,
-            airGapped = prefs.airGappedMode.value
+            config = config,
+            // Sin auto-aprendizaje no se programa ningún ciclo.
+            airGapped = prefs.airGappedMode.value || !config.selfLearningEnabled
         )
     }
 
@@ -1712,76 +1783,304 @@ class AegisRepository(private val context: Context) {
         )
     }
 
+    /**
+     * Comando de evolución: 1) autodiagnóstico local, 2) propuestas locales
+     * (autorreflexión sin red), 3) online solo con permiso en el momento
+     * (tarjeta HITL) salvo aprendizaje en segundo plano ya activado por
+     * Eduardo, que es su ajuste explícito de aprendizaje online.
+     */
     private suspend fun handleAutonomousEvolutionFromChat(): AgentResponseEnvelope {
-        if (prefs.airGappedMode.value) {
-            return AgentResponseEnvelope(
-                content = "El modo **Air-Gapped** está activo, así que no puedo salir a buscar conocimiento para evolucionar.\nDesactívalo en **Seguridad** si deseas autorizar la auto-evolución.",
-                engineBadge = ExecutionMode.AIR_GAPPED.badgeLabel,
-                isSecurityBlocked = true,
-                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Ir a Seguridad")
-            )
-        }
-        val queryMode = prefs.queryEngineMode.value
-        if (queryMode == QueryEngineMode.OFFLINE) {
-            return AgentResponseEnvelope(
-                content = "El motor actual está en **OFFLINE LOCAL**. Cambia el selector superior a **Auto**, **Wikipedia**, **DuckDuckGo** o **arXiv** para que pueda buscar y aprender.",
-                engineBadge = QueryEngineMode.OFFLINE.badgeLabel,
-                compactSocial = true
-            )
-        }
-        if (resourceGovernor.refreshTelemetry().effectiveProfile == com.example.data.model.ResourceProfile.ECO) {
-            return AgentResponseEnvelope(
-                content = "El **Gobernador de Recursos** está en modo **ECO** para ahorrar batería/RAM. Cambia a **BALANCEADO** o **TURBO** para ejecutar la evolución autónoma.",
-                engineBadge = "ECO · PAUSA",
-                compactSocial = true,
-                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Ajustar en Seguridad")
-            )
-        }
-        if (!isNetworkAvailable()) {
-            return AgentResponseEnvelope(
-                content = "No detecto conexión a internet ahora mismo. Activa Wi-Fi o datos para iniciar un ciclo de auto-evolución.",
-                engineBadge = "SIN RED",
-                compactSocial = true
-            )
-        }
-
-        val articles = knowledgeDao.getAllArticlesOnce()
-        val recent = chatDao.getRecentMessagesOnce(limit = 40)
-        val twin = userTwinManager.getProfileOnce()
         val bgConfig = backgroundLearningPrefs.current
-        val goals = LearningAgendaPlanner.planGoals(
-            articles = articles,
-            recentMessagesNewestFirst = recent,
-            userTwin = twin,
-            focusTopics = bgConfig.autoFocusTopics,
-            maxGoals = 3
+        val diagnosis = buildSelfDiagnosis(bgConfig)
+
+        // Autorreflexión local (sin red): sinapsis y propuestas pendientes
+        // de aprobación; nunca aplica cambios de comportamiento sola.
+        var proposalsCreated = 0
+        if (bgConfig.selfLearningEnabled && !prefs.airGappedMode.value) {
+            val recentUi = chatDao.getRecentMessagesOnce(limit = 40).map { it.toUi() }
+            proposalsCreated = runCatching {
+                selfReflectionEngine.runConsolidation(
+                    recentMessages = recentUi,
+                    allowOnlineGemini = false
+                ).proposalsCreated
+            }.getOrDefault(0)
+        }
+
+        val toolProposal = diagnosis.proposedTool
+            ?.takeIf { bgConfig.selfLearningEnabled && prefs.toolForgeEnabled.value }
+            ?.let {
+                com.example.data.model.PendingCustomToolProposal(
+                    proposalId = java.util.UUID.randomUUID().toString(),
+                    tool = it
+                )
+            }
+        val toolNote = when {
+            toolProposal != null ->
+                "Te propongo además una herramienta propia en la tarjeta de abajo; solo se guarda si la apruebas."
+            diagnosis.proposedTool != null && !prefs.toolForgeEnabled.value ->
+                "Detecté que una checklist de revisión te ayudaría, pero el permiso «Auto-generar herramientas» está en OFF; actívalo en Seguridad si quieres que te la proponga."
+            else -> ""
+        }
+
+        fun localReport(onlineNote: String): AgentResponseEnvelope =
+            AgentResponseEnvelope(
+                content = SelfImprovementEngine.formatReport(
+                    diagnosis = diagnosis,
+                    onlineNote = listOf(onlineNote, toolNote).filter { it.isNotBlank() }
+                        .joinToString("\n"),
+                    proposalsCreated = proposalsCreated,
+                    toolProposed = toolProposal != null
+                ),
+                engineBadge = "AUTO-MEJORA · LOCAL",
+                planSteps = diagnosis.goals.mapIndexed { idx, g ->
+                    PlanStep(idx + 1, g.topic, g.sourceHint.label, PlanStepStatus.PENDING, g.reason)
+                },
+                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver Cerebro"),
+                pendingToolProposal = toolProposal
+            )
+
+        if (!bgConfig.selfLearningEnabled) {
+            return localReport(
+                "El **auto-aprendizaje está apagado**, así que no busco fuera ni guardo nada nuevo. " +
+                    "Puedes encenderlo en **Cerebro → Aprendizaje en segundo plano**."
+            )
+        }
+        if (!diagnosis.hasSearchableGaps) {
+            return localReport("Sin carencias concretas no salgo a internet: informe solo local.")
+        }
+        if (diagnosis.draftCount >= SelfImprovementEngine.MAX_UNVERIFIED_DRAFTS) {
+            return localReport(
+                "Ya hay ${diagnosis.draftCount} fichas borrador sin verificar (tope " +
+                    "${SelfImprovementEngine.MAX_UNVERIFIED_DRAFTS}). Revisa o borra algunas en Cerebro " +
+                    "antes de aprender más; no busco nada ahora."
+            )
+        }
+        val sessionUsed = AutonomousEvolutionRunner.sessionSearchesUsed()
+        if (sessionUsed >= SelfImprovementEngine.MAX_SEARCHES_PER_SESSION) {
+            return localReport(
+                "Ya hice $sessionUsed búsquedas en esta sesión (tope " +
+                    "${SelfImprovementEngine.MAX_SEARCHES_PER_SESSION}). Informe solo local por ahora."
+            )
+        }
+        val goals = diagnosis.goals.take(
+            SelfImprovementEngine.MAX_SEARCHES_PER_SESSION - sessionUsed
         )
 
+        // Bloqueos que impiden salir: informe local + oferta de buscar.
+        val blockedNote = when {
+            prefs.airGappedMode.value ->
+                "El modo **Air-Gapped** está activo: no puedo salir a buscar. Informe solo local; " +
+                    "desactívalo en Seguridad si quieres que busque estos temas."
+            prefs.queryEngineMode.value == QueryEngineMode.OFFLINE ->
+                "El motor está en **OFFLINE LOCAL**: no salgo a buscar. Informe solo local; " +
+                    "cambia el selector a Auto si quieres que busque estos temas."
+            resourceGovernor.refreshTelemetry().effectiveProfile ==
+                com.example.data.model.ResourceProfile.ECO ->
+                "El Gobernador de Recursos está en **ECO** (batería): pospongo la búsqueda. Informe solo local."
+            !isNetworkAvailable() ->
+                "No detecto conexión a internet: informe solo local. Cuando haya red, dime «evoluciona» y te pediré permiso para buscar."
+            bgConfig.onlyOnWifi && !isWifiConnected() ->
+                "Tienes «solo con wifi» activado y ahora no hay wifi: no gasto datos móviles. " +
+                    "Informe solo local; con wifi te pediré permiso para buscar."
+            else -> null
+        }
+        if (blockedNote != null) return localReport(blockedNote)
+
+        // Ajuste explícito ya activado por Eduardo: aprendizaje online en
+        // segundo plano. En ese caso busca ya, con los mismos topes.
         if (bgConfig.backgroundLearningEnabled) {
-            BackgroundEvolutionScheduler.enqueueImmediate(context = context, onlyOnWifi = bgConfig.onlyOnWifi)
-            val goalBullets = goals.joinToString("\n") { "• **${it.topic}** — ${it.reason} (${it.sourceHint.label})" }
+            val outcome = AutonomousEvolutionRunner.runCycle(
+                context = context,
+                triggerSource = "chat-preaprobado",
+                isManualOverride = true,
+                approvedGoals = goals
+            )
             return AgentResponseEnvelope(
-                content = "Agenda lista (**${goals.size}** meta(s)). Lancé el ciclo de **Auto-Evolución** en segundo plano con WorkManager:\n\n$goalBullets\n\nTe avisaré con una notificación discreta cuando termine.",
-                engineBadge = "AUTO-EVOLUCIÓN · BG",
-                planSteps = goals.mapIndexed { idx, g ->
-                    PlanStep(idx + 1, g.topic, g.sourceHint.label, PlanStepStatus.RUNNING, g.reason)
-                },
-                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver Cerebro")
+                content = SelfImprovementEngine.formatReport(
+                    diagnosis = diagnosis,
+                    onlineNote = listOf(
+                        "Busqué sin preguntarte porque tienes activado el aprendizaje online " +
+                            "en segundo plano (tu ajuste explícito). Resultado: ${outcome.summary}",
+                        toolNote
+                    ).filter { it.isNotBlank() }.joinToString("\n"),
+                    learnedTitles = outcome.learnedTitles,
+                    searchedTopics = outcome.searchedTopics,
+                    proposalsCreated = proposalsCreated + outcome.proposalsCreated,
+                    toolProposed = toolProposal != null
+                ),
+                engineBadge = "AUTO-MEJORA · ONLINE",
+                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver Cerebro"),
+                pendingToolProposal = toolProposal
             )
         }
 
-        // Background mode is OFF -> execute foreground cycle with live progress card in chat
-        val initProgress = HarvestProgressSummary(
-            topic = "Auto-Evolución Autónoma",
-            totalSteps = goals.size.coerceAtLeast(1),
-            completedSteps = 0,
-            currentLabel = "Ejecutando agenda (${goals.joinToString { it.topic }})..."
+        // Sin permiso previo: tarjeta de confirmación con lo que buscaría.
+        val pending = PendingEvolutionSearch(
+            requestId = java.util.UUID.randomUUID().toString(),
+            topics = goals.map { it.topic },
+            reasons = goals.map { it.reason },
+            sourceHints = goals.map { it.sourceHint.label },
+            summary = "Buscar ${goals.size} tema(s) en fuentes públicas",
+            warning = "Lo aprendido se guarda como ficha borrador sin verificar, con fuente y fecha " +
+                "y confianza baja. Nunca sobrescribe datos confirmados ni tus correcciones. " +
+                "Tope: ${SelfImprovementEngine.MAX_SEARCHES_PER_SESSION} búsquedas por sesión" +
+                if (bgConfig.onlyOnWifi) ", solo con wifi." else "."
         )
-        val msgId = chatDao.insert(
+        connectorsManager.logAudit(
+            service = "Auto-Mejora",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.PENDING_HITL,
+            reason = "Búsqueda online de auto-aprendizaje esperando permiso",
+            detail = goals.joinToString(", ") { it.topic }
+        )
+        return AgentResponseEnvelope(
+            content = SelfImprovementEngine.formatReport(
+                diagnosis = diagnosis,
+                onlineNote = listOf(
+                    "**¿Busco estos temas fuera?** Revisa la tarjeta y pulsa «Sí, busca» solo si estás de acuerdo. " +
+                        "Sin tu sí no salgo a internet.",
+                    toolNote
+                ).filter { it.isNotBlank() }.joinToString("\n"),
+                proposalsCreated = proposalsCreated,
+                toolProposed = toolProposal != null
+            ),
+            engineBadge = "AUTO-MEJORA · CONFIRMACIÓN",
+            planSteps = goals.mapIndexed { idx, g ->
+                PlanStep(
+                    idx + 1, g.topic, g.sourceHint.label,
+                    PlanStepStatus.AWAITING_APPROVAL, g.reason
+                )
+            },
+            inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver Cerebro"),
+            pendingToolProposal = toolProposal,
+            pendingEvolutionSearch = pending
+        )
+    }
+
+    private suspend fun buildSelfDiagnosis(
+        bgConfig: BackgroundLearningConfig
+    ): SelfImprovementEngine.Diagnosis {
+        val recentEntities = chatDao.getRecentMessagesOnce(limit = 60)
+        return SelfImprovementEngine.diagnose(
+            articles = knowledgeDao.getAllArticlesOnce(),
+            recentMessages = recentEntities.map { it.toUi() },
+            recentMessageEntities = recentEntities,
+            episodicMemories = infiniteBrainStore.getAllEpisodicOnce(),
+            auditLogs = auditLogDao.getAllOnce().take(200),
+            proposals = db.evolutionProposalDao().getAllOnce(),
+            customTools = infiniteBrainStore.getAllCustomToolsOnce(),
+            macros = infiniteBrainStore.getAllMacrosOnce(),
+            userTwin = userTwinManager.getProfileOnce(),
+            focusTopics = bgConfig.autoFocusTopics
+        )
+    }
+
+    /**
+     * Resuelve la tarjeta HITL de búsqueda online. Al aprobar se revalidan
+     * caducidad, auto-aprendizaje, Air-Gap, modo offline, wifi y tope de
+     * sesión, y solo se buscan los temas exactos de la tarjeta.
+     */
+    suspend fun resolveEvolutionSearch(
+        message: ChatMessageUi,
+        approve: Boolean
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val pending = message.pendingEvolutionSearch
+            ?: return@withContext Result.failure(IllegalStateException("Tarjeta no encontrada."))
+        if (pending.resolved) {
+            return@withContext Result.failure(IllegalStateException("Esta tarjeta ya se resolvió."))
+        }
+        val expired = approve && isPendingActionExpired(pending.createdAtMs)
+        val effectiveApprove = approve && !expired
+        val updated = pending.copy(resolved = true, approved = effectiveApprove)
+        chatDao.updateUiMetaJson(
+            message.id,
+            encodeUiMeta(
+                showBadge = message.showEngineBadge,
+                defaultPlanExpanded = message.defaultPlanExpanded,
+                compactSocial = message.compactSocial,
+                inlineAction = message.inlineAction,
+                learnedCard = message.learnedCard,
+                attachedFile = message.attachedFile,
+                secondaryActions = message.secondaryActions,
+                capabilitiesCard = message.capabilitiesCard,
+                utilityCard = message.utilityCard,
+                pendingPermissionChange = message.pendingPermissionChange,
+                harvestProgress = message.harvestProgress,
+                pendingToolProposal = message.pendingToolProposal,
+                pendingEvolutionSearch = updated,
+                pendingPhoneAction = message.pendingPhoneAction,
+                ragTelemetry = message.ragTelemetry,
+                userFeedback = message.userFeedback,
+                citedArticleIds = message.citedArticleIds
+            )
+        )
+        if (!effectiveApprove) {
+            val note = if (expired) {
+                "La tarjeta caducó (30 minutos): no busqué nada. Dime «evoluciona» para un plan nuevo."
+            } else {
+                "Cancelado: no busqué nada fuera. El informe local sigue arriba."
+            }
+            connectorsManager.logAudit(
+                service = "Auto-Mejora",
+                operation = AuditOperation.KNOWLEDGE,
+                decision = AuditDecision.BLOCKED,
+                reason = if (expired) "Tarjeta de búsqueda caducada" else "Búsqueda online rechazada por el usuario (HITL)",
+                detail = pending.topics.joinToString(", ")
+            )
+            insertSystemChatMessage(note, "AUTO-MEJORA · CANCELADO")
+            return@withContext Result.success(note)
+        }
+
+        val bgConfig = backgroundLearningPrefs.current
+        val blocked = when {
+            !bgConfig.selfLearningEnabled -> "el auto-aprendizaje está apagado"
+            prefs.airGappedMode.value -> "el modo Air-Gapped está activo"
+            prefs.queryEngineMode.value == QueryEngineMode.OFFLINE -> "el motor está en OFFLINE LOCAL"
+            !isNetworkAvailable() -> "no hay conexión"
+            bgConfig.onlyOnWifi && !isWifiConnected() -> "«solo con wifi» está activado y no hay wifi"
+            else -> null
+        }
+        if (blocked != null) {
+            val note = "No busqué nada: $blocked."
+            insertSystemChatMessage(note, "AUTO-MEJORA · BLOQUEADO")
+            return@withContext Result.success(note)
+        }
+
+        val goals = pending.topics.take(SelfImprovementEngine.MAX_SEARCHES_PER_SESSION)
+            .mapIndexed { idx, topic ->
+                com.example.domain.evolution.LearningGoal(
+                    topic = topic,
+                    reason = pending.reasons.getOrNull(idx) ?: "Aprobado en tarjeta",
+                    sourceHint = LearningAgendaPlanner.inferSourceHint(topic),
+                    priority = 100 - idx
+                )
+            }
+        connectorsManager.logAudit(
+            service = "Auto-Mejora",
+            operation = AuditOperation.KNOWLEDGE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Búsqueda online aprobada por el usuario (HITL)",
+            detail = pending.topics.joinToString(", ")
+        )
+        val outcome = AutonomousEvolutionRunner.runCycle(
+            context = context,
+            triggerSource = "chat-aprobado",
+            isManualOverride = true,
+            approvedGoals = goals
+        )
+        val diagnosis = buildSelfDiagnosis(bgConfig)
+        val report = SelfImprovementEngine.formatReport(
+            diagnosis = diagnosis,
+            onlineNote = "Resultado de la búsqueda aprobada: ${outcome.summary}",
+            learnedTitles = outcome.learnedTitles,
+            searchedTopics = outcome.searchedTopics,
+            proposalsCreated = outcome.proposalsCreated
+        )
+        chatDao.insert(
             ChatMessageEntity(
                 sender = MessageSender.AGENT.name,
-                content = "Iniciando ciclo de **Auto-Evolución** en primer plano (**${goals.size}** meta(s) detectada(s)):",
-                engineBadge = "AUTO-EVOLUCIÓN",
+                content = report,
+                engineBadge = "AUTO-MEJORA · INFORME",
                 timestampMs = System.currentTimeMillis(),
                 planStepsJson = "",
                 sourcesCitedCsv = "",
@@ -1791,50 +2090,20 @@ class AegisRepository(private val context: Context) {
                     showBadge = true,
                     defaultPlanExpanded = false,
                     compactSocial = false,
-                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver en Cerebro"),
-                    learnedCard = null,
-                    harvestProgress = initProgress
+                    inlineAction = ChatInlineAction(
+                        InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver borradores en Cerebro"
+                    ),
+                    learnedCard = null
                 )
             )
         )
-
-        val outcome = AutonomousEvolutionRunner.runCycle(
-            context = context,
-            triggerSource = "chat",
-            isManualOverride = true
-        )
-        val finalProgress = HarvestProgressSummary(
-            topic = "Auto-Evolución Autónoma",
-            totalSteps = outcome.goalsPlanned.size.coerceAtLeast(1),
-            completedSteps = outcome.goalsPlanned.size.coerceAtLeast(1),
-            currentLabel = outcome.summary.ifBlank { outcome.skippedReason },
-            addedCount = outcome.addedCount,
-            mergedCount = outcome.mergedCount,
-            isFinished = true,
-            hasError = !outcome.executed,
-            completedTitles = outcome.learnedTitles
-        )
-        chatDao.updateUiMetaJson(
-            messageId = msgId,
-            uiMetaJson = encodeUiMeta(
-                showBadge = true,
-                defaultPlanExpanded = false,
-                compactSocial = false,
-                inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver en Cerebro"),
-                learnedCard = null,
-                harvestProgress = finalProgress
-            )
-        )
-        return AgentResponseEnvelope(
-            content = outcome.summary.ifBlank { outcome.skippedReason },
-            engineBadge = "AUTO-EVOLUCIÓN",
-            harvestProgress = finalProgress,
-            alreadyInsertedInChat = true
-        )
+        Result.success(outcome.summary)
     }
+
 
     private suspend fun autoCacheOnlineAnswer(query: String, answer: String, engineLabel: String): Boolean =
         withContext(resourceGovernor.ioDispatcher()) {
+            if (!backgroundLearningPrefs.current.selfLearningEnabled) return@withContext false
             if (resourceGovernor.shouldPauseBackgroundTasks()) return@withContext false
             val cleanTitle = query.trim().trim('¿', '?', '¡', '!', ' ').replaceFirstChar { it.uppercase() }.take(72)
             if (cleanTitle.length < 4) return@withContext false
@@ -2201,6 +2470,7 @@ class AegisRepository(private val context: Context) {
                     pendingPermissionChange = message.pendingPermissionChange,
                     harvestProgress = message.harvestProgress,
                     pendingToolProposal = message.pendingToolProposal,
+                    pendingEvolutionSearch = message.pendingEvolutionSearch,
                     pendingPhoneAction = updated,
                     ragTelemetry = message.ragTelemetry,
                     userFeedback = message.userFeedback,
@@ -2327,6 +2597,7 @@ class AegisRepository(private val context: Context) {
             utilityCard = message.utilityCard,
             pendingPermissionChange = updatedPending,
             pendingToolProposal = message.pendingToolProposal,
+            pendingEvolutionSearch = message.pendingEvolutionSearch,
             pendingPhoneAction = message.pendingPhoneAction,
             ragTelemetry = message.ragTelemetry,
             userFeedback = message.userFeedback,
@@ -2420,6 +2691,7 @@ class AegisRepository(private val context: Context) {
             pendingPermissionChange = message.pendingPermissionChange,
             harvestProgress = message.harvestProgress,
             pendingToolProposal = updatedProposal,
+            pendingEvolutionSearch = message.pendingEvolutionSearch,
             pendingPhoneAction = message.pendingPhoneAction,
             ragTelemetry = message.ragTelemetry,
             userFeedback = message.userFeedback,
@@ -2938,7 +3210,8 @@ class AegisRepository(private val context: Context) {
             personaHint = personaHint,
             maxTokenBudget = maxTokenBudget
         )
-        if (pruned.evictedTurns.size >= 2 && !resourceGovernor.shouldPauseBackgroundTasks()) {
+        if (pruned.evictedTurns.size >= 2 && !resourceGovernor.shouldPauseBackgroundTasks() &&
+            backgroundLearningPrefs.current.selfLearningEnabled) {
             val chip = com.example.domain.memory.ConversationSummarizer.summarizeEvictedTurns(pruned.evictedTurns)
             if (chip != null) {
                 runCatching {
@@ -2997,6 +3270,7 @@ class AegisRepository(private val context: Context) {
             pendingPermissionChange = meta.pendingPermissionChange,
             harvestProgress = meta.harvestProgress,
             pendingToolProposal = meta.pendingToolProposal,
+            pendingEvolutionSearch = meta.pendingEvolutionSearch,
             pendingPhoneAction = meta.pendingPhoneAction,
             ragTelemetry = meta.ragTelemetry,
             userFeedback = meta.userFeedback,
@@ -3017,6 +3291,7 @@ class AegisRepository(private val context: Context) {
         val pendingPermissionChange: PendingPermissionChange? = null,
         val harvestProgress: HarvestProgressSummary? = null,
         val pendingToolProposal: PendingCustomToolProposal? = null,
+        val pendingEvolutionSearch: PendingEvolutionSearch? = null,
         val pendingPhoneAction: PendingPhoneAction? = null,
         val ragTelemetry: RagTelemetry? = null,
         val userFeedback: Int = 0,
@@ -3036,6 +3311,7 @@ class AegisRepository(private val context: Context) {
         pendingPermissionChange: PendingPermissionChange? = null,
         harvestProgress: HarvestProgressSummary? = null,
         pendingToolProposal: PendingCustomToolProposal? = null,
+        pendingEvolutionSearch: PendingEvolutionSearch? = null,
         pendingPhoneAction: PendingPhoneAction? = null,
         ragTelemetry: RagTelemetry? = null,
         userFeedback: Int = 0,
@@ -3166,6 +3442,21 @@ class AegisRepository(private val context: Context) {
                     .put("ap", pendingToolProposal.approved)
                     .put("ca", pendingToolProposal.createdAtMs)
                     .put("def", ToolForgeEngine.toJson(pendingToolProposal.tool))
+            )
+        }
+        if (pendingEvolutionSearch != null) {
+            o.put(
+                "es",
+                JSONObject()
+                    .put("id", pendingEvolutionSearch.requestId)
+                    .put("tp", JSONArray(pendingEvolutionSearch.topics))
+                    .put("rs2", JSONArray(pendingEvolutionSearch.reasons))
+                    .put("sh", JSONArray(pendingEvolutionSearch.sourceHints))
+                    .put("su", pendingEvolutionSearch.summary)
+                    .put("wa", pendingEvolutionSearch.warning)
+                    .put("rs", pendingEvolutionSearch.resolved)
+                    .put("ap", pendingEvolutionSearch.approved)
+                    .put("ca", pendingEvolutionSearch.createdAtMs)
             )
         }
         if (pendingPhoneAction != null) {
@@ -3363,6 +3654,26 @@ class AegisRepository(private val context: Context) {
                     createdAtMs = paObj.optLong("ca", 0L)
                 )
             } else null
+            val esObj = o.optJSONObject("es")
+            val evolutionSearch = if (esObj != null) {
+                fun strList(key: String): List<String> {
+                    val arr = esObj.optJSONArray(key) ?: return emptyList()
+                    return (0 until arr.length()).map { arr.optString(it) }
+                        .filter { it.isNotBlank() }
+                }
+                val topics = strList("tp").take(5)
+                if (topics.isEmpty()) null else PendingEvolutionSearch(
+                    requestId = esObj.optString("id"),
+                    topics = topics,
+                    reasons = strList("rs2"),
+                    sourceHints = strList("sh"),
+                    summary = esObj.optString("su"),
+                    warning = esObj.optString("wa"),
+                    resolved = esObj.optBoolean("rs", false),
+                    approved = esObj.optBoolean("ap", false),
+                    createdAtMs = esObj.optLong("ca", 0L)
+                )
+            } else null
             UiMeta(
                 showBadge = o.optBoolean("sb", true),
                 defaultPlanExpanded = o.optBoolean("dp", false),
@@ -3376,6 +3687,7 @@ class AegisRepository(private val context: Context) {
                 pendingPermissionChange = pendingPerm,
                 harvestProgress = harvestProg,
                 pendingToolProposal = toolProposal,
+                pendingEvolutionSearch = evolutionSearch,
                 pendingPhoneAction = phonePending,
                 ragTelemetry = ragTel,
                 userFeedback = o.optInt("uf", 0),

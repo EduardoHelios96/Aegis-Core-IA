@@ -18,13 +18,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -55,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,6 +65,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -88,12 +93,11 @@ import com.example.ui.theme.VoidBlack
 import java.util.Locale
 
 private val liveQuickOrders = listOf(
-    "Oye Aegis, abre WhatsApp",
-    "Toca el botón enviar",
-    "Desliza hacia abajo",
-    "Sube el volumen",
-    "Vuelve atrás",
-    "Hola"
+    "Hola",
+    "¿Qué puedes hacer?",
+    "Mis notas",
+    "¿Qué recuerdas de mí?",
+    "Sube el volumen"
 )
 
 @Composable
@@ -152,18 +156,26 @@ fun LiveModeOverlay(
         }
     }
 
+    var lastSpokenSequenceId by remember { mutableLongStateOf(0L) }
     LaunchedEffect(spokenSequence.first, ttsReady, isMuted) {
+        val sequenceId = spokenSequence.first
         val text = spokenSequence.second
-        if (spokenSequence.first > 0L && text.isNotBlank()) {
-            if (!isMuted && ttsReady) {
-                ttsHolder.value?.speak(
-                    text.take(420),
-                    TextToSpeech.QUEUE_FLUSH,
-                    null,
-                    "aegis_${spokenSequence.first}"
-                )
-            }
+        if (sequenceId <= 0L || text.isBlank() || sequenceId == lastSpokenSequenceId) {
+            return@LaunchedEffect
         }
+        if (isMuted) {
+            // Silenciada a propósito: no repetirla al quitar el silencio.
+            lastSpokenSequenceId = sequenceId
+            return@LaunchedEffect
+        }
+        if (!ttsReady) return@LaunchedEffect
+        lastSpokenSequenceId = sequenceId
+        ttsHolder.value?.speak(
+            text.take(420),
+            TextToSpeech.QUEUE_FLUSH,
+            null,
+            "aegis_$sequenceId"
+        )
     }
 
     val speechLauncher = rememberLauncherForActivityResult(
@@ -190,7 +202,7 @@ fun LiveModeOverlay(
             speechLauncher.launch(intent)
         } catch (_: Exception) {
             onSetOrbState(OrbState.IDLE)
-            onNotify("Reconocimiento de voz no disponible en este emulador. Usa los comandos rápidos de abajo.")
+            onNotify("El reconocimiento de voz no está disponible en este dispositivo. Usa las órdenes rápidas de abajo.")
         }
     }
 
@@ -198,7 +210,7 @@ fun LiveModeOverlay(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) startListening()
-        else onNotify("Permiso de micrófono denegado.")
+        else onNotify("Sin permiso de micrófono no puedo escucharte. Puedes activarlo en Ajustes.")
     }
 
     // Minimalist floating Picture-in-Picture HUD: strictly animated orb + compact network/Air-Gap badge
@@ -210,10 +222,10 @@ fun LiveModeOverlay(
             ExecutionMode.OFFLINE_LOCAL -> AegisCyan
         }
         val pipBadgeLabel = when (executionMode) {
-            ExecutionMode.AIR_GAPPED -> "AIR-GAP"
-            ExecutionMode.ONLINE_GEMINI -> "ONLINE"
+            ExecutionMode.AIR_GAPPED -> "AISLADO"
+            ExecutionMode.ONLINE_GEMINI -> "EN LÍNEA"
             ExecutionMode.ONLINE_NO_NETWORK -> "SIN RED"
-            ExecutionMode.OFFLINE_LOCAL -> "OFFLINE"
+            ExecutionMode.OFFLINE_LOCAL -> "LOCAL"
         }
         Box(
             modifier = Modifier
@@ -305,16 +317,17 @@ fun LiveModeOverlay(
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
-                            text = "AEGIS LIVE HUD",
+                            text = "MODO LIVE",
                             style = MaterialTheme.typography.titleMedium,
                             color = AegisCyan,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Wake word: «${permissions.wakeWord}» · ${executionMode.badgeLabel}",
+                            text = "Palabra de activación: «${permissions.wakeWord}» (aún sin escucha en segundo plano)",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     IconButton(
@@ -327,7 +340,7 @@ fun LiveModeOverlay(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PictureInPictureAlt,
-                            contentDescription = "Minimizar Modo Live en Picture-in-Picture",
+                            contentDescription = "Minimizar Modo Live en ventana flotante",
                             tint = AegisCyan,
                             modifier = Modifier.size(20.dp)
                         )
@@ -340,8 +353,9 @@ fun LiveModeOverlay(
                 ) {
                     Surface(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(50))
-                            .clickable {
+                            .clickable(role = Role.Button) {
                                 ttsHolder.value?.stop()
                                 onActivateAirGapTotal()
                             }
@@ -357,12 +371,12 @@ fun LiveModeOverlay(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.AirplanemodeActive,
-                                contentDescription = "Activar AIR-GAP TOTAL",
+                                contentDescription = null,
                                 tint = ThreatCrimson,
                                 modifier = Modifier.size(13.dp)
                             )
                             Text(
-                                text = "AIR-GAP",
+                                text = "AISLAR TODO",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ThreatCrimson,
                                 fontWeight = FontWeight.Bold,
@@ -389,10 +403,10 @@ fun LiveModeOverlay(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isCameraHudActive) {
-                        StatusPill(label = "CÁMARA HUD ACTIVA", accent = AegisCyan)
+                        StatusPill(label = "CÁMARA ACTIVA", accent = AegisCyan)
                     }
                     if (isScreenHudActive) {
-                        StatusPill(label = "PANTALLA ACTIVA (SIM)", accent = NeuralEmerald)
+                        StatusPill(label = "PANTALLA (SIMULACIÓN)", accent = NeuralEmerald)
                     }
                 }
             }
@@ -431,17 +445,13 @@ fun LiveModeOverlay(
                         )
                     }
                     Text(
-                        text = agentSubtitle,
+                        text = agentSubtitle.ifBlank { "Toca el micrófono y dime qué necesitas." },
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextPrimary,
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        text = if (permissions.backgroundWakeWord) {
-                            "Wake word en segundo plano habilitado (en APK nativo usa ForegroundService)."
-                        } else {
-                            "Modo manos libres en primer plano · Simulador seguro para acciones de sistema."
-                        },
+                        text = "No escucho en segundo plano: toca el micrófono para hablar. Antes de enviar o llamar te pediré confirmación.",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary,
                         textAlign = TextAlign.Center
@@ -463,8 +473,9 @@ fun LiveModeOverlay(
                     liveQuickOrders.forEach { order ->
                         Surface(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(50))
-                                .clickable { onSubmitVoiceOrder(order) },
+                                .clickable(role = Role.Button) { onSubmitVoiceOrder(order) },
                             shape = RoundedCornerShape(50),
                             color = GraphiteElevated,
                             border = BorderStroke(1.dp, StructuralBorder)
@@ -505,7 +516,7 @@ fun LiveModeOverlay(
                         modifier = Modifier
                             .size(64.dp)
                             .clip(CircleShape)
-                            .clickable {
+                            .clickable(role = Role.Button) {
                                 val granted = ContextCompat.checkSelfPermission(
                                     context,
                                     Manifest.permission.RECORD_AUDIO
@@ -529,7 +540,7 @@ fun LiveModeOverlay(
                     }
                     HudDockButton(
                         icon = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                        label = if (isMuted) "Silencio" else "Voz TTS",
+                        label = if (isMuted) "Silencio" else "Voz",
                         active = !isMuted,
                         onClick = {
                             isMuted = !isMuted
@@ -541,7 +552,7 @@ fun LiveModeOverlay(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .clickable {
+                            .clickable(role = Role.Button) {
                                 ttsHolder.value?.stop()
                                 onClose()
                             }
@@ -583,11 +594,12 @@ private fun HudDockButton(
                 .size(48.dp)
                 .clip(CircleShape)
                 .background(if (active) AegisCyan.copy(alpha = 0.22f) else GraphiteElevated)
+                .semantics { contentDescription = label }
                 .testTag(testTag)
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = label,
+                contentDescription = null,
                 tint = if (active) AegisCyan else TextSecondary,
                 modifier = Modifier.size(22.dp)
             )

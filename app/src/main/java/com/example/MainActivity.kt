@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -59,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -320,6 +322,12 @@ private fun AegisCoreApp(
         onLiveModeChanged(isLiveModeOpen)
     }
 
+    // Atrás desde Cerebro/Conectores/Seguridad vuelve a Agente antes de salir
+    // de la app. En Modo Live manda el BackHandler propio del overlay.
+    BackHandler(enabled = !isLiveModeOpen && !isInPipMode && selectedTab != AppTab.AGENT) {
+        viewModel.selectTab(AppTab.AGENT)
+    }
+
     LaunchedEffect(isInPipMode) {
         viewModel.setInPipOrBackground(isInPipMode)
     }
@@ -397,7 +405,8 @@ private fun AegisCoreApp(
                                             Text(
                                                 text = tab.label,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                maxLines = 1
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         },
                                         colors = NavigationBarItemDefaults.colors(
@@ -455,6 +464,7 @@ private fun AegisCoreApp(
                                 onResolveHitl = viewModel::resolveHitl,
                                 onResolvePermissionChange = viewModel::resolvePermissionChange,
                                 onResolveToolProposal = viewModel::resolveToolProposal,
+                                onResolveEvolutionSearch = viewModel::resolveEvolutionSearch,
                                 onResolvePhoneAction = viewModel::resolvePhoneAction,
                                 onInlineAction = viewModel::handleInlineAction,
                                 onNavigateTab = viewModel::selectTab,
@@ -518,6 +528,7 @@ private fun AegisCoreApp(
                                 isEcoMode = effectiveResourceConfig.profile == com.example.data.model.ResourceProfile.ECO,
                                 isBackgroundEvolutionRunning = isEvolutionRunning,
                                 onToggleBgLearning = viewModel::setBackgroundLearningEnabled,
+                                onToggleSelfLearning = viewModel::setSelfLearningEnabled,
                                 onToggleBgOnlyWifi = viewModel::setBackgroundOnlyOnWifi,
                                 onToggleBgPauseLowBattery = viewModel::setBackgroundPauseOnLowBattery,
                                 onToggleBgNotifications = viewModel::setBackgroundNotificationsEnabled,
@@ -573,6 +584,7 @@ private fun AegisCoreApp(
                                 backgroundLearningConfig = backgroundLearningConfig,
                                 isBackgroundEvolutionRunning = isEvolutionRunning,
                                 onToggleBgLearning = viewModel::setBackgroundLearningEnabled,
+                                onToggleSelfLearning = viewModel::setSelfLearningEnabled,
                                 onToggleBgOnlyWifi = viewModel::setBackgroundOnlyOnWifi,
                                 onToggleBgPauseLowBattery = viewModel::setBackgroundPauseOnLowBattery,
                                 onToggleBgNotifications = viewModel::setBackgroundNotificationsEnabled,
@@ -606,7 +618,7 @@ private fun AegisCoreApp(
                 onEnterPip = {
                     val ok = onEnterPipRequested()
                     if (!ok) {
-                        viewModel.showNotice("Picture-in-Picture no está disponible en este dispositivo.")
+                        viewModel.showNotice("La ventana flotante no está disponible en este dispositivo.")
                     }
                 },
                 onSetOrbState = viewModel::setOrbState,

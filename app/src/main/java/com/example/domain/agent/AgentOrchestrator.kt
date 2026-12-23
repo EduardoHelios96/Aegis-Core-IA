@@ -15,6 +15,7 @@ import com.example.data.model.KnowledgeArticleUi
 import com.example.data.model.LearnedCardSummary
 import com.example.data.model.LocalUtilityCardSummary
 import com.example.data.model.PendingCustomToolProposal
+import com.example.data.model.PendingEvolutionSearch
 import com.example.data.model.PendingPermissionChange
 import com.example.data.model.PendingPhoneAction
 import com.example.data.model.PendingWriteAction
@@ -67,6 +68,7 @@ data class AgentResponseEnvelope(
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
     val pendingToolProposal: PendingCustomToolProposal? = null,
+    val pendingEvolutionSearch: PendingEvolutionSearch? = null,
     val pendingPhoneAction: PendingPhoneAction? = null,
     val ragTelemetry: RagTelemetry? = null,
     val openLiveModeRequested: Boolean = false,

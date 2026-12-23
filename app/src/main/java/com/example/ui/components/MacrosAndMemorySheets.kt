@@ -47,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.activity.compose.BackHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,6 +79,13 @@ fun MacrosModalBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var editingMacro by remember { mutableStateOf<MacroDefinitionUi?>(null) }
     var creatingNew by remember { mutableStateOf(false) }
+    var pendingDeleteMacro by remember { mutableStateOf<MacroDefinitionUi?>(null) }
+
+    // Atrás dentro del editor vuelve a la lista, no cierra toda la hoja.
+    BackHandler(enabled = creatingNew || editingMacro != null) {
+        editingMacro = null
+        creatingNew = false
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -109,7 +117,7 @@ fun MacrosModalBottomSheet(
                     color = TextPrimary
                 )
                 Text(
-                    text = "Las macros jamás omiten permisos HITL ni ejecutan escrituras silenciosas.",
+                    text = "Una macro nunca envía ni escribe fuera sin pedirte confirmación antes.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -173,7 +181,7 @@ fun MacrosModalBottomSheet(
                         onValueChange = { promptParam = it },
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("Orden que se enviará al chat") },
-                        placeholder = { Text("Ej. Muestra mis notas y recuerda revisar backups") },
+                        placeholder = { Text("Ej. Muestra mis notas y recuerda revisar copias") },
                         maxLines = 2,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -261,11 +269,18 @@ fun MacrosModalBottomSheet(
                     }
                 }
                 Text(
-                    text = "Rutinas locales listas para 1 toque. No ejecutan escrituras externas sin tu confirmación HITL.",
+                    text = "Rutinas de un toque en tu teléfono. Nada se envía fuera sin tu confirmación.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
 
+                if (macros.isEmpty()) {
+                    Text(
+                        text = "Aún no tienes macros. Pulsa «Nueva» para crear la primera.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
                 macros.forEach { macro ->
                     val icon = when (macro.iconKey.uppercase()) {
                         "SCHOOL" -> Icons.Rounded.School
@@ -315,7 +330,7 @@ fun MacrosModalBottomSheet(
                                     )
                                 }
                                 if (!macro.isBuiltIn) {
-                                    IconButton(onClick = { onDeleteMacro(macro.id) }) {
+                                    IconButton(onClick = { pendingDeleteMacro = macro }) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,
                                             contentDescription = "Eliminar macro",
@@ -329,7 +344,8 @@ fun MacrosModalBottomSheet(
                                 text = macro.description,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary,
-                                maxLines = 2
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -359,6 +375,19 @@ fun MacrosModalBottomSheet(
             Spacer(modifier = Modifier.height(16.dp))
         }
     }
+
+    pendingDeleteMacro?.let { macro ->
+        ConfirmActionDialog(
+            title = "¿Borrar la macro «${macro.name}»?",
+            message = "Se eliminará de tus rutinas. No se puede deshacer.",
+            confirmLabel = "Sí, borrar",
+            onConfirm = {
+                pendingDeleteMacro = null
+                onDeleteMacro(macro.id)
+            },
+            onDismiss = { pendingDeleteMacro = null }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -382,6 +411,7 @@ fun EpisodicMemoryEditSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -391,13 +421,13 @@ fun EpisodicMemoryEditSheet(
             ) {
                 Icon(Icons.Rounded.Psychology, contentDescription = null, tint = AegisCyan)
                 Text(
-                    text = if (initial == null) "Nuevo recuerdo episódico" else "Editar recuerdo",
+                    text = if (initial == null) "Nuevo recuerdo sobre ti" else "Editar recuerdo",
                     style = MaterialTheme.typography.titleLarge,
                     color = TextPrimary
                 )
             }
             Text(
-                text = "Se almacena localmente y se inyecta de forma compacta en respuestas Offline y Gemini Online.",
+                text = "Se guarda solo en tu teléfono y Aegis lo tiene en cuenta al responderte.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
@@ -472,7 +502,7 @@ fun EpisodicMemoryEditSheet(
                     contentColor = VoidBlack
                 )
             ) {
-                Text(if (initial == null) "Guardar recuerdo" else "Actualizar", fontWeight = FontWeight.Bold)
+                Text(if (initial == null) "Guardar recuerdo" else "Guardar cambios", fontWeight = FontWeight.Bold)
             }
             Spacer(modifier = Modifier.height(16.dp))
         }

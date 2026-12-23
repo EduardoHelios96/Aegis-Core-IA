@@ -22,7 +22,10 @@ data class CryptoChainVerification(
 class CryptoAuditChain(
     private val cryptoAuditDao: CryptoAuditDao
 ) {
-    private val appendMutex = Mutex()
+    // Mutex compartido entre instancias: hay varias CryptoAuditChain en el
+    // proceso (repositorio, pantalla de conectores) y un mutex por instancia
+    // permitía dos append concurrentes con la misma sequenceIndex (índice
+    // único en Room -> excepción y hueco en la cadena).
 
     suspend fun append(
         timestampMs: Long,
@@ -32,18 +35,20 @@ class CryptoAuditChain(
         reason: String,
         detail: String,
         ruleDigest: String = DEFAULT_GOVERNANCE_DIGEST
-    ): CryptoAuditEntryEntity = appendMutex.withLock {
+    ): CryptoAuditEntryEntity = APPEND_MUTEX.withLock {
         val latest = cryptoAuditDao.getLatestOnce()
         val nextSeq = (latest?.sequenceIndex ?: 0L) + 1L
         val prevHash = latest?.entryHash ?: GENESIS_HASH
         val safeDetail = detail.take(280)
+        val safeService = service.take(80)
+        val safeReason = reason.take(160)
         val entryHash = computeEntryHash(
             sequenceIndex = nextSeq,
             timestampMs = timestampMs,
-            service = service,
+            service = safeService,
             operation = operation,
             decision = decision,
-            reason = reason,
+            reason = safeReason,
             detail = safeDetail,
             ruleDigest = ruleDigest,
             prevHash = prevHash
@@ -51,10 +56,10 @@ class CryptoAuditChain(
         val entity = CryptoAuditEntryEntity(
             sequenceIndex = nextSeq,
             timestampMs = timestampMs,
-            service = service,
+            service = safeService,
             operation = operation,
             decision = decision,
-            reason = reason,
+            reason = safeReason,
             detail = safeDetail,
             ruleDigest = ruleDigest,
             prevHash = prevHash,
@@ -70,6 +75,8 @@ class CryptoAuditChain(
     }
 
     companion object {
+        private val APPEND_MUTEX = Mutex()
+
         val GENESIS_HASH: String = "0".repeat(64)
         val DEFAULT_GOVERNANCE_DIGEST: String = sha256Hex("AEGIS_CONSTITUTION_V1|HITL_REQUIRED|AIR_GAP_ENFORCED")
 

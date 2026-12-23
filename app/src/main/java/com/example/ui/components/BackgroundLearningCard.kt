@@ -50,6 +50,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,6 +91,7 @@ fun BackgroundLearningCard(
     onAddFocusTopic: (String) -> Unit,
     onRemoveFocusTopic: (String) -> Unit,
     onRunNow: () -> Unit,
+    onToggleSelfLearning: (Boolean) -> Unit = {},
     testTagPrefix: String = "bg_learning"
 ) {
     val context = LocalContext.current
@@ -124,11 +128,11 @@ fun BackgroundLearningCard(
         else -> AegisCyan
     }
     val statusBadge = when {
-        airGappedMode -> "AIR-GAP"
-        isRunning -> "EVOLUCIONANDO"
+        airGappedMode -> "AISLADO"
+        isRunning -> "TRABAJANDO"
         config.backgroundLearningEnabled && isEcoMode -> "PAUSA ECO"
-        config.backgroundLearningEnabled -> "CADA ${config.intervalHours}H"
-        else -> "OFF"
+        config.backgroundLearningEnabled -> "CADA ${config.intervalHours} H"
+        else -> "APAGADO"
     }
 
     AegisCard(
@@ -155,13 +159,13 @@ fun BackgroundLearningCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Autorenew,
-                        contentDescription = "Auto-Evolución en segundo plano",
+                        contentDescription = null,
                         tint = statusColor,
                         modifier = Modifier.size(20.dp)
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "Trabajo en segundo plano (Auto-Evolución)",
+                            text = "Aprendizaje en segundo plano",
                             style = MaterialTheme.typography.titleSmall,
                             color = TextPrimary,
                             fontWeight = FontWeight.Bold
@@ -181,7 +185,7 @@ fun BackgroundLearningCard(
                     }
                 }
                 Switch(
-                    checked = config.backgroundLearningEnabled && !airGappedMode,
+                    checked = config.backgroundLearningEnabled,
                     enabled = !airGappedMode,
                     onCheckedChange = { enable ->
                         if (enable && config.notificationsEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -196,7 +200,12 @@ fun BackgroundLearningCard(
                         onToggleEnabled(enable)
                         if (enable) showAdvanced = true
                     },
-                    modifier = Modifier.testTag("${testTagPrefix}_master_switch"),
+                    modifier = Modifier
+                        .semantics {
+                            contentDescription = "Aprendizaje en segundo plano"
+                            if (airGappedMode) stateDescription = "Bloqueado por el modo aislado"
+                        }
+                        .testTag("${testTagPrefix}_master_switch"),
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = VoidBlack,
                         checkedTrackColor = NeuralEmerald,
@@ -209,15 +218,36 @@ fun BackgroundLearningCard(
             // Last run summary or guidance
             Text(
                 text = when {
-                    airGappedMode -> "Bloqueado por modo Air-Gapped. Ningún worker se ejecutará."
-                    config.backgroundLearningEnabled && isEcoMode -> "Gobernador en modo ECO: el worker se omite automáticamente para ahorrar batería."
+                    airGappedMode -> "Bloqueado por el modo aislado: no se ejecutará nada en segundo plano."
+                    config.backgroundLearningEnabled && isEcoMode -> "En modo ECO se pausa solo para ahorrar batería."
                     config.lastRunMs > 0L && config.lastSummary.isNotBlank() ->
                         "Último ciclo (${dateFmt.format(Date(config.lastRunMs))}): ${config.lastSummary}"
-                    else -> "Opcional (OFF por defecto). Usa WorkManager con APIs públicas sin clave para reforzar tu cerebro."
+                    else -> "Opcional y apagado por defecto. Si lo activas, Aegis refuerza tu Cerebro de vez en cuando sin que tengas que pedirlo."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (airGappedMode) GuardAmber else TextSecondary
             )
+
+            // Interruptor maestro de auto-aprendizaje
+            BgPolicySwitchRow(
+                label = "Auto-aprendizaje (correcciones, 👍/👎 y borradores con tu permiso)",
+                checked = config.selfLearningEnabled,
+                onCheckedChange = onToggleSelfLearning
+            )
+            if (!config.selfLearningEnabled) {
+                Text(
+                    text = "Apagado: no aprendo de la conversación ni busco fuera. Lo ya guardado sigue en Cerebro y puedes borrarlo.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = GuardAmber
+                )
+            }
+            if (config.lastAdjustmentSummary.isNotBlank()) {
+                Text(
+                    text = "Último ajuste automático: ${config.lastAdjustmentSummary}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+            }
 
             // Quick action row
             Row(
@@ -227,7 +257,7 @@ fun BackgroundLearningCard(
             ) {
                 Button(
                     onClick = onRunNow,
-                    enabled = !isRunning && !airGappedMode,
+                    enabled = !isRunning && !airGappedMode && config.selfLearningEnabled,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
@@ -245,11 +275,11 @@ fun BackgroundLearningCard(
                             color = VoidBlack
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Evolucionando...", maxLines = 1)
+                        Text("Trabajando…", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Evolucionar ahora", maxLines = 1, fontWeight = FontWeight.Bold)
+                        Text("Aprender ahora", maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
                     }
                 }
                 TextButton(
@@ -268,7 +298,7 @@ fun BackgroundLearningCard(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     // Frequency interval selector
                     Text(
-                        text = "Frecuencia periódica (WorkManager)",
+                        text = "Cada cuánto",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )
@@ -277,7 +307,7 @@ fun BackgroundLearningCard(
                             FilterChip(
                                 selected = config.intervalHours == hrs,
                                 onClick = { onSelectIntervalHours(hrs) },
-                                label = { Text("Cada ${hrs}h", style = MaterialTheme.typography.labelSmall) },
+                                label = { Text("Cada $hrs h", style = MaterialTheme.typography.labelSmall) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = AegisCyan.copy(alpha = 0.2f),
                                     selectedLabelColor = AegisCyan
@@ -308,7 +338,7 @@ fun BackgroundLearningCard(
 
                     // Priority focus topics & GitHub repos
                     Text(
-                        text = "Temas o repos GitHub prioritarios (ej. owner/repo)",
+                        text = "Temas prioritarios (o un repositorio de GitHub)",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )
@@ -357,7 +387,8 @@ fun BackgroundLearningCard(
                         OutlinedTextField(
                             value = topicDraft,
                             onValueChange = { topicDraft = it },
-                            placeholder = { Text("Tema o github.com/owner/repo", style = MaterialTheme.typography.bodySmall) },
+                            label = { Text("Tema prioritario") },
+                            placeholder = { Text("Ej. astronomía o github.com/usuario/repo", style = MaterialTheme.typography.bodySmall) },
                             singleLine = true,
                             modifier = Modifier
                                 .weight(1f)
@@ -376,6 +407,7 @@ fun BackgroundLearningCard(
                                     topicDraft = ""
                                 }
                             },
+                            enabled = topicDraft.trim().length >= 2,
                             modifier = Modifier.testTag("${testTagPrefix}_add_topic_button")
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = "Añadir tema prioritario", tint = AegisCyan)
@@ -416,6 +448,7 @@ private fun BgPolicySwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            modifier = Modifier.semantics { contentDescription = label },
             colors = SwitchDefaults.colors(
                 checkedThumbColor = VoidBlack,
                 checkedTrackColor = AegisCyan,

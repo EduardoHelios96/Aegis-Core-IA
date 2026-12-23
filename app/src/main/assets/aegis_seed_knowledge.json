@@ -1,6 +1,6 @@
 {
-  "seedVersion": 4,
-  "description": "Paquete offline para Aegis Core v4: 58 fichas anteriores más 12 fichas nuevas en español de uso de herramientas del agente (notas, correcciones, memoria, modos, permisos, acciones del teléfono y trabajos).",
+  "seedVersion": 5,
+  "description": "Paquete offline para Aegis Core v5: 70 fichas anteriores más 1 ficha del comando de evolución y auto-aprendizaje con permiso.",
   "articles": [
     {
       "id": "seed_prompt_pctrf",
@@ -1299,6 +1299,25 @@
       ],
       "sourceType": "SEED",
       "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_evoluciona_autoaprendizaje",
+      "title": "Aegis: evoluciona y aprende con tu permiso",
+      "category": "TECNOLOGIA",
+      "summary": "Di «evoluciona», «revísate y mejora», «busca tus carencias y errores» o «aprende todo lo que creas que necesites»: primero se revisa en local y solo busca fuera si das tu sí.",
+      "body": "Frase exacta: evoluciona. También vale: revísate y mejora, busca tus carencias y errores, aprende todo lo que creas que necesites. Primero Aegis hace un autodiagnóstico solo con datos de tu teléfono: errores registrados, tus correcciones, fichas de confianza baja o sin uso, consultas sin buena respuesta y herramientas que faltan. Después te muestra el plan y, si hace falta buscar fuera, te enseña qué buscaría y espera tu sí en la tarjeta de confirmación, salvo que tengas activado el aprendizaje en segundo plano. Tope de 5 búsquedas por sesión y solo con wifi si así lo tienes ajustado. Lo aprendido se guarda como ficha borrador sin verificar, con fuente, fecha y confianza baja: puede contener errores o rumores, nunca sustituye datos confirmados ni tus correcciones, y puedes verla y borrarla en Cerebro. Tus correcciones y tus 👍 o 👎 ajustan qué fichas prioriza, de forma acotada y reversible. Puede proponerte herramientas propias, que solo se guardan y se usan si las apruebas. El interruptor de auto-aprendizaje está en Cerebro, en la tarjeta de aprendizaje en segundo plano. Aprende conocimiento, memoria y herramientas aprobadas; no reentrena pesos ni reescribe su código. «No evoluciones» no dispara nada.",
+      "keywords": [
+        "evoluciona",
+        "autoaprendizaje",
+        "aprende todo",
+        "carencias",
+        "revisate",
+        "mejora",
+        "borrador",
+        "permiso"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.92
     }
   ]
 }

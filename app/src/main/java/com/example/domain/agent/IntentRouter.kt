@@ -92,8 +92,27 @@ object IntentRouter {
         "\\b(activa|activar|pasa\\s+a|cambia\\s+a|pon|usa|usar|vuelve\\s+a|desactiva|desconecta)\\b.{0,24}\\b(offline|sin\\s+conexion|local|internet|online)\\b"
     )
 
+    // Comando de evolución/auto-aprendizaje. Anclado a la frase completa para
+    // no secuestrar «aprende todo sobre X» (eso es cosecha de un tema).
+    // El texto ya viene normalizado sin acentos ni puntuación.
     private val autonomousEvolveRegex = Regex(
-        "^(?:aprende|aprende\\s+solo|aprende\\s+por\\s+tu\\s+cuenta|evoluciona|evolucionar|auto[\\s-]?evoluciona|mejorate|mejora\\s+tu\\s+cerebro|ponte\\s+a\\s+aprender|busca\\s+lo\\s+que\\s+necesites(?:\\s+para\\s+aprender)?|busca\\s+que\\s+aprender|aprende\\s+lo\\s+que\\s+necesites|actualizate\\s+solo)\\s*$"
+        "^(?:aprende|aprende\\s+solo|aprende\\s+por\\s+tu\\s+cuenta|" +
+            "aprende\\s+todo\\s+lo\\s+que\\s+(?:creas\\s+que\\s+)?necesites(?:\\s+aprender)?|" +
+            "aprende\\s+todo\\s+lo\\s+necesario|aprende\\s+lo\\s+que\\s+necesites|" +
+            "evoluciona|evolucionar|quiero\\s+que\\s+evoluciones|auto[\\s-]?evoluciona|" +
+            "mejorate|auto[\\s-]?mejorate|mejora\\s+tu\\s+cerebro|ponte\\s+a\\s+aprender|" +
+            "revisate(?:\\s+y\\s+(?:mejora|mejorate))?|revisa\\s+tus\\s+(?:carencias|errores|fallos)(?:\\s+y\\s+(?:errores|carencias|fallos))?|" +
+            "busca\\s+tus\\s+(?:carencias|errores|fallos)(?:\\s+y\\s+(?:errores|carencias|fallos))?|" +
+            "encuentra\\s+tus\\s+(?:carencias|errores|fallos)|" +
+            "busca\\s+lo\\s+que\\s+necesites(?:\\s+para\\s+aprender)?|busca\\s+que\\s+aprender|" +
+            "actualizate\\s+solo)\\s*$"
+    )
+    // Negación o pregunta delante del comando: «no evoluciones»,
+    // «no quiero que aprendas todo…», «¿puedes evolucionar?» no disparan.
+    private val negatedEvolveRegex = Regex(
+        "\\b(?:no|nunca|jamas|tampoco)\\s+(?:\\w+\\s+){0,3}?(?:evoluciones|evoluciona|aprendas|aprende|mejores|mejorate|revises|revisate|busques)\\b" +
+            "|^(?:puedes|podrias|quieres|sabes)\\b.*\\b(?:evolucionar|aprender|mejorarte)\\b" +
+            "|\\b(?:que|como)\\s+(?:pasa|pasaria|ocurre|funciona)\\b.*\\b(?:evoluciona|aprende)\\b"
     )
     private val learnVerbsRegex = Regex(
         "\\b(aprende|aprender|aprendete|indexa|indexar|investiga|investigar|extrae|extraer|absorbe|asimila|descarga\\s+info|guarda\\s+en\\s+(tu\\s+)?(memoria|cerebro|indice)|agrega\\s+a\\s+(tu\\s+)?(memoria|cerebro))\\b"
@@ -342,7 +361,9 @@ object IntentRouter {
             enableOfflineRegex.containsMatchIn(norm)
 
         val hasCreateToolVerb = createToolRegex.containsMatchIn(norm)
-        val hasAutonomousEvolve = autonomousEvolveRegex.containsMatchIn(norm)
+        val hasAutonomousEvolve = autonomousEvolveRegex.containsMatchIn(norm) &&
+            !negatedEvolveRegex.containsMatchIn(norm) &&
+            !trimmed.contains('?') && !trimmed.contains('¿')
         val hasHarvestVerb = harvestVerbsRegex.containsMatchIn(norm)
         val hasLearnVerb = learnVerbsRegex.containsMatchIn(norm)
         val foundUrl = urlRegex.find(trimmed)?.value

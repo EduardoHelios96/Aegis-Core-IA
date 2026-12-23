@@ -24,14 +24,14 @@ class UserTwinManager(
     private val userTwinDao: UserTwinDao,
     private val resourceGovernor: ResourceGovernor
 ) {
-    private val mutex = Mutex()
+    // Compartido entre instancias (ver EvolutionEngine).
 
     val profileFlow: Flow<UserTwinProfileUi> = userTwinDao.observeProfile().map { entity ->
         entity?.toUi() ?: UserTwinProfileUi()
     }
 
     suspend fun ensureInitialized() = withContext(resourceGovernor.ioDispatcher()) {
-        mutex.withLock {
+        MUTEX.withLock {
             if (userTwinDao.getProfileOnce() == null) {
                 userTwinDao.upsert(UserTwinProfileEntity())
             }
@@ -43,12 +43,16 @@ class UserTwinManager(
     }
 
     suspend fun saveProfile(profile: UserTwinProfileUi) = withContext(resourceGovernor.ioDispatcher()) {
-        mutex.withLock {
+        MUTEX.withLock {
             userTwinDao.upsert(
                 profile.copy(
                     preferredLanguage = profile.preferredLanguage.trim().ifBlank { "Español" }.take(32),
-                    interests = profile.interests.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(18),
-                    activeProjects = profile.activeProjects.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(12),
+                    interests = profile.interests
+                        .map { it.replace(",", " ").trim().take(64) }
+                        .filter { it.isNotBlank() }.distinct().take(18),
+                    activeProjects = profile.activeProjects
+                        .map { it.replace(",", " ").trim().take(64) }
+                        .filter { it.isNotBlank() }.distinct().take(12),
                     updatedAtMs = System.currentTimeMillis()
                 ).toEntity()
             )
@@ -56,7 +60,7 @@ class UserTwinManager(
     }
 
     suspend fun resetProfile() = withContext(resourceGovernor.ioDispatcher()) {
-        mutex.withLock {
+        MUTEX.withLock {
             userTwinDao.upsert(UserTwinProfileEntity(updatedAtMs = System.currentTimeMillis()))
         }
     }
@@ -71,7 +75,7 @@ class UserTwinManager(
         if (clean.length < 6) return@withContext
         val norm = CompressionUtil.normalizeText(clean)
 
-        mutex.withLock {
+        MUTEX.withLock {
             val current = userTwinDao.getProfileOnce()?.toUi() ?: UserTwinProfileUi()
             var changed = false
             var style = current.stylePreference
@@ -105,8 +109,15 @@ class UserTwinManager(
             }
 
             val projectMatch = Regex("(?i)(?:mi proyecto|estoy desarrollando|trabajando en)\\s+([\\p{L}0-9_\\- ]{3,32})").find(clean)
-            projectMatch?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', ',', ';')?.let { proj ->
-                if (proj.length >= 3 && projects.none { it.equals(proj, ignoreCase = true) }) {
+            projectMatch?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', ',', ';')
+                ?.split(Regex("\\s+"))?.take(3)?.joinToString(" ")
+                ?.takeIf { proj ->
+                    proj.length >= 3 &&
+                        proj.substringBefore(' ').lowercase() !in
+                        setOf("la", "el", "una", "un", "mi", "los", "las", "en", "con")
+                }
+                ?.let { proj ->
+                if (projects.none { it.equals(proj, ignoreCase = true) }) {
                     projects.add(0, proj)
                     changed = true
                 }
@@ -117,7 +128,9 @@ class UserTwinManager(
                 "ia", "inteligencia artificial", "ciberseguridad", "fisica", "historia",
                 "derecho", "salud", "idiomas", "arxiv", "python", "arquitectura"
             )
-            domainKeywords.firstOrNull { kw -> norm.contains(kw) }?.let { kw ->
+            domainKeywords.firstOrNull { kw ->
+                Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(norm)
+            }?.let { kw ->
                 val pretty = kw.replaceFirstChar { it.uppercase() }
                 if (interests.none { it.equals(pretty, ignoreCase = true) }) {
                     interests.add(0, pretty)
@@ -145,7 +158,7 @@ class UserTwinManager(
      */
     suspend fun applyFeedbackSignal(positive: Boolean, replyContent: String) =
         withContext(resourceGovernor.ioDispatcher()) {
-            mutex.withLock {
+            MUTEX.withLock {
                 val current = userTwinDao.getProfileOnce()?.toUi() ?: UserTwinProfileUi()
                 val hasCode = replyContent.contains("```") || replyContent.contains("fun ")
                 val isShort = replyContent.length < 360
@@ -173,7 +186,13 @@ class UserTwinManager(
     suspend fun snapshotJson(): String = exportJson().toString()
 
     suspend fun restoreFromSnapshot(snapshotJson: String) = withContext(resourceGovernor.ioDispatcher()) {
-        runCatching { importJson(JSONObject(snapshotJson)) }
+        try {
+            importJson(JSONObject(snapshotJson))
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Snapshot corrupto: se conserva el perfil actual.
+        }
     }
 
     suspend fun exportJson(): JSONObject = withContext(resourceGovernor.ioDispatcher()) {
@@ -195,8 +214,10 @@ class UserTwinManager(
             stylePreference = ResponseStylePref.fromString(obj.optString("stylePreference", "BALANCEADO")),
             tonePreference = TechnicalTonePref.fromString(obj.optString("tonePreference", "TECNICO")),
             preferredLanguage = obj.optString("preferredLanguage", "Español").ifBlank { "Español" }.take(32),
-            interests = (0 until interestsArr.length()).mapNotNull { interestsArr.optString(it).trim().takeIf { s -> s.isNotBlank() } },
-            activeProjects = (0 until projectsArr.length()).mapNotNull { projectsArr.optString(it).trim().takeIf { s -> s.isNotBlank() } },
+            interests = (0 until minOf(interestsArr.length(), 64))
+                .mapNotNull { interestsArr.optString(it).trim().take(64).takeIf { s -> s.isNotBlank() } },
+            activeProjects = (0 until minOf(projectsArr.length(), 64))
+                .mapNotNull { projectsArr.optString(it).trim().take(64).takeIf { s -> s.isNotBlank() } },
             preferredCodeBlocks = obj.optBoolean("preferredCodeBlocks", false),
             updatedAtMs = System.currentTimeMillis()
         )
@@ -204,6 +225,8 @@ class UserTwinManager(
     }
 
     companion object {
+        private val MUTEX = Mutex()
+
         private fun UserTwinProfileEntity.toUi() = UserTwinProfileUi(
             stylePreference = ResponseStylePref.fromString(stylePreference),
             tonePreference = TechnicalTonePref.fromString(tonePreference),

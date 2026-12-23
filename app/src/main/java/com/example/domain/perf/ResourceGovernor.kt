@@ -93,7 +93,7 @@ class ResourceGovernor(context: Context) {
         val (level, charging) = readBatteryStatus()
         return preferences.config.value.lowBatteryAutoEco &&
             !charging &&
-            level in 1..ResourceConfig.LOW_BATTERY_THRESHOLD_PERCENT
+            level in 0..ResourceConfig.LOW_BATTERY_THRESHOLD_PERCENT
     }
 
     fun computeEffectiveConfig(
@@ -103,7 +103,7 @@ class ResourceGovernor(context: Context) {
         val (level, charging) = battery
         val lowBattery = saved.lowBatteryAutoEco &&
             !charging &&
-            level in 1..ResourceConfig.LOW_BATTERY_THRESHOLD_PERCENT
+            level in 0..ResourceConfig.LOW_BATTERY_THRESHOLD_PERCENT
         return if (lowBattery && saved.profile != ResourceProfile.ECO) {
             ResourceConfig.presetFor(ResourceProfile.ECO, availableCpuCores)
                 .copy(lowBatteryAutoEco = true)
@@ -131,7 +131,7 @@ class ResourceGovernor(context: Context) {
 
         val lowBatActive = preferences.config.value.lowBatteryAutoEco &&
             !battery.second &&
-            battery.first in 1..ResourceConfig.LOW_BATTERY_THRESHOLD_PERCENT
+            battery.first in 0..ResourceConfig.LOW_BATTERY_THRESHOLD_PERCENT
 
         return ResourceTelemetry(
             appUsedRamMb = usedAppMb,

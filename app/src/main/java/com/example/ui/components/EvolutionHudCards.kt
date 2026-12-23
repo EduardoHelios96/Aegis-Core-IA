@@ -4,6 +4,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -60,6 +62,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -98,6 +104,7 @@ fun EvolutionStatusCard(
     onRollbackProposal: (String) -> Unit
 ) {
     var showLog by remember { mutableStateOf(false) }
+    var pendingRollback by remember { mutableStateOf<EvolutionProposalUi?>(null) }
     val pendingProposals = remember(proposals) { proposals.filter { it.status == ProposalStatus.PENDING } }
     val approvedRollbackable = remember(proposals) { proposals.filter { it.canRollback }.take(2) }
     val dateFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
@@ -170,9 +177,9 @@ fun EvolutionStatusCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                EvolutionMiniMetric("Fichas +", "${evolutionState.knowledgeCreated}", AegisCyan, Modifier.weight(1f))
-                EvolutionMiniMetric("Fusion.", "${evolutionState.knowledgeMerged}", NeuralEmerald, Modifier.weight(1f))
-                EvolutionMiniMetric("Offline", "${evolutionState.offlineHits}", GuardAmber, Modifier.weight(1f))
+                EvolutionMiniMetric("Fichas nuevas", "${evolutionState.knowledgeCreated}", AegisCyan, Modifier.weight(1f))
+                EvolutionMiniMetric("Fusionadas", "${evolutionState.knowledgeMerged}", NeuralEmerald, Modifier.weight(1f))
+                EvolutionMiniMetric("Sin conexión", "${evolutionState.offlineHits}", GuardAmber, Modifier.weight(1f))
                 EvolutionMiniMetric("Sinapsis", "$synapsesCount", AegisCyan, Modifier.weight(1f))
             }
 
@@ -201,7 +208,7 @@ fun EvolutionStatusCard(
                             color = VoidBlack
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Consolidando...", maxLines = 1)
+                        Text("Consolidando…", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else {
                         Icon(Icons.Rounded.Nightlight, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -214,7 +221,7 @@ fun EvolutionStatusCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.History,
-                        contentDescription = "Ver historial de evolución",
+                        contentDescription = if (showLog) "Ocultar historial de evolución" else "Ver historial de evolución",
                         tint = if (showLog) AegisCyan else TextSecondary
                     )
                 }
@@ -315,7 +322,7 @@ fun EvolutionStatusCard(
                                 ) {
                                     Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Aprobar evolución", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                                    Text("Aprobar", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
                                 }
                                 OutlinedButton(
                                     onClick = { onRejectProposal(prop.id) },
@@ -325,7 +332,9 @@ fun EvolutionStatusCard(
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.dp, StructuralBorder)
                                 ) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Rechazar", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.Close, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Rechazar", color = TextSecondary, maxLines = 1)
                                 }
                             }
                         }
@@ -349,12 +358,12 @@ fun EvolutionStatusCard(
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(
-                            onClick = { onRollbackProposal(prop.id) },
+                            onClick = { pendingRollback = prop },
                             modifier = Modifier.testTag("rollback_proposal_${prop.id}")
                         ) {
                             Icon(Icons.Rounded.Undo, contentDescription = null, modifier = Modifier.size(14.dp), tint = GuardAmber)
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Rollback", color = GuardAmber, style = MaterialTheme.typography.labelSmall)
+                            Text("Deshacer", color = GuardAmber, style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -370,7 +379,7 @@ fun EvolutionStatusCard(
                     )
                     if (evolutionState.evolutionLog.isEmpty()) {
                         Text(
-                            text = "Aún no hay hitos. Aprende una ficha, responde Offline o pulsa Consolidar mente.",
+                            text = "Aún no hay hitos. Aprende una ficha o pulsa «Consolidar mente».",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -400,6 +409,19 @@ fun EvolutionStatusCard(
             }
         }
     }
+
+    pendingRollback?.let { prop ->
+        ConfirmActionDialog(
+            title = "¿Deshacer «${prop.title.take(60)}»?",
+            message = "Se revertirá esta mejora aplicada. Podrás volver a aprobarla si reaparece como propuesta.",
+            confirmLabel = "Sí, deshacer",
+            onConfirm = {
+                pendingRollback = null
+                onRollbackProposal(prop.id)
+            },
+            onDismiss = { pendingRollback = null }
+        )
+    }
 }
 
 @Composable
@@ -419,8 +441,8 @@ private fun EvolutionMiniMetric(
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(value, style = MaterialTheme.typography.titleSmall, color = accent, fontWeight = FontWeight.Bold, maxLines = 1)
-            Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1)
+            Text(value, style = MaterialTheme.typography.titleSmall, color = accent, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -441,6 +463,7 @@ fun UserTwinCard(
     var draftProjects by remember(profile) { mutableStateOf(profile.activeProjects) }
     var newInterest by remember { mutableStateOf("") }
     var newProject by remember { mutableStateOf("") }
+    var showResetConfirm by remember { mutableStateOf(false) }
 
     AegisCard(borderColor = NeuralEmerald.copy(alpha = 0.42f)) {
         Column(
@@ -452,7 +475,10 @@ fun UserTwinCard(
                     .fillMaxWidth()
                     .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { expanded = !expanded }
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .semantics {
+                        stateDescription = if (expanded) "Perfil abierto" else "Perfil cerrado"
+                    }
                     .testTag("user_twin_card_header"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -465,7 +491,7 @@ fun UserTwinCard(
                     Icon(Icons.Rounded.Person, contentDescription = null, tint = NeuralEmerald, modifier = Modifier.size(19.dp))
                     Column {
                         Text(
-                            text = "User Twin · Memoria Personal (100% Local)",
+                            text = "Tu perfil · solo en tu teléfono",
                             style = MaterialTheme.typography.titleSmall,
                             color = TextPrimary,
                             fontWeight = FontWeight.Bold
@@ -473,13 +499,15 @@ fun UserTwinCard(
                         Text(
                             text = "${profile.stylePreference.label} · ${profile.tonePreference.label} · ${profile.preferredLanguage}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = NeuralEmerald
+                            color = NeuralEmerald,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
                 Icon(
                     imageVector = Icons.Rounded.Edit,
-                    contentDescription = "Editar User Twin",
+                    contentDescription = if (expanded) "Cerrar tu perfil" else "Editar tu perfil",
                     tint = if (expanded) AegisCyan else TextSecondary,
                     modifier = Modifier.size(18.dp)
                 )
@@ -502,7 +530,10 @@ fun UserTwinCard(
             AnimatedVisibility(visible = expanded) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Estilo de respuesta", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
                         ResponseStylePref.entries.forEach { st ->
                             FilterChip(
                                 selected = draftStyle == st,
@@ -516,8 +547,11 @@ fun UserTwinCard(
                         }
                     }
 
-                    Text("Tono cognitivo", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Tono", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
                         TechnicalTonePref.entries.forEach { tn ->
                             FilterChip(
                                 selected = draftTone == tn,
@@ -557,6 +591,9 @@ fun UserTwinCard(
                         Switch(
                             checked = draftCode,
                             onCheckedChange = { draftCode = it },
+                            modifier = Modifier.semantics {
+                                contentDescription = "Preferir bloques de código y pasos"
+                            },
                             colors = SwitchDefaults.colors(checkedTrackColor = AegisCyan.copy(alpha = 0.4f), checkedThumbColor = AegisCyan)
                         )
                     }
@@ -578,7 +615,8 @@ fun UserTwinCard(
                         OutlinedTextField(
                             value = newInterest,
                             onValueChange = { newInterest = it },
-                            placeholder = { Text("Añadir interés...") },
+                            label = { Text("Nuevo interés") },
+                            placeholder = { Text("Ej. fútbol") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp)
@@ -613,7 +651,8 @@ fun UserTwinCard(
                         OutlinedTextField(
                             value = newProject,
                             onValueChange = { newProject = it },
-                            placeholder = { Text("Añadir proyecto activo...") },
+                            label = { Text("Nuevo proyecto") },
+                            placeholder = { Text("Ej. mi tienda") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp)
@@ -658,24 +697,37 @@ fun UserTwinCard(
                         ) {
                             Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Guardar Twin", maxLines = 1)
+                            Text("Guardar perfil", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         OutlinedButton(
-                            onClick = {
-                                onReset()
-                                expanded = false
-                            },
+                            onClick = { showResetConfirm = true },
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("reset_user_twin_button"),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Rounded.RestartAlt, contentDescription = "Reiniciar User Twin", tint = ThreatCrimson, modifier = Modifier.size(17.dp))
+                            Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = ThreatCrimson, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Borrar", color = ThreatCrimson, maxLines = 1)
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showResetConfirm) {
+        ConfirmActionDialog(
+            title = "¿Borrar tu perfil aprendido?",
+            message = "Se borrarán tu estilo, tono, intereses y proyectos guardados. Tus fichas y recuerdos no se tocan.",
+            confirmLabel = "Sí, borrar",
+            onConfirm = {
+                showResetConfirm = false
+                expanded = false
+                onReset()
+            },
+            onDismiss = { showResetConfirm = false }
+        )
     }
 }
 
@@ -687,6 +739,7 @@ fun AegisConstitutionCard(
     onDeleteCustomRule: (String) -> Unit
 ) {
     var draftRule by remember { mutableStateOf("") }
+    var pendingDeleteRule by remember { mutableStateOf<ConstitutionRuleUi?>(null) }
 
     AegisCard(
         borderColor = AegisCyan.copy(alpha = 0.65f),
@@ -703,19 +756,26 @@ fun AegisConstitutionCard(
                 Icon(Icons.Rounded.Gavel, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(20.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "CONSTITUCIÓN AEGIS · REGLAS INMUTABLES",
+                        text = "REGLAS QUE AEGIS SIEMPRE RESPETA",
                         style = MaterialTheme.typography.labelMedium,
                         color = AegisCyan,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Inyectada al inicio del systemInstruction de Gemini con prioridad máxima. Ninguna auto-mejora puede modificarla.",
+                        text = "Van primero en cada respuesta, también con Gemini. Ninguna mejora automática puede cambiarlas.",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )
                 }
             }
 
+            if (rules.isEmpty()) {
+                Text(
+                    text = "Aún no hay reglas. Añade la primera abajo.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+            }
             rules.forEachIndexed { idx, rule ->
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -745,15 +805,18 @@ fun AegisConstitutionCard(
                             modifier = Modifier.weight(1f)
                         )
                         if (rule.isCore) {
-                            StatusPill(label = "INMUTABLE", accent = AegisCyan, showDot = false)
+                            StatusPill(label = "FIJA", accent = AegisCyan, showDot = false)
                         } else {
                             Switch(
                                 checked = rule.isEnabled,
                                 onCheckedChange = { onToggleRule(rule, it) },
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Activar regla: ${rule.text.take(60)}"
+                                },
                                 colors = SwitchDefaults.colors(checkedThumbColor = NeuralEmerald)
                             )
                             IconButton(
-                                onClick = { onDeleteCustomRule(rule.id) },
+                                onClick = { pendingDeleteRule = rule },
                                 modifier = Modifier.testTag("delete_constitution_${rule.id}")
                             ) {
                                 Icon(
@@ -779,7 +842,8 @@ fun AegisConstitutionCard(
                     modifier = Modifier
                         .weight(1f)
                         .testTag("constitution_rule_input"),
-                    placeholder = { Text("Nueva regla obligatoria...", style = MaterialTheme.typography.bodySmall) },
+                    label = { Text("Nueva regla") },
+                    placeholder = { Text("Ej. Responde siempre en español", style = MaterialTheme.typography.bodySmall) },
                     singleLine = true,
                     shape = RoundedCornerShape(10.dp),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -795,15 +859,31 @@ fun AegisConstitutionCard(
                             draftRule = ""
                         }
                     },
+                    enabled = draftRule.trim().length >= 6,
                     modifier = Modifier
                         .height(48.dp)
                         .testTag("add_constitution_rule_button"),
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = AegisCyan, contentColor = VoidBlack)
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Añadir regla")
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Añadir", maxLines = 1)
                 }
             }
         }
+    }
+
+    pendingDeleteRule?.let { rule ->
+        ConfirmActionDialog(
+            title = "¿Borrar esta regla?",
+            message = "«${rule.text.take(120)}» dejará de aplicarse. No se puede deshacer.",
+            confirmLabel = "Sí, borrar",
+            onConfirm = {
+                pendingDeleteRule = null
+                onDeleteCustomRule(rule.id)
+            },
+            onDismiss = { pendingDeleteRule = null }
+        )
     }
 }

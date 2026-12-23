@@ -138,7 +138,13 @@ class WhatsAppNotificationListener : NotificationListenerService() {
             }
         }
 
-        val body = bigText.ifBlank { plainText }
+        var body = bigText.ifBlank { plainText }
+        if (!isUsefulBody(body)) {
+            val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+                ?.mapNotNull { it?.toString()?.trim()?.takeIf { line -> isUsefulBody(line) } }
+                .orEmpty()
+            body = lines.lastOrNull().orEmpty()
+        }
         if (!isUsefulBody(body)) return null
 
         val chat = convTitle.ifBlank { rawTitle }.ifBlank { "WhatsApp" }
@@ -197,10 +203,12 @@ class WhatsAppNotificationListener : NotificationListenerService() {
                 context.contentResolver,
                 "enabled_notification_listeners"
             ) ?: return false
-            val target = ComponentName(context, WhatsAppNotificationListener::class.java).flattenToString()
+            val target = ComponentName(context, WhatsAppNotificationListener::class.java)
             return flat.split(':').any { entry ->
-                entry.equals(target, ignoreCase = true) ||
-                    entry.contains(WhatsAppNotificationListener::class.java.name)
+                val parsed = ComponentName.unflattenFromString(entry)
+                parsed != null &&
+                    parsed.packageName == target.packageName &&
+                    parsed.className == target.className
             }
         }
 

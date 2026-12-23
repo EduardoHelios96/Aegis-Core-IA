@@ -110,9 +110,9 @@ class AegisWidgetProvider : AppWidgetProvider() {
             val views = RemoteViews(context.packageName, R.layout.aegis_widget)
 
             views.setTextViewText(R.id.widget_title, "AEGIS CORE")
-            views.setTextViewText(R.id.widget_stage, "Nv.${snap.level} · ${snap.stageName}")
+            views.setTextViewText(R.id.widget_stage, "Nv.${snap.level} · ${snap.stageName.take(40)}")
 
-            val badgeText = if (snap.isAirGap) "AIR-GAP" else snap.engineLabel.uppercase()
+            val badgeText = if (snap.isAirGap) "AIR-GAP" else snap.engineLabel.uppercase().take(16)
             views.setTextViewText(R.id.widget_mode_badge, badgeText)
             views.setTextColor(
                 R.id.widget_mode_badge,
@@ -145,6 +145,7 @@ class AegisWidgetProvider : AppWidgetProvider() {
             widgetAction: String
         ): PendingIntent {
             val intent = Intent(context, MainActivity::class.java).apply {
+                action = "com.example.widget.action.$widgetAction"
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 putExtra(MainActivity.EXTRA_WIDGET_ACTION, widgetAction)
             }

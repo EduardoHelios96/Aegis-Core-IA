@@ -81,6 +81,11 @@ object LocalToolsEngine {
         "\\b(activa|activar|enciende|encender|habilita|habilitar|desactiva|desactivar|apaga|apagar|bloquea|bloquear)\\s+(?:la\\s+|el\\s+|los\\s+)?(camara|lectura\\s+de\\s+pantalla|pantalla|accesibilidad|control\\s+de\\s+apps|wake\\s+word|escucha\\s+en\\s+segundo\\s+plano|auto\\s*-?\\s*generar\\s+herramientas|generar\\s+herramientas|tool\\s*forge|toolforge)\\b"
     )
 
+    private val negatedPermRegex = Regex(
+        "\\b(?:no|nunca|jamas|tampoco)\\s+(?:\\w+\\s+){0,2}?(?:bloquea|bloquees|desactiva|desactives|apaga|apagues|cierra|cierres|activa|actives|enciende|enciendas|pon|pongas|cambia|cambies)\\b" +
+            "|\\bque\\s+(?:pasa|pasaria|ocurre)\\s+si\\b|\\bcomo\\s+se\\s+(?:bloquea|activa|desactiva)\\b"
+    )
+
     private val translatePrefixRegex = Regex(
         "^(?:traduce(?:me)?|traducir|como\\s+se\\s+dice|en\\s+ingles|en\\s+espanol)\\s+(.+?)(?:\\s+en\\s+(?:ingles|espanol))?$"
     )
@@ -182,13 +187,15 @@ object LocalToolsEngine {
         }
 
         // 2) Permission management from chat
-        if (lockAllRegex.containsMatchIn(normalized)) {
+        // Negaciones y preguntas hipotéticas no ejecutan cambios de permisos.
+        val permGuarded = negatedPermRegex.containsMatchIn(normalized)
+        if (!permGuarded && lockAllRegex.containsMatchIn(normalized)) {
             return LocalToolRequest(LocalToolKind.PERMISSIONS_LOCK_ALL)
         }
         if (permissionsShowRegex.containsMatchIn(normalized)) {
             return LocalToolRequest(LocalToolKind.PERMISSIONS_SHOW)
         }
-        connectorPermSetRegex.find(normalized)?.let { m ->
+        if (!permGuarded) connectorPermSetRegex.find(normalized)?.let { m ->
             val conn = when {
                 m.groupValues[1].contains("whatsapp") -> ConnectorType.WHATSAPP
                 m.groupValues[1].contains("gmail") -> ConnectorType.GMAIL
@@ -207,7 +214,7 @@ object LocalToolsEngine {
                 permissionMode = mode
             )
         }
-        hardwarePermSetRegex.find(normalized)?.let { m ->
+        if (!permGuarded) hardwarePermSetRegex.find(normalized)?.let { m ->
             val verb = m.groupValues[1]
             val enable = verb.startsWith("activa") || verb.startsWith("enc") || verb.startsWith("habilit")
             val hwKind = when {
@@ -301,6 +308,7 @@ object LocalToolsEngine {
         }
 
         // Case C: Arithmetic expression
+        if (clean.length > 300) return null
         val expr = clean
             .replace("×", "*")
             .replace("÷", "/")
@@ -320,7 +328,7 @@ object LocalToolsEngine {
 
     fun convertUnit(rawExpr: String): LocalUtilityCardSummary? {
         val m = unitConvertRegex.find(rawExpr.lowercase()) ?: return null
-        val amount = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
+        val amount = m.groupValues[1].replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
         val from = canonicalUnit(m.groupValues[2])
         val to = canonicalUnit(m.groupValues[3])
         if (from == to) {
@@ -483,6 +491,8 @@ object LocalToolsEngine {
     }
 
     private fun formatNumber(value: Double): String {
+        if (!value.isFinite()) return "—"
+        if (abs(value) >= 1e15) return String.format(Locale.US, "%.6g", value)
         val rounded = kotlin.math.round(value * 10000.0) / 10000.0
         return if (abs(rounded - rounded.toLong()) < 1e-9) {
             rounded.toLong().toString()
@@ -497,6 +507,7 @@ object LocalToolsEngine {
     private class ArithmeticParser(private val input: String) {
         private var pos = -1
         private var ch = 0
+        private var depth = 0
 
         private fun nextChar() {
             ch = if (++pos < input.length) input[pos].code else -1
@@ -546,6 +557,15 @@ object LocalToolsEngine {
         }
 
         private fun parseFactor(): Double {
+            if (++depth > 64) throw IllegalArgumentException("Expresión demasiado anidada")
+            try {
+                return parseFactorInner()
+            } finally {
+                depth--
+            }
+        }
+
+        private fun parseFactorInner(): Double {
             if (eat('+'.code)) return parseFactor()
             if (eat('-'.code)) return -parseFactor()
 

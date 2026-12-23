@@ -30,27 +30,34 @@ class FloatingBubbleService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        if (!Settings.canDrawOverlays(this)) {
+        // startForeground() va primero SIEMPRE: si nos arrancaron con
+        // startForegroundService() y paramos sin llamarlo (sin permiso de overlay
+        // o acción STOP inmediata), Android mata la app con
+        // ForegroundServiceDidNotStartInTimeException.
+        ensureNotificationChannel()
+        val notification = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            // Tipo/permiso no válido o arranque en segundo plano no permitido.
             _isRunning.value = false
             stopSelf()
             return START_NOT_STICKY
         }
 
-        ensureNotificationChannel()
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        if (intent?.action == ACTION_STOP || !Settings.canDrawOverlays(this)) {
+            _isRunning.value = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         if (bubbleController == null) {
@@ -65,6 +72,7 @@ class FloatingBubbleService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         bubbleController?.dismiss()
         bubbleController = null
         _isRunning.value = false

@@ -49,13 +49,16 @@ object MacrosEngine {
         )
     )
 
+    private const val MAX_STEPS = 20
+    private const val MAX_PARAM_CHARS = 1_000
+
     fun encodeSteps(steps: List<MacroStep>): String {
         val arr = JSONArray()
-        steps.forEach { step ->
+        steps.take(MAX_STEPS).forEach { step ->
             arr.put(
                 JSONObject()
                     .put("type", step.type.name)
-                    .put("param", step.param)
+                    .put("param", step.param.take(MAX_PARAM_CHARS))
             )
         }
         return arr.toString()
@@ -65,12 +68,17 @@ object MacrosEngine {
         if (stepsJson.isBlank()) return emptyList()
         return runCatching {
             val arr = JSONArray(stepsJson)
-            (0 until arr.length()).mapNotNull { idx ->
+            (0 until minOf(arr.length(), MAX_STEPS)).mapNotNull { idx ->
                 val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
                 val typeRaw = obj.optString("type").ifBlank { return@mapNotNull null }
+                // Tipo desconocido = paso descartado. fromString() caía a SEND_PROMPT,
+                // convirtiendo un paso corrupto/futuro en «enviar orden al chat».
+                val type = MacroActionType.entries
+                    .firstOrNull { it.name.equals(typeRaw, ignoreCase = true) }
+                    ?: return@mapNotNull null
                 MacroStep(
-                    type = MacroActionType.fromString(typeRaw),
-                    param = obj.optString("param", "")
+                    type = type,
+                    param = obj.optString("param", "").take(MAX_PARAM_CHARS)
                 )
             }
         }.getOrDefault(emptyList())
@@ -78,8 +86,8 @@ object MacrosEngine {
 
     fun toEntity(macro: MacroDefinitionUi): MacroEntity = MacroEntity(
         id = macro.id,
-        name = macro.name.trim(),
-        description = macro.description.trim(),
+        name = macro.name.trim().take(120),
+        description = macro.description.trim().take(500),
         iconKey = macro.iconKey,
         stepsJson = encodeSteps(macro.steps),
         isBuiltIn = macro.isBuiltIn,

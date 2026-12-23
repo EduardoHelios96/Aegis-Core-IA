@@ -50,6 +50,9 @@ object SafeFormulaEvaluator {
         if (cleaned.length > MAX_EXPR_LENGTH) {
             return EvalResult.Err("La fórmula excede el máximo seguro de $MAX_EXPR_LENGTH caracteres.")
         }
+        if (variables.values.any { !it.isFinite() }) {
+            return EvalResult.Err("Algún valor no es un número finito válido.")
+        }
         val lowerVars = variables.entries.associate { it.key.lowercase() to it.value }
         return try {
             val parser = Parser(cleaned, lowerVars)
@@ -64,6 +67,9 @@ object SafeFormulaEvaluator {
             EvalResult.Ok(result)
         } catch (e: SafeEvalException) {
             EvalResult.Err(e.message ?: "Error al evaluar fórmula segura.")
+        } catch (e: IllegalArgumentException) {
+            // p. ej. roundToLong() con valores fuera del rango de Long
+            EvalResult.Err("El resultado está fuera del rango calculable.")
         }
     }
 
@@ -109,7 +115,7 @@ object SafeFormulaEvaluator {
 
         fun parseComparison(depth: Int): Double {
             checkDepth(depth)
-            var left = parseAddSub(depth + 1)
+            var left = parseAddSub(depth)
             skipSpaces()
             while (pos < input.length) {
                 val op = when {
@@ -121,7 +127,7 @@ object SafeFormulaEvaluator {
                     input[pos] == '>' -> { pos++; ">" }
                     else -> break
                 }
-                val right = parseAddSub(depth + 1)
+                val right = parseAddSub(depth)
                 left = when (op) {
                     "<=" -> if (left <= right) 1.0 else 0.0
                     ">=" -> if (left >= right) 1.0 else 0.0
@@ -138,12 +144,12 @@ object SafeFormulaEvaluator {
 
         private fun parseAddSub(depth: Int): Double {
             checkDepth(depth)
-            var value = parseMulDiv(depth + 1)
+            var value = parseMulDiv(depth)
             while (true) {
                 skipSpaces()
                 when (peekChar()) {
-                    '+' -> { pos++; value += parseMulDiv(depth + 1) }
-                    '-' -> { pos++; value -= parseMulDiv(depth + 1) }
+                    '+' -> { pos++; value += parseMulDiv(depth) }
+                    '-' -> { pos++; value -= parseMulDiv(depth) }
                     else -> return value
                 }
             }
@@ -151,20 +157,20 @@ object SafeFormulaEvaluator {
 
         private fun parseMulDiv(depth: Int): Double {
             checkDepth(depth)
-            var value = parsePower(depth + 1)
+            var value = parsePower(depth)
             while (true) {
                 skipSpaces()
                 when (peekChar()) {
-                    '*' -> { pos++; value *= parsePower(depth + 1) }
+                    '*' -> { pos++; value *= parsePower(depth) }
                     '/' -> {
                         pos++
-                        val denom = parsePower(depth + 1)
+                        val denom = parsePower(depth)
                         if (abs(denom) < 1e-12) throw SafeEvalException("División entre cero no permitida.")
                         value /= denom
                     }
                     '%' -> {
                         pos++
-                        val denom = parsePower(depth + 1)
+                        val denom = parsePower(depth)
                         if (abs(denom) < 1e-12) throw SafeEvalException("Módulo entre cero no permitido.")
                         value %= denom
                     }
@@ -175,7 +181,7 @@ object SafeFormulaEvaluator {
 
         private fun parsePower(depth: Int): Double {
             checkDepth(depth)
-            val base = parseUnary(depth + 1)
+            val base = parseUnary(depth)
             skipSpaces()
             return if (peekChar() == '^') {
                 pos++
@@ -192,7 +198,7 @@ object SafeFormulaEvaluator {
             return when (peekChar()) {
                 '+' -> { pos++; parseUnary(depth + 1) }
                 '-' -> { pos++; -parseUnary(depth + 1) }
-                else -> parsePrimary(depth + 1)
+                else -> parsePrimary(depth)
             }
         }
 
@@ -298,7 +304,8 @@ object SafeFormulaEvaluator {
                     if (args.size == 1) {
                         args[0].roundToLong().toDouble()
                     } else if (args.size == 2) {
-                        val factor = 10.0.pow(args[1].coerceIn(0.0, 6.0).toInt())
+                        if (args[1] !in 0.0..6.0) throw SafeEvalException("round() admite de 0 a 6 decimales.")
+                        val factor = 10.0.pow(args[1].toInt())
                         (args[0] * factor).roundToLong().toDouble() / factor
                     } else {
                         throw SafeEvalException("round() requiere 1 o 2 argumentos.")
@@ -332,7 +339,8 @@ object SafeFormulaEvaluator {
                 }
                 "exp" -> {
                     requireArgs(name, args, 1)
-                    exp(args[0].coerceIn(-50.0, 50.0))
+                    if (args[0] > 700.0) throw SafeEvalException("exp() desborda con ese valor.")
+                    exp(args[0])
                 }
                 else -> throw SafeEvalException("Función no permitida: '$name'.")
             }

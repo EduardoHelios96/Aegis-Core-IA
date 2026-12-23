@@ -25,6 +25,11 @@ object ToolForgeEngine {
         "http://", "https://", "class.forname", "reflection"
     )
 
+    private const val MAX_INPUTS = 20
+    private const val MAX_CHECKLIST = 100
+    private const val MAX_KEYWORDS = 20
+    private const val MAX_TEMPLATE_CHARS = 4_000
+
     data class ValidationResult(
         val isValid: Boolean,
         val error: String? = null
@@ -43,6 +48,13 @@ object ToolForgeEngine {
 
         forbiddenPatterns.firstOrNull { combined.contains(it) }?.let { hit ->
             return ValidationResult(false, "Bloqueado por seguridad: patrón no permitido ($hit).")
+        }
+
+        if (tool.inputs.size > MAX_INPUTS || tool.checklistItems.size > MAX_CHECKLIST ||
+            tool.triggerKeywords.size > MAX_KEYWORDS || tool.outputTemplate.length > MAX_TEMPLATE_CHARS ||
+            tool.formulaOrRules.length > MAX_TEMPLATE_CHARS || tool.name.length > 120
+        ) {
+            return ValidationResult(false, "La definición de la herramienta es demasiado grande.")
         }
 
         val seenKeys = mutableSetOf<String>()
@@ -119,7 +131,7 @@ object ToolForgeEngine {
         tool.inputs.forEach { field ->
             val raw = rawValues[field.key]?.trim().orEmpty().ifBlank { field.defaultValue }
             if (field.type.equals("NUMBER", ignoreCase = true)) {
-                val parsed = raw.replace(',', '.').toDoubleOrNull()
+                val parsed = raw.replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() }
                     ?: return LocalUtilityCardSummary(
                         toolKind = "CUSTOM_TOOL",
                         title = tool.name,
@@ -194,7 +206,8 @@ object ToolForgeEngine {
         }
         val bullets = items.mapIndexed { idx, label ->
             val key = if (idx < tool.inputs.size) tool.inputs[idx].key else "item_$idx"
-            val checked = (rawValues[key] ?: rawValues["item_$idx"] ?: "false").equals("true", ignoreCase = true)
+            val rawChecked = rawValues[key] ?: rawValues["item_$idx"] ?: "false"
+            val checked = rawChecked.equals("true", ignoreCase = true) || rawChecked == "1"
             "${if (checked) "[✓]" else "[ ]"} $label"
         }
         return LocalUtilityCardSummary(
@@ -218,7 +231,8 @@ object ToolForgeEngine {
         val rawText = firstInput?.let { rawValues[it.key].orEmpty().ifBlank { it.defaultValue } }.orEmpty()
         val numbers = Regex("-?\\d+(?:[.,]\\d+)?")
             .findAll(rawText)
-            .mapNotNull { it.value.replace(',', '.').toDoubleOrNull() }
+            .mapNotNull { it.value.replace(',', '.').toDoubleOrNull()?.takeIf { v -> v.isFinite() } }
+            .take(5_000)
             .toList()
         if (numbers.isNotEmpty()) {
             val sum = numbers.sum()
@@ -264,14 +278,13 @@ object ToolForgeEngine {
         if (tools.isEmpty()) return null
         val norm = CompressionUtil.normalizeText(query)
         if (norm.length < 3) return null
+        val padded = " ${norm.replace(Regex("[^a-z0-9 ]"), " ")} "
+        fun hitsPhrase(phrase: String): Boolean {
+            val pn = CompressionUtil.normalizeText(phrase).trim()
+            return pn.length >= 4 && padded.contains(" $pn ")
+        }
         return tools.firstOrNull { tool ->
-            val toolNameNorm = CompressionUtil.normalizeText(tool.name)
-            val hitsName = toolNameNorm.length >= 4 && norm.contains(toolNameNorm)
-            val hitsKeyword = tool.triggerKeywords.any { kw ->
-                val kn = CompressionUtil.normalizeText(kw)
-                kn.length >= 4 && norm.contains(kn)
-            }
-            hitsName || hitsKeyword
+            hitsPhrase(tool.name) || tool.triggerKeywords.any { hitsPhrase(it) }
         }
     }
 
@@ -309,7 +322,7 @@ object ToolForgeEngine {
         return runCatching {
             val obj = JSONObject(rawJson)
             val inputsArr = obj.optJSONArray("inputs") ?: JSONArray()
-            val inputs = (0 until inputsArr.length()).mapNotNull { idx ->
+            val inputs = (0 until minOf(inputsArr.length(), MAX_INPUTS)).mapNotNull { idx ->
                 val f = inputsArr.optJSONObject(idx) ?: return@mapNotNull null
                 val key = f.optString("key").trim()
                 if (key.isBlank()) return@mapNotNull null
@@ -322,10 +335,10 @@ object ToolForgeEngine {
                 )
             }
             val kwArr = obj.optJSONArray("triggerKeywords") ?: JSONArray()
-            val keywords = (0 until kwArr.length())
+            val keywords = (0 until minOf(kwArr.length(), MAX_KEYWORDS))
                 .mapNotNull { kwArr.optString(it).trim().takeIf { s -> s.isNotBlank() } }
             val chkArr = obj.optJSONArray("checklistItems") ?: JSONArray()
-            val checklist = (0 until chkArr.length())
+            val checklist = (0 until minOf(chkArr.length(), MAX_CHECKLIST))
                 .mapNotNull { chkArr.optString(it).trim().takeIf { s -> s.isNotBlank() } }
 
             CustomToolDefinition(
@@ -354,6 +367,8 @@ object ToolForgeEngine {
     }
 
     private fun formatNumber(value: Double): String {
+        if (!value.isFinite()) return "—"
+        if (abs(value) >= 1e15) return String.format(Locale("es", "ES"), "%.6g", value)
         return if (abs(value - value.toLong()) < 1e-6) {
             String.format(Locale("es", "ES"), "%,d", value.toLong())
         } else {
