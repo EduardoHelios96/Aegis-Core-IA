@@ -120,7 +120,7 @@ object SeedKnowledge {
             category = KnowledgeCategory.TECNOLOGIA,
             summary = "Patrones de mitigación para agentes con herramientas y acceso a fuentes externas.",
             body = "La inyección de prompts ocurre cuando datos no confiables (correos, páginas web o mensajes) intentan sobrescribir las instrucciones del sistema o forzar acciones no autorizadas. " +
-                "Las defensas esenciales incluyen: 1) separación estricta entre instrucciones y datos; 2) filtrado y neutralización de patrones maliciosos; 3) enmascaramiento de PII; 4) principio de menor privilegio en conectores; y 5) tu confirmación obligatoria para operaciones de escritura.",
+                "Las defensas esenciales incluyen: 1) separación estricta entre instrucciones y datos; 2) filtrado y neutralización de patrones maliciosos; 3) enmascaramiento de PII; 4) principio de menor privilegio en conectores; y 5) confirmación Human-in-the-Loop obligatoria para operaciones de escritura.",
             tags = listOf("tecnología", "seguridad", "prompt injection", "agentes", "guardrails"),
             sourceLabel = "Paquete Semilla · Tecnología v1.0"
         ),

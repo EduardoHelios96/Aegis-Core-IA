@@ -251,8 +251,6 @@ object FuzzyIntentRouter {
     fun isCapabilitiesQuery(normalizedText: String): Boolean {
         if (normalizedText.isBlank()) return false
         val tokens = normalizedText.split(" ").filter { it.isNotBlank() }
-        // «no quiero ayuda» / «no me digas tus funciones» no piden el menú.
-        if (tokens.firstOrNull() in setOf("no", "nunca", "tampoco")) return false
 
         // Avoid hijacking specific connector/tool/learn/ToolForge questions
         val specificToolTerms = listOf(

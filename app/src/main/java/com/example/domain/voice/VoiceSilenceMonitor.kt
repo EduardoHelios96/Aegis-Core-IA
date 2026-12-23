@@ -1,7 +1,5 @@
 package com.example.domain.voice
 
-import android.os.SystemClock
-
 /**
  * Detector básico de silencio (VAD por energía/RMS) para voz.
  *
@@ -28,7 +26,7 @@ class VoiceSilenceMonitor(
      * Procesa una muestra de energía RMS (en dB típicos de Android: ~-2f a 10f).
      * @return nivel de micrófono normalizado en `[0f, 1f]`.
      */
-    fun onRmsDb(rmsDb: Float, nowMs: Long = SystemClock.elapsedRealtime()): Float {
+    fun onRmsDb(rmsDb: Float, nowMs: Long = System.currentTimeMillis()): Float {
         val normalized = normalizeRmsDb(rmsDb)
         return onNormalizedLevel(normalized, nowMs)
     }
@@ -36,7 +34,7 @@ class VoiceSilenceMonitor(
     /**
      * Procesa un nivel ya normalizado en `[0f, 1f]`.
      */
-    fun onNormalizedLevel(level: Float, nowMs: Long = SystemClock.elapsedRealtime()): Float {
+    fun onNormalizedLevel(level: Float, nowMs: Long = System.currentTimeMillis()): Float {
         val clamped = level.coerceIn(0f, 1f)
         currentMicLevel = clamped
 
@@ -47,9 +45,6 @@ class VoiceSilenceMonitor(
             if (silenceStartMs == 0L) {
                 silenceStartMs = nowMs
             }
-        } else if (clamped > silenceThreshold) {
-            // Energía intermedia: ya no hay silencio continuo.
-            silenceStartMs = 0L
         }
         return clamped
     }
@@ -58,7 +53,7 @@ class VoiceSilenceMonitor(
      * Marca explícitamente que ya se recibió texto parcial de voz (útil cuando algunos
      * motores de Android no reportan picos de RMS altos).
      */
-    fun onSpeechTextReceived(nowMs: Long = SystemClock.elapsedRealtime()) {
+    fun onSpeechTextReceived(nowMs: Long = System.currentTimeMillis()) {
         speechDetected = true
         silenceStartMs = nowMs
     }
@@ -67,7 +62,7 @@ class VoiceSilenceMonitor(
      * Devuelve `true` una única vez cuando se detectó voz previa y ha transcurrido
      * al menos [silenceDurationMs] en silencio continuo.
      */
-    fun shouldAutoSubmit(nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+    fun shouldAutoSubmit(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (hasTriggered || !speechDetected || silenceStartMs == 0L) return false
         val silentFor = nowMs - silenceStartMs
         if (silentFor >= silenceDurationMs) {
@@ -79,7 +74,7 @@ class VoiceSilenceMonitor(
 
     fun isSpeechActive(): Boolean = speechDetected
 
-    fun remainingSilenceMs(nowMs: Long = SystemClock.elapsedRealtime()): Long {
+    fun remainingSilenceMs(nowMs: Long = System.currentTimeMillis()): Long {
         if (!speechDetected || silenceStartMs == 0L) return silenceDurationMs
         return (silenceDurationMs - (nowMs - silenceStartMs)).coerceAtLeast(0L)
     }

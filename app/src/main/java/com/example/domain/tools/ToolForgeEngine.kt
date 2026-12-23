@@ -25,11 +25,6 @@ object ToolForgeEngine {
         "http://", "https://", "class.forname", "reflection"
     )
 
-    private const val MAX_INPUTS = 20
-    private const val MAX_CHECKLIST = 100
-    private const val MAX_KEYWORDS = 20
-    private const val MAX_TEMPLATE_CHARS = 4_000
-
     data class ValidationResult(
         val isValid: Boolean,
         val error: String? = null
@@ -48,19 +43,6 @@ object ToolForgeEngine {
 
         forbiddenPatterns.firstOrNull { combined.contains(it) }?.let { hit ->
             return ValidationResult(false, "Bloqueado por seguridad: patrón no permitido ($hit).")
-        }
-
-        if (tool.inputs.size > MAX_INPUTS || tool.checklistItems.size > MAX_CHECKLIST ||
-            tool.triggerKeywords.size > MAX_KEYWORDS || tool.outputTemplate.length > MAX_TEMPLATE_CHARS ||
-            tool.formulaOrRules.length > MAX_TEMPLATE_CHARS || tool.name.length > 120 ||
-            tool.id.length > 120 || tool.description.length > 1_000 ||
-            tool.checklistItems.any { it.length > 300 } ||
-            tool.triggerKeywords.any { it.length > 80 } ||
-            tool.inputs.any {
-                it.label.length > 120 || it.defaultValue.length > 500 || it.unit.length > 30
-            }
-        ) {
-            return ValidationResult(false, "La definición de la herramienta es demasiado grande.")
         }
 
         val seenKeys = mutableSetOf<String>()
@@ -135,9 +117,9 @@ object ToolForgeEngine {
         val numericVars = mutableMapOf<String, Double>()
         val displayValues = mutableMapOf<String, String>()
         tool.inputs.forEach { field ->
-            val raw = rawValues[field.key]?.trim().orEmpty().take(500).ifBlank { field.defaultValue }
+            val raw = rawValues[field.key]?.trim().orEmpty().ifBlank { field.defaultValue }
             if (field.type.equals("NUMBER", ignoreCase = true)) {
-                val parsed = raw.replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() }
+                val parsed = raw.replace(',', '.').toDoubleOrNull()
                     ?: return LocalUtilityCardSummary(
                         toolKind = "CUSTOM_TOOL",
                         title = tool.name,
@@ -184,7 +166,7 @@ object ToolForgeEngine {
         rawValues: Map<String, String>
     ): LocalUtilityCardSummary {
         val values = tool.inputs.associate { f ->
-            f.key to (rawValues[f.key]?.trim().orEmpty().take(1_000).ifBlank { f.defaultValue })
+            f.key to (rawValues[f.key]?.trim().orEmpty().ifBlank { f.defaultValue })
         }
         val rendered = interpolateTemplate(tool.outputTemplate, values)
         return LocalUtilityCardSummary(
@@ -192,7 +174,7 @@ object ToolForgeEngine {
             title = "${tool.name} · Plantilla",
             primaryValue = "Plantilla lista",
             subtitle = rendered,
-            disclaimer = "Generado en el teléfono, sin conexión"
+            disclaimer = "Generado 100% offline con ToolForge"
         )
     }
 
@@ -212,8 +194,7 @@ object ToolForgeEngine {
         }
         val bullets = items.mapIndexed { idx, label ->
             val key = if (idx < tool.inputs.size) tool.inputs[idx].key else "item_$idx"
-            val rawChecked = rawValues[key] ?: rawValues["item_$idx"] ?: "false"
-            val checked = rawChecked.equals("true", ignoreCase = true) || rawChecked == "1"
+            val checked = (rawValues[key] ?: rawValues["item_$idx"] ?: "false").equals("true", ignoreCase = true)
             "${if (checked) "[✓]" else "[ ]"} $label"
         }
         return LocalUtilityCardSummary(
@@ -234,11 +215,10 @@ object ToolForgeEngine {
         rawValues: Map<String, String>
     ): LocalUtilityCardSummary {
         val firstInput = tool.inputs.firstOrNull()
-        val rawText = firstInput?.let { rawValues[it.key].orEmpty().take(20_000).ifBlank { it.defaultValue } }.orEmpty()
+        val rawText = firstInput?.let { rawValues[it.key].orEmpty().ifBlank { it.defaultValue } }.orEmpty()
         val numbers = Regex("-?\\d+(?:[.,]\\d+)?")
             .findAll(rawText)
-            .mapNotNull { it.value.replace(',', '.').toDoubleOrNull()?.takeIf { v -> v.isFinite() } }
-            .take(5_000)
+            .mapNotNull { it.value.replace(',', '.').toDoubleOrNull() }
             .toList()
         if (numbers.isNotEmpty()) {
             val sum = numbers.sum()
@@ -266,7 +246,7 @@ object ToolForgeEngine {
                     "Suma total: ${formatNumber(sum)}",
                     "Mínimo: ${formatNumber(minV)} · Máximo: ${formatNumber(maxV)}"
                 ),
-                disclaimer = "Análisis estadístico en el teléfono, sin conexión"
+                disclaimer = "Análisis estadístico local · 100% offline"
             )
         }
         val words = rawText.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -284,20 +264,14 @@ object ToolForgeEngine {
         if (tools.isEmpty()) return null
         val norm = CompressionUtil.normalizeText(query)
         if (norm.length < 3) return null
-        // «no uses X», «¿cómo funciona X?»: mencionar no es ejecutar.
-        val trimmedNorm = norm.trim()
-        if (trimmedNorm.startsWith("no ") || trimmedNorm.startsWith("nunca ") ||
-            trimmedNorm.startsWith("como ") || trimmedNorm.startsWith("que es ") ||
-            trimmedNorm.startsWith("explica") || trimmedNorm.contains("no uses") ||
-            trimmedNorm.contains("no ejecutes")
-        ) return null
-        val padded = " ${norm.replace(Regex("[^a-z0-9 ]"), " ")} "
-        fun hitsPhrase(phrase: String): Boolean {
-            val pn = CompressionUtil.normalizeText(phrase).trim()
-            return pn.length >= 4 && padded.contains(" $pn ")
-        }
         return tools.firstOrNull { tool ->
-            hitsPhrase(tool.name) || tool.triggerKeywords.any { hitsPhrase(it) }
+            val toolNameNorm = CompressionUtil.normalizeText(tool.name)
+            val hitsName = toolNameNorm.length >= 4 && norm.contains(toolNameNorm)
+            val hitsKeyword = tool.triggerKeywords.any { kw ->
+                val kn = CompressionUtil.normalizeText(kw)
+                kn.length >= 4 && norm.contains(kn)
+            }
+            hitsName || hitsKeyword
         }
     }
 
@@ -332,41 +306,40 @@ object ToolForgeEngine {
     }
 
     fun fromJson(rawJson: String): CustomToolDefinition? {
-        if (rawJson.length > 100_000) return null
         return runCatching {
             val obj = JSONObject(rawJson)
             val inputsArr = obj.optJSONArray("inputs") ?: JSONArray()
-            val inputs = (0 until minOf(inputsArr.length(), MAX_INPUTS)).mapNotNull { idx ->
+            val inputs = (0 until inputsArr.length()).mapNotNull { idx ->
                 val f = inputsArr.optJSONObject(idx) ?: return@mapNotNull null
                 val key = f.optString("key").trim()
                 if (key.isBlank()) return@mapNotNull null
                 CustomToolInputField(
                     key = key,
-                    label = f.optString("label", key).trim().take(120),
+                    label = f.optString("label", key).trim(),
                     type = f.optString("type", "NUMBER").uppercase(),
-                    defaultValue = f.optString("defaultValue", "").take(500),
-                    unit = f.optString("unit", "").take(30)
+                    defaultValue = f.optString("defaultValue", ""),
+                    unit = f.optString("unit", "")
                 )
             }
             val kwArr = obj.optJSONArray("triggerKeywords") ?: JSONArray()
-            val keywords = (0 until minOf(kwArr.length(), MAX_KEYWORDS))
-                .mapNotNull { kwArr.optString(it).trim().take(80).takeIf { s -> s.isNotBlank() } }
+            val keywords = (0 until kwArr.length())
+                .mapNotNull { kwArr.optString(it).trim().takeIf { s -> s.isNotBlank() } }
             val chkArr = obj.optJSONArray("checklistItems") ?: JSONArray()
-            val checklist = (0 until minOf(chkArr.length(), MAX_CHECKLIST))
-                .mapNotNull { chkArr.optString(it).trim().take(300).takeIf { s -> s.isNotBlank() } }
+            val checklist = (0 until chkArr.length())
+                .mapNotNull { chkArr.optString(it).trim().takeIf { s -> s.isNotBlank() } }
 
             CustomToolDefinition(
-                id = obj.getString("id").trim().take(120),
-                name = obj.getString("name").trim().take(120),
-                description = obj.optString("description", "").trim().take(1_000),
+                id = obj.getString("id").trim(),
+                name = obj.getString("name").trim(),
+                description = obj.optString("description", "").trim(),
                 kind = CustomToolKind.fromString(obj.optString("kind", "CALCULATOR")),
                 triggerKeywords = keywords,
                 inputs = inputs,
-                formulaOrRules = obj.optString("formulaOrRules", "").trim().take(MAX_TEMPLATE_CHARS),
-                outputTemplate = obj.optString("outputTemplate", "Resultado: {{result}}").trim().take(MAX_TEMPLATE_CHARS),
+                formulaOrRules = obj.optString("formulaOrRules", "").trim(),
+                outputTemplate = obj.optString("outputTemplate", "Resultado: {{result}}").trim(),
                 checklistItems = checklist,
-                engineUsed = obj.optString("engineUsed", "ToolForge").take(60),
-                usageCount = obj.optInt("usageCount", 0).coerceAtLeast(0),
+                engineUsed = obj.optString("engineUsed", "ToolForge"),
+                usageCount = obj.optInt("usageCount", 0),
                 createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis())
             )
         }.getOrNull()
@@ -375,14 +348,12 @@ object ToolForgeEngine {
     private fun interpolateTemplate(template: String, values: Map<String, String>): String {
         var out = template
         values.forEach { (k, v) ->
-            out = out.replace("{{$k}}", v.take(1_000), ignoreCase = true)
+            out = out.replace("{{$k}}", v, ignoreCase = true)
         }
-        return out.take(4_000)
+        return out
     }
 
     private fun formatNumber(value: Double): String {
-        if (!value.isFinite()) return "—"
-        if (abs(value) >= 1e15) return String.format(Locale("es", "ES"), "%.6g", value)
         return if (abs(value - value.toLong()) < 1e-6) {
             String.format(Locale("es", "ES"), "%,d", value.toLong())
         } else {

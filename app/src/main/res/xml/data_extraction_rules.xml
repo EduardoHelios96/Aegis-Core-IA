@@ -1,27 +1,19 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!--
-  Privacy-first data extraction policy (Android 12+).
-
-  Same policy as backup_rules.xml: the Room database (chats, captured
-  WhatsApp notifications, audit log), SharedPreferences (vault, permission
-  toggles) and app files must not be copied to cloud backup NOR transferred
-  device-to-device. android:allowBackup="false" disables cloud backup;
-  the <device-transfer> exclusions below are still needed because D2D
-  transfer is governed by these rules. Use the in-app export instead.
+<?xml version="1.0" encoding="utf-8"?><!--
+   Sample data extraction rules file; uncomment and customize as necessary.
+   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
+   for details.
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="root" path="." />
-        <exclude domain="file" path="." />
-        <exclude domain="database" path="." />
-        <exclude domain="sharedpref" path="." />
-        <exclude domain="external" path="." />
+        <!-- TODO: Use <include> and <exclude> to control what is backed up.
+        <include .../>
+        <exclude .../>
+        -->
     </cloud-backup>
+    <!--
     <device-transfer>
-        <exclude domain="root" path="." />
-        <exclude domain="file" path="." />
-        <exclude domain="database" path="." />
-        <exclude domain="sharedpref" path="." />
-        <exclude domain="external" path="." />
+        <include .../>
+        <exclude .../>
     </device-transfer>
+    -->
 </data-extraction-rules>

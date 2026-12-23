@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Chat
+import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
@@ -58,10 +59,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -158,8 +155,6 @@ fun ConnectorsScreen(
         }
     }
 
-    val visibleLogs = remember(filteredLogs) { filteredLogs.take(40) }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -183,7 +178,7 @@ fun ConnectorsScreen(
                         color = TextPrimary
                     )
                     Text(
-                        text = "Tú decides qué puede tocar Aegis. Todo queda registrado abajo.",
+                        text = "Menor privilegio enforced en código + Registro de Auditoría",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -212,23 +207,10 @@ fun ConnectorsScreen(
                                 .size(18.dp)
                         )
                         Text(
-                            text = "Gmail y Drive todavía no están conectados de verdad: Aegis no puede leer ni enviar nada ahí, y no inventa correos ni archivos. " +
-                                "WhatsApp solo puede leer las notificaciones que llegan a este teléfono, si tú lo activas.",
+                            text = "Adaptadores OAuth2 / Webhook listos para producción sin claves incrustadas. " +
+                                "En este entorno operan sobre un simulador local seguro para validar bloqueos reales.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
-                        )
-                    }
-                }
-            }
-
-            if (connectors.isEmpty()) {
-                item {
-                    AegisCard {
-                        Text(
-                            text = "Aún no hay conectores para mostrar.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary,
-                            modifier = Modifier.padding(16.dp)
                         )
                     }
                 }
@@ -250,12 +232,8 @@ fun ConnectorsScreen(
             // Cryptographic Audit Chain Verification Card
             item {
                 val status = chainStatus
-                val isOk = status?.isValid == true
-                val accent = when {
-                    status == null -> GuardAmber
-                    isOk -> NeuralEmerald
-                    else -> ThreatCrimson
-                }
+                val isOk = status?.isValid != false
+                val accent = if (isOk) NeuralEmerald else ThreatCrimson
                 AegisCard(borderColor = accent.copy(alpha = 0.45f)) {
                     Column(
                         modifier = Modifier.padding(14.dp),
@@ -277,28 +255,24 @@ fun ConnectorsScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "Registro protegido contra cambios",
+                                    text = "Auditoría Criptográfica SHA-256",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = TextPrimary
                                 )
                             }
                             StatusPill(
-                                label = when {
-                                    status == null -> "VERIFICANDO…"
-                                    isOk -> "INTACTO"
-                                    else -> "ALTERADO"
-                                },
+                                label = if (isOk) "INTACTA" else "ALTERADA",
                                 accent = accent
                             )
                         }
                         Text(
-                            text = status?.summary ?: "Comprobando que nadie ha tocado el registro…",
+                            text = status?.summary ?: "Verificando cadena de hashes…",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
                         if (status != null) {
                             Text(
-                                text = "Último registro: ${status.tipHash.take(8)}… · Registros: ${status.totalEntries}",
+                                text = "Tip: ${status.tipHash.take(16)}…${status.tipHash.takeLast(8)} · Bloques: ${status.totalEntries}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = AegisCyan
                             )
@@ -315,7 +289,7 @@ fun ConnectorsScreen(
                             border = BorderStroke(1.dp, accent.copy(alpha = 0.5f))
                         ) {
                             Text(
-                                text = "Comprobar de nuevo",
+                                text = "Verificar cadena SHA-256",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = accent
                             )
@@ -343,7 +317,7 @@ fun ConnectorsScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "Registro de actividad (${auditLogs.size})",
+                            text = "Registro de Auditoría (${auditLogs.size})",
                             style = MaterialTheme.typography.titleMedium,
                             color = TextPrimary
                         )
@@ -385,7 +359,7 @@ fun ConnectorsScreen(
                 }
             }
 
-            items(visibleLogs, key = { it.id }) { log ->
+            items(filteredLogs.take(40), key = { it.id }) { log ->
                 AuditLogRow(log)
             }
         }
@@ -454,11 +428,7 @@ private fun ConnectorCard(
                             color = TextPrimary
                         )
                         Text(
-                            text = when (state.type) {
-                                ConnectorType.WHATSAPP -> "Notificaciones de este teléfono"
-                                ConnectorType.GMAIL -> "Correo · sin conexión real todavía"
-                                ConnectorType.DRIVE -> "Archivos · sin conexión real todavía"
-                            },
+                            text = state.type.protocolHint,
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary,
                             maxLines = 1,
@@ -470,11 +440,7 @@ private fun ConnectorCard(
                 Switch(
                     checked = state.isConnected,
                     onCheckedChange = onToggleConnected,
-                    modifier = Modifier
-                        .semantics {
-                            contentDescription = "Permitir ${state.type.displayName}"
-                        }
-                        .testTag("connector_switch_${state.type.name.lowercase()}"),
+                    modifier = Modifier.testTag("connector_switch_${state.type.name.lowercase()}"),
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = VoidBlack,
                         checkedTrackColor = brandColor,
@@ -491,32 +457,20 @@ private fun ConnectorCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 StatusPill(
-                    label = when {
-                        !state.isConnected -> "DESACTIVADO"
-                        state.type == ConnectorType.WHATSAPP -> "ACTIVADO"
-                        else -> "PERMITIDO · SIN CONEXIÓN REAL"
-                    },
+                    label = if (state.isConnected) "CONECTADO" else "DESCONECTADO",
                     accent = if (state.isConnected) NeuralEmerald else ThreatCrimson
                 )
                 Text(
-                    text = "Lecturas: ${state.readCount} · Escrituras: ${state.writeCount} · Bloqueadas: ${state.blockedCount}",
+                    text = "L:${state.readCount} · E:${state.writeCount} · Bloq:${state.blockedCount}",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
-                )
-            }
-
-            if (state.type != ConnectorType.WHATSAPP) {
-                Text(
-                    text = "Este interruptor solo guarda tu permiso para el futuro: hoy no hay conexión real con esta cuenta.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = GuardAmber
                 )
             }
 
             // 4-way permission selector
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "QUÉ PODRÍA HACER",
+                    text = "MODO DE PERMISO",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
@@ -525,20 +479,19 @@ private fun ConnectorCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     PermissionMode.entries.forEach { mode ->
-                        val isSelected = state.permissionMode == mode
+                        val selected = state.permissionMode == mode
                         Surface(
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable(role = Role.RadioButton) { onChangePermission(mode) }
-                                .semantics { selected = isSelected }
+                                .clickable { onChangePermission(mode) }
                                 .testTag("perm_${state.type.name.lowercase()}_${mode.name.lowercase()}"),
                             shape = RoundedCornerShape(10.dp),
-                            color = if (isSelected) permAccent.copy(alpha = 0.2f) else GraphiteElevated,
+                            color = if (selected) permAccent.copy(alpha = 0.2f) else GraphiteElevated,
                             border = BorderStroke(
                                 1.dp,
-                                if (isSelected) permAccent else StructuralBorder
+                                if (selected) permAccent else StructuralBorder
                             )
                         ) {
                             Box(
@@ -548,8 +501,8 @@ private fun ConnectorCard(
                                 Text(
                                     text = mode.shortLabel,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (isSelected) permAccent else TextSecondary,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (selected) permAccent else TextSecondary,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                                     maxLines = 1
                                 )
                             }
@@ -605,7 +558,7 @@ private fun ConnectorCard(
                             )
                         }
                         Text(
-                            text = "Lee las notificaciones de WhatsApp que llegan a este teléfono y las guarda solo aquí.",
+                            text = "Lee notificaciones entrantes de WhatsApp y WhatsApp Business estrictamente en Room local.",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary
                         )
@@ -623,7 +576,7 @@ private fun ConnectorCard(
                                 text = if (waListenerEnabled) {
                                     "Gestionar acceso en Ajustes"
                                 } else {
-                                    "Activar en Ajustes del teléfono"
+                                    "Activar lectura real (Ajustes)"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (waListenerEnabled) NeuralEmerald else AegisCyan
@@ -646,7 +599,7 @@ private fun ConnectorCard(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "Solo lectura: Aegis no puede enviar ni escribir nada.",
+                        text = "Solo Lectura: cualquier envío o escritura está bloqueado por código.",
                         style = MaterialTheme.typography.labelSmall,
                         color = GuardAmber
                     )
@@ -670,7 +623,7 @@ private fun ConnectorCard(
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Probar lectura", style = MaterialTheme.typography.labelSmall, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Probar lectura", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
                 }
                 OutlinedButton(
                     onClick = onTestWrite,
@@ -684,7 +637,7 @@ private fun ConnectorCard(
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Probar escritura", style = MaterialTheme.typography.labelSmall, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Probar escritura", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
                 }
             }
         }

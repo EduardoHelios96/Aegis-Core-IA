@@ -30,7 +30,7 @@ val OnThreatCrimson = Color(0xFF2D000A)
 
 val TextPrimary = Color(0xFFE8FFFC) // Crisp high-contrast ice-white
 val TextSecondary = Color(0xFF7FC2BE) // Soft legible turquoise slate
-val TextMuted = Color(0xFF6FA8A4) // ≥4,5:1 sobre VoidBlack/GraphiteElevated (antes 0xFF487E7B: 3,6–4,3:1)
+val TextMuted = Color(0xFF487E7B)
 
 // Connector brand accents tuned for dark turquoise AMOLED contrast
 val WhatsAppGreen = Color(0xFF25E67A)

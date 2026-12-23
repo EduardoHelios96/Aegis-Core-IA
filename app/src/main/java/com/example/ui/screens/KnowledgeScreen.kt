@@ -25,12 +25,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Bolt
@@ -80,10 +77,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -106,9 +99,7 @@ import com.example.data.model.MacroDefinitionUi
 import com.example.data.model.PendingSyncTaskUi
 import com.example.domain.knowledge.CompressionUtil
 import com.example.domain.tools.ToolForgeEngine
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import com.example.data.model.EvolutionProposalUi
 import com.example.data.model.EvolutionStateUi
 import com.example.data.model.KnowledgeSynapseUi
@@ -116,7 +107,6 @@ import com.example.data.model.ReflectionReportUi
 import com.example.data.model.UserTwinProfileUi
 import com.example.data.local.BackgroundLearningConfig
 import com.example.ui.components.AegisCard
-import com.example.ui.components.ConfirmActionDialog
 import com.example.ui.components.BackgroundLearningCard
 import com.example.ui.components.EpisodicMemoryEditSheet
 import com.example.ui.components.EvolutionStatusCard
@@ -194,7 +184,6 @@ fun KnowledgeScreen(
     isEcoMode: Boolean = false,
     isBackgroundEvolutionRunning: Boolean = false,
     onToggleBgLearning: (Boolean) -> Unit = {},
-    onToggleSelfLearning: (Boolean) -> Unit = {},
     onToggleBgOnlyWifi: (Boolean) -> Unit = {},
     onToggleBgPauseLowBattery: (Boolean) -> Unit = {},
     onToggleBgNotifications: (Boolean) -> Unit = {},
@@ -213,9 +202,6 @@ fun KnowledgeScreen(
     var showEpisodicSheet by remember { mutableStateOf(false) }
     var editingMemory by remember { mutableStateOf<EpisodicMemoryUi?>(null) }
     var showMacrosSheet by remember { mutableStateOf(false) }
-    var pendingDeleteMemory by remember { mutableStateOf<EpisodicMemoryUi?>(null) }
-    var pendingDeleteTool by remember { mutableStateOf<CustomToolDefinition?>(null) }
-    var pendingDeleteArticle by remember { mutableStateOf<KnowledgeArticleUi?>(null) }
 
     LaunchedEffect(highlightCustomTools) {
         if (highlightCustomTools) {
@@ -239,8 +225,8 @@ fun KnowledgeScreen(
                     } ?: error("No se pudo abrir el destino.")
                 }.onSuccess {
                     onNotify("Respaldo .json guardado correctamente.")
-                }.onFailure {
-                    onNotify("No se pudo guardar el respaldo. Prueba con otra carpeta.")
+                }.onFailure { err ->
+                    onNotify("Error al guardar respaldo: ${err.localizedMessage ?: "desconocido"}")
                 }
             }
         }
@@ -250,17 +236,13 @@ fun KnowledgeScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                runCatching {
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                            ?: error("No se pudo leer el archivo.")
-                    }
-                }.onSuccess { raw ->
-                    onImportJson(raw)
-                }.onFailure {
-                    onNotify("No se pudo abrir ese archivo. Comprueba que es un respaldo .json de Aegis.")
-                }
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: error("No se pudo leer el archivo.")
+            }.onSuccess { raw ->
+                onImportJson(raw)
+            }.onFailure { err ->
+                onNotify("Error al abrir archivo: ${err.localizedMessage ?: "desconocido"}")
             }
         }
     }
@@ -292,12 +274,12 @@ fun KnowledgeScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "Cerebro sin conexión",
+                        text = "Cerebro Offline",
                         style = MaterialTheme.typography.headlineSmall,
                         color = TextPrimary
                     )
                     Text(
-                        text = "Tus fichas guardadas en el teléfono, listas aunque no haya internet.",
+                        text = "Enciclopedia comprimida con Deflater e índice local BM25",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -334,7 +316,6 @@ fun KnowledgeScreen(
                     onAddFocusTopic = onAddBgFocusTopic,
                     onRemoveFocusTopic = onRemoveBgFocusTopic,
                     onRunNow = onRunBgEvolutionNow,
-                    onToggleSelfLearning = onToggleSelfLearning,
                     testTagPrefix = "brain_bg_learning"
                 )
             }
@@ -377,7 +358,7 @@ fun KnowledgeScreen(
                                 )
                             }
                             StatusPill(
-                                label = if (airGappedMode) "AISLADO (SIN RED)" else "MEMORIA ACTIVA",
+                                label = if (airGappedMode) "AIR-GAPPED" else "RAG ACTIVO",
                                 accent = if (airGappedMode) GuardAmber else NeuralEmerald
                             )
                         }
@@ -394,9 +375,9 @@ fun KnowledgeScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             MetricTile(
-                                label = "PRECARGADAS",
-                                value = "${stats.seedCount}",
-                                sub = "versión ${stats.seedVersion}",
+                                label = "BASE SEED",
+                                value = "v${stats.seedVersion}",
+                                sub = "${stats.seedCount} precargadas",
                                 accent = NeuralEmerald,
                                 modifier = Modifier.weight(1f)
                             )
@@ -416,7 +397,7 @@ fun KnowledgeScreen(
                             MetricTile(
                                 label = "HERRAMIENTAS",
                                 value = "${stats.customToolsCount}",
-                                sub = "creadas por ti",
+                                sub = "propias offline",
                                 accent = AegisCyan,
                                 modifier = Modifier.weight(1f)
                             )
@@ -436,9 +417,9 @@ fun KnowledgeScreen(
                             (usedDev.toFloat() / totalDev.toFloat()).coerceIn(0f, 1f)
                         } else 0.05f
                         val backendLabel = if (stats.usingInMemoryFallback) {
-                            "Guardado temporal (almacenamiento restringido)"
+                            "Respaldo en memoria (almacenamiento restringido)"
                         } else {
-                            "Guardado en el teléfono · sin límite artificial"
+                            "SQLite/Room · Sin límite artificial"
                         }
                         val freeSpaceLabel = if (stats.deviceFreeBytes > 0L) {
                             "${CompressionUtil.formatBytes(stats.deviceFreeBytes)} libres en dispositivo"
@@ -487,12 +468,12 @@ fun KnowledgeScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.FileDownload,
-                                    contentDescription = null,
+                                    contentDescription = "Exportar respaldo JSON",
                                     tint = AegisCyan,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Exportar respaldo", color = AegisCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Exportar .json", color = AegisCyan, maxLines = 1, softWrap = false)
                             }
                             OutlinedButton(
                                 onClick = { importJsonLauncher.launch(arrayOf("application/json", "text/*")) },
@@ -502,12 +483,12 @@ fun KnowledgeScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.FileUpload,
-                                    contentDescription = null,
+                                    contentDescription = "Importar respaldo JSON",
                                     tint = NeuralEmerald,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Importar respaldo", color = NeuralEmerald, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Importar .json", color = NeuralEmerald, maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -533,7 +514,7 @@ fun KnowledgeScreen(
                             ) {
                                 Icon(Icons.Rounded.Psychology, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(18.dp))
                                 Text(
-                                    text = "RECUERDOS SOBRE TI (${episodicMemories.size})",
+                                    text = "MEMORIA EPISÓDICA (${episodicMemories.size})",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = AegisCyan,
                                     maxLines = 1,
@@ -549,7 +530,7 @@ fun KnowledgeScreen(
                                 border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.55f)),
                                 modifier = Modifier.testTag("add_episodic_memory_button")
                             ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(15.dp))
+                                Icon(Icons.Rounded.Add, contentDescription = "Añadir recuerdo", tint = AegisCyan, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("Añadir", color = AegisCyan, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                             }
@@ -579,11 +560,10 @@ fun KnowledgeScreen(
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = "${mem.keyLabel} · ${mem.category.displayName}",
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = NeuralEmerald,
-                                                fontWeight = FontWeight.SemiBold
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
                                             )
                                             Text(
                                                 text = mem.factText,
@@ -599,7 +579,7 @@ fun KnowledgeScreen(
                                         }) {
                                             Icon(Icons.Rounded.Edit, contentDescription = "Editar recuerdo", tint = TextSecondary, modifier = Modifier.size(17.dp))
                                         }
-                                        IconButton(onClick = { pendingDeleteMemory = mem }) {
+                                        IconButton(onClick = { onDeleteEpisodicMemory(mem.id) }) {
                                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Eliminar recuerdo", tint = ThreatCrimson, modifier = Modifier.size(17.dp))
                                         }
                                     }
@@ -630,7 +610,7 @@ fun KnowledgeScreen(
                                 ) {
                                     Icon(Icons.Rounded.CloudSync, contentDescription = null, tint = GuardAmber, modifier = Modifier.size(18.dp))
                                     Text(
-                                        text = "TAREAS PENDIENTES (${pendingSyncTasks.count { it.status == "PENDING" }})",
+                                        text = "COLA DELTA SYNC (${pendingSyncTasks.count { it.status == "PENDING" }})",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = GuardAmber
                                     )
@@ -641,19 +621,8 @@ fun KnowledgeScreen(
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = AegisCyan, contentColor = VoidBlack)
                                 ) {
-                                    Text(if (isDeltaSyncing) "Procesando…" else "Procesar ahora", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(if (isDeltaSyncing) "Sync..." else "Procesar", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                                 }
-                            }
-                            if (!isDeltaSyncing && (airGappedMode || !isNetworkConnected)) {
-                                Text(
-                                    text = if (airGappedMode) {
-                                        "No se procesan en modo aislado. Desactívalo en Seguridad cuando quieras sincronizar."
-                                    } else {
-                                        "Sin conexión ahora: se procesarán cuando vuelva la red."
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = GuardAmber
-                                )
                             }
                             pendingSyncTasks.forEach { task ->
                                 Row(
@@ -686,7 +655,7 @@ fun KnowledgeScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(role = Role.Button) { showMacrosSheet = true }
+                            .clickable { showMacrosSheet = true }
                             .padding(14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -699,7 +668,7 @@ fun KnowledgeScreen(
                             Icon(Icons.Rounded.Bolt, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(20.dp))
                             Column {
                                 Text(
-                                    text = "Macros de un toque (${macros.size})",
+                                    text = "Macros de Un Toque (${macros.size})",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = TextPrimary
                                 )
@@ -725,10 +694,7 @@ fun KnowledgeScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable(role = Role.Button) { toolsSectionExpanded = !toolsSectionExpanded }
-                                .semantics {
-                                    stateDescription = if (toolsSectionExpanded) "Sección abierta" else "Sección cerrada"
-                                },
+                                .clickable { toolsSectionExpanded = !toolsSectionExpanded },
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -739,7 +705,7 @@ fun KnowledgeScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.AutoFixHigh,
-                                    contentDescription = null,
+                                    contentDescription = "Herramientas Propias",
                                     tint = AegisCyan,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -750,7 +716,7 @@ fun KnowledgeScreen(
                                 )
                             }
                             StatusPill(
-                                label = "SIN CONEXIÓN",
+                                label = "SIN EVAL()",
                                 accent = NeuralEmerald,
                                 showDot = false
                             )
@@ -759,7 +725,7 @@ fun KnowledgeScreen(
                         if (toolsSectionExpanded) {
                             if (customTools.isEmpty()) {
                                 Text(
-                                    text = "Aún no tienes herramientas propias. Activa «Auto-generar herramientas» en Seguridad y pídeme en línea: «crea una herramienta para calcular interés compuesto».",
+                                    text = "Aún no tienes herramientas personalizadas. Activa «Auto-generar herramientas» en Seguridad y pide en modo Online: «crea una herramienta para calcular interés compuesto».",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
@@ -798,7 +764,7 @@ fun KnowledgeScreen(
                                                             color = NeuralEmerald
                                                         )
                                                     }
-                                                    IconButton(onClick = { pendingDeleteTool = tool }) {
+                                                    IconButton(onClick = { onDeleteCustomTool(tool.id) }) {
                                                         Icon(
                                                             imageVector = Icons.Rounded.DeleteOutline,
                                                             contentDescription = "Eliminar herramienta",
@@ -830,7 +796,7 @@ fun KnowledgeScreen(
                                                     ) {
                                                         Icon(
                                                             imageVector = Icons.Rounded.PlayArrow,
-                                                            contentDescription = null,
+                                                            contentDescription = "Ejecutar herramienta offline",
                                                             modifier = Modifier.size(16.dp)
                                                         )
                                                         Spacer(modifier = Modifier.width(4.dp))
@@ -869,19 +835,19 @@ fun KnowledgeScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
+                                contentDescription = "Auto-caché Online",
                                 tint = if (autoCacheOnline) AegisCyan else TextSecondary,
                                 modifier = Modifier.size(20.dp)
                             )
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "Guardar respuestas en línea en tu Cerebro",
+                                    text = "Auto-guardar respuestas Online en Cerebro Offline",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = TextPrimary
                                 )
                                 Text(
-                                    text = if (autoCacheOnline) "Activo · limpia datos personales y evita duplicados."
-                                    else "Opcional · guarda las respuestas de Gemini para usarlas sin conexión.",
+                                    text = if (autoCacheOnline) "ACTIVO · Sanitiza, comprime y deduplica automáticamente."
+                                    else "Opcional · Guarda en silencio las respuestas de Gemini.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
@@ -890,9 +856,7 @@ fun KnowledgeScreen(
                         Switch(
                             checked = autoCacheOnline,
                             onCheckedChange = onToggleAutoCache,
-                            modifier = Modifier
-                                .semantics { contentDescription = "Guardar respuestas en línea en tu Cerebro" }
-                                .testTag("auto_cache_online_switch_knowledge"),
+                            modifier = Modifier.testTag("auto_cache_online_switch_knowledge"),
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = VoidBlack,
                                 checkedTrackColor = AegisCyan,
@@ -915,27 +879,13 @@ fun KnowledgeScreen(
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Rounded.Search,
-                            contentDescription = null,
+                            contentDescription = "Buscar",
                             tint = AegisCyan
                         )
                     },
-                    trailingIcon = if (searchQuery.isNotEmpty()) {
-                        {
-                            IconButton(onClick = { onSearchChange("") }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Limpiar búsqueda",
-                                    tint = TextSecondary
-                                )
-                            }
-                        }
-                    } else {
-                        null
-                    },
-                    label = { Text("Buscar en tu Cerebro") },
                     placeholder = {
                         Text(
-                            text = "Ej. Newton, trabajo, notas…",
+                            text = "Buscar offline (ej. Newton, RGPD, BM25, PAS...)",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary
                         )
@@ -1038,12 +988,12 @@ fun KnowledgeScreen(
                                 modifier = Modifier.size(36.dp)
                             )
                             Text(
-                                text = if (searchQuery.isNotBlank()) "Sin resultados para «$searchQuery»" else "No hay fichas con este filtro",
+                                text = "Sin resultados en el índice offline",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = TextPrimary
                             )
                             Text(
-                                text = "Prueba otro término, cambia el filtro o pulsa «Aprender» para guardar este tema desde internet.",
+                                text = "Prueba otro término o pulsa «Aprender» para indexar este tema desde una fuente online con Gemini.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -1056,7 +1006,7 @@ fun KnowledgeScreen(
                 ArticleCard(
                     article = article,
                     onClick = { selectedArticle = article },
-                    onDelete = if (!article.isSeed) ({ pendingDeleteArticle = article }) else null
+                    onDelete = if (!article.isSeed) ({ onDeleteArticle(article.id) }) else null
                 )
             }
         }
@@ -1080,7 +1030,7 @@ fun KnowledgeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (showExpandedFab) 8.dp else 0.dp)
             ) {
-                Icon(Icons.Rounded.CloudDownload, contentDescription = "Aprender un tema desde internet")
+                Icon(Icons.Rounded.CloudDownload, contentDescription = "Aprender de fuente online")
                 AnimatedVisibility(visible = showExpandedFab) {
                     Text(
                         text = "Aprender",
@@ -1108,7 +1058,6 @@ fun KnowledgeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -1118,21 +1067,21 @@ fun KnowledgeScreen(
                 ) {
                     Icon(Icons.Rounded.CloudDownload, contentDescription = null, tint = AegisCyan)
                     Text(
-                        text = "Aprender un tema desde internet",
+                        text = "Aprender de Fuente (Online)",
                         style = MaterialTheme.typography.titleLarge,
                         color = TextPrimary
                     )
                 }
 
                 Text(
-                    text = "Escribe un tema o pega un enlace. Aegis lo resume con Gemini y lo guarda en tu Cerebro para usarlo sin conexión.",
+                    text = "Indica un tema, paquete enciclopédico o URL de referencia. Aegis Core valida seguridad, sintetiza con Gemini, comprime con Deflater e indexa para uso offline.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
 
                 if (airGappedMode || !isNetworkConnected) {
                     StatusPill(
-                        label = if (airGappedMode) "Modo aislado activo · desactívalo en Seguridad"
+                        label = if (airGappedMode) "Air-Gapped activo · desactívalo en Seguridad"
                         else "Sin red disponible ahora",
                         accent = GuardAmber
                     )
@@ -1144,8 +1093,8 @@ fun KnowledgeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("learn_source_input"),
-                    label = { Text("Tema o enlace") },
-                    placeholder = { Text("Ej. Protocolo Matter o https://es.wikipedia.org/…") },
+                    label = { Text("Tema o URL de fuente") },
+                    placeholder = { Text("Ej. Protocolo Matter IoT o https://es.wikipedia.org/...") },
                     shape = RoundedCornerShape(12.dp),
                     maxLines = 2,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -1197,12 +1146,12 @@ fun KnowledgeScreen(
                                 Icon(Icons.Rounded.Verified, contentDescription = null, tint = NeuralEmerald)
                                 Column {
                                     Text(
-                                        text = "Guardado: ${st.articleTitle}",
+                                        text = "Indexado: ${st.articleTitle}",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = NeuralEmerald
                                     )
                                     Text(
-                                        text = "Ya puedes consultarlo sin conexión.",
+                                        text = "Compresión lograda: ${st.ratioPercent}% · ${st.engineUsed}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextPrimary
                                     )
@@ -1230,9 +1179,7 @@ fun KnowledgeScreen(
 
                 Button(
                     onClick = { onLearnFromSource(sourceInput, chosenCategory) },
-                    enabled = sourceInput.isNotBlank() &&
-                        learnState !is KnowledgeLearnUiState.Processing &&
-                        !airGappedMode && isNetworkConnected,
+                    enabled = sourceInput.isNotBlank() && learnState !is KnowledgeLearnUiState.Processing,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp)
@@ -1244,7 +1191,7 @@ fun KnowledgeScreen(
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null)
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Aprender y guardar")
+                    Text("Validar, Comprimir e Indexar")
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -1266,7 +1213,6 @@ fun KnowledgeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -1275,14 +1221,11 @@ fun KnowledgeScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     StatusPill(label = art.category.displayName, accent = AegisCyan, showDot = false)
-                    StatusPill(label = sourceTypeLabel(art.sourceType), accent = if (art.sourceType == KnowledgeSourceType.SEED.name) NeuralEmerald else AegisCyan, showDot = false)
-                    StatusPill(label = "Versión ${art.version}", accent = if (art.version > 1) GuardAmber else TextSecondary, showDot = false)
-                    StatusPill(label = "Ahorro ${art.compressionRatioPercent}%", accent = NeuralEmerald, showDot = false)
+                    StatusPill(label = art.sourceType, accent = if (art.sourceType == KnowledgeSourceType.SEED.name) NeuralEmerald else AegisCyan, showDot = false)
+                    StatusPill(label = "v${art.version}", accent = if (art.version > 1) GuardAmber else TextSecondary, showDot = false)
+                    StatusPill(label = "Compresión ${art.compressionRatioPercent}%", accent = NeuralEmerald, showDot = false)
                     if (art.accessCount > 0) {
                         StatusPill(label = "${art.accessCount} usos", accent = AegisCyan, showDot = false)
-                    }
-                    if (art.tags.any { it == "borrador-sin-verificar" }) {
-                        StatusPill(label = "BORRADOR SIN VERIFICAR", accent = GuardAmber, showDot = false)
                     }
                 }
                 Text(
@@ -1316,7 +1259,7 @@ fun KnowledgeScreen(
                 if (relatedSynapses.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "Temas relacionados",
+                            text = "Sinapsis (Temas relacionados)",
                             style = MaterialTheme.typography.labelMedium,
                             color = AegisCyan,
                             fontWeight = FontWeight.Bold
@@ -1352,7 +1295,7 @@ fun KnowledgeScreen(
                     }
                 }
                 Text(
-                    text = "Ocupa ${CompressionUtil.formatBytes(art.compressedBytes.toLong())} en tu teléfono · Relevancia: ${(art.confidenceScore * 100).toInt()}%",
+                    text = "Tamaño original: ${art.originalBytes} B → Comprimido Deflater: ${art.compressedBytes} B · Relevancia: ${(art.confidenceScore * 100).toInt()}%",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
@@ -1372,7 +1315,7 @@ fun KnowledgeScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Ver temas relacionados y ajustar", color = AegisCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Ver grafo de sinapsis / Ajustar", color = AegisCyan)
                 }
                 Spacer(modifier = Modifier.height(18.dp))
             }
@@ -1416,7 +1359,6 @@ fun KnowledgeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -1431,7 +1373,7 @@ fun KnowledgeScreen(
                         color = TextPrimary,
                         modifier = Modifier.weight(1f)
                     )
-                    StatusPill(label = "SIN CONEXIÓN", accent = NeuralEmerald, showDot = false)
+                    StatusPill(label = "OFFLINE", accent = NeuralEmerald, showDot = false)
                 }
                 if (tool.description.isNotBlank()) {
                     Text(tool.description, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
@@ -1444,15 +1386,12 @@ fun KnowledgeScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .toggleable(
-                                    value = checked,
-                                    role = Role.Checkbox
-                                ) { inputValues[key] = it.toString() },
+                                .clickable { inputValues[key] = (!checked).toString() },
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Checkbox(
                                 checked = checked,
-                                onCheckedChange = null,
+                                onCheckedChange = { inputValues[key] = it.toString() },
                                 colors = CheckboxDefaults.colors(
                                     checkedColor = NeuralEmerald,
                                     uncheckedColor = TextSecondary,
@@ -1499,7 +1438,7 @@ fun KnowledgeScreen(
                 ) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Ejecutar sin conexión")
+                    Text("Ejecutar Offline")
                 }
 
                 lastResult?.let { card ->
@@ -1537,45 +1476,6 @@ fun KnowledgeScreen(
             onDismiss = { showMacrosSheet = false }
         )
     }
-
-    pendingDeleteMemory?.let { mem ->
-        ConfirmActionDialog(
-            title = "¿Borrar este recuerdo?",
-            message = "«${mem.factText.take(120)}» dejará de usarse en las respuestas. No se puede deshacer.",
-            confirmLabel = "Sí, borrar",
-            onConfirm = {
-                pendingDeleteMemory = null
-                onDeleteEpisodicMemory(mem.id)
-            },
-            onDismiss = { pendingDeleteMemory = null }
-        )
-    }
-
-    pendingDeleteTool?.let { tool ->
-        ConfirmActionDialog(
-            title = "¿Borrar la herramienta «${tool.name}»?",
-            message = "Se eliminará de tu Cerebro. No se puede deshacer.",
-            confirmLabel = "Sí, borrar",
-            onConfirm = {
-                pendingDeleteTool = null
-                onDeleteCustomTool(tool.id)
-            },
-            onDismiss = { pendingDeleteTool = null }
-        )
-    }
-
-    pendingDeleteArticle?.let { article ->
-        ConfirmActionDialog(
-            title = "¿Borrar la ficha «${article.title.take(60)}»?",
-            message = "Se eliminará de tu Cerebro. No se puede deshacer.",
-            confirmLabel = "Sí, borrar",
-            onConfirm = {
-                pendingDeleteArticle = null
-                onDeleteArticle(article.id)
-            },
-            onDismiss = { pendingDeleteArticle = null }
-        )
-    }
 }
 
 @Composable
@@ -1596,9 +1496,9 @@ private fun MetricTile(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(text = value, style = MaterialTheme.typography.titleLarge, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(text = sub, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1)
+            Text(text = value, style = MaterialTheme.typography.titleLarge, color = accent, maxLines = 1)
+            Text(text = sub, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1)
         }
     }
 }
@@ -1611,7 +1511,7 @@ private fun ArticleCard(
     onDelete: (() -> Unit)?
 ) {
     AegisCard(
-        modifier = Modifier.clickable(role = Role.Button, onClick = onClick),
+        modifier = Modifier.clickable(onClick = onClick),
         borderColor = if (!article.isSeed) AegisCyan.copy(alpha = 0.45f) else StructuralBorder
     ) {
         Column(
@@ -1634,7 +1534,7 @@ private fun ArticleCard(
                         showDot = false
                     )
                     StatusPill(
-                        label = sourceTypeLabel(article.sourceType),
+                        label = article.sourceType,
                         accent = when (article.sourceType) {
                             KnowledgeSourceType.SEED.name -> NeuralEmerald
                             KnowledgeSourceType.URL.name -> GuardAmber
@@ -1644,20 +1544,20 @@ private fun ArticleCard(
                         showDot = false
                     )
                     StatusPill(
-                        label = "Versión ${article.version}",
+                        label = "v${article.version}",
                         accent = if (article.version > 1) GuardAmber else TextSecondary,
                         showDot = false
                     )
                     if (article.accessCount > 0) {
                         StatusPill(
-                            label = "${article.accessCount} usos",
+                            label = "${article.accessCount}×",
                             accent = AegisCyan,
                             showDot = false
                         )
                     }
                     AnimatedVisibility(visible = article.relevanceScore > 0.0) {
                         StatusPill(
-                            label = "Relevancia ${String.format(Locale("es", "ES"), "%.1f", article.relevanceScore)}",
+                            label = "Score ${String.format("%.1f", article.relevanceScore)}",
                             accent = GuardAmber,
                             showDot = false
                         )
@@ -1705,7 +1605,7 @@ private fun ArticleCard(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "${CompressionUtil.formatBytes(article.compressedBytes.toLong())} (${article.compressionRatioPercent}% ahorro)",
+                        text = "${article.compressedBytes} B (${article.compressionRatioPercent}% ahorro)",
                         style = MaterialTheme.typography.labelSmall,
                         color = NeuralEmerald
                     )
@@ -1714,23 +1614,9 @@ private fun ArticleCard(
                     text = article.tags.take(2).joinToString(" · ") { "#$it" },
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                    maxLines = 1
                 )
             }
         }
     }
-}
-
-
-/** Nombre llano del origen de una ficha (nunca el enum crudo). */
-private fun sourceTypeLabel(raw: String): String = when (raw.uppercase()) {
-    KnowledgeSourceType.SEED.name -> "Precargada"
-    KnowledgeSourceType.GEMINI_ONLINE.name -> "Aprendida en línea"
-    KnowledgeSourceType.URL.name -> "Desde un enlace"
-    KnowledgeSourceType.USER_NOTE.name -> "Nota tuya"
-    KnowledgeSourceType.CONVERSATION.name -> "Del chat"
-    "OCR_LOCAL" -> "Texto de imagen"
-    else -> "Guardada por ti"
 }

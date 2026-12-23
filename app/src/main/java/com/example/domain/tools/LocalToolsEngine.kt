@@ -81,14 +81,6 @@ object LocalToolsEngine {
         "\\b(activa|activar|enciende|encender|habilita|habilitar|desactiva|desactivar|apaga|apagar|bloquea|bloquear)\\s+(?:la\\s+|el\\s+|los\\s+)?(camara|lectura\\s+de\\s+pantalla|pantalla|accesibilidad|control\\s+de\\s+apps|wake\\s+word|escucha\\s+en\\s+segundo\\s+plano|auto\\s*-?\\s*generar\\s+herramientas|generar\\s+herramientas|tool\\s*forge|toolforge)\\b"
     )
 
-    private val negatedPermRegex = Regex(
-        // Incluye infinitivos: «no quiero bloquear todo» ejecutaba el bloqueo.
-        "\\b(?:no|nunca|jamas|tampoco)\\s+(?:\\w+\\s+){0,3}?(?:bloquea|bloquees|bloquear|desactiva|desactives|desactivar|apaga|apagues|apagar|cierra|cierres|cerrar|activa|actives|activar|enciende|enciendas|encender|pon|pongas|poner|cambia|cambies|cambiar)\\b" +
-            "|\\bque\\s+(?:pasa|pasaria|ocurre)\\s+si\\b" +
-            "|\\bcomo\\s+(?:se\\s+)?(?:bloquea|bloquear|activa|activar|desactiva|desactivar|apaga|apagar)\\b" +
-            "|^(?:por\\s+que|que\\s+es|explica|explicame|quiero\\s+saber)\\b"
-    )
-
     private val translatePrefixRegex = Regex(
         "^(?:traduce(?:me)?|traducir|como\\s+se\\s+dice|en\\s+ingles|en\\s+espanol)\\s+(.+?)(?:\\s+en\\s+(?:ingles|espanol))?$"
     )
@@ -101,7 +93,7 @@ object LocalToolsEngine {
         "(-?\\d+(?:[.,]\\d+)?)\\s*([+\\-])\\s*(\\d+(?:[.,]\\d+)?)\\s*%"
     )
     private val unitConvertRegex = Regex(
-        "(?:convierte|convertir|cuanto\\s+(?:es|son)|pasa(?:r)?)?\\s*(-?\\d+(?:[.,]\\d+)?)\\s*°?\\s*(km|kilometros?|m|metros?|cm|centimetros?|mm|milimetros?|mi|millas?|ft|pies?|in|pulgadas?|kg|kilos?|kilogramos?|g|gramos?|mg|miligramos?|lb|libras?|oz|onzas?|c|celsius|f|fahrenheit|k|kelvin|usd|dolares?|eur|euros?|aed|dirhams?|mxn|pesos\\s+mexicanos|cop|ars|clp|pen)\\s+(?:a|en|to)\\s+°?\\s*(km|kilometros?|m|metros?|cm|centimetros?|mm|milimetros?|mi|millas?|ft|pies?|in|pulgadas?|kg|kilos?|kilogramos?|g|gramos?|mg|miligramos?|lb|libras?|oz|onzas?|c|celsius|f|fahrenheit|k|kelvin|usd|dolares?|eur|euros?|aed|dirhams?|mxn|pesos\\s+mexicanos|cop|ars|clp|pen)\\b"
+        "(?:convierte|convertir|cuanto\\s+(?:es|son)|pasa(?:r)?)?\\s*(-?\\d+(?:[.,]\\d+)?)\\s*°?\\s*(km|kilometros?|m|metros?|cm|centimetros?|mm|milimetros?|mi|millas?|ft|pies?|in|pulgadas?|kg|kilos?|kilogramos?|g|gramos?|mg|miligramos?|lb|libras?|oz|onzas?|c|celsius|f|fahrenheit|k|kelvin|usd|dolares?|eur|euros?|mxn|pesos\\s+mexicanos|cop|ars|clp|pen)\\s+(?:a|en|to)\\s+°?\\s*(km|kilometros?|m|metros?|cm|centimetros?|mm|milimetros?|mi|millas?|ft|pies?|in|pulgadas?|kg|kilos?|kilogramos?|g|gramos?|mg|miligramos?|lb|libras?|oz|onzas?|c|celsius|f|fahrenheit|k|kelvin|usd|dolares?|eur|euros?|mxn|pesos\\s+mexicanos|cop|ars|clp|pen)\\b"
     )
     private val rawMathLeadRegex = Regex(
         "^(?:calcula(?:r)?|cuanto\\s+es|cuanto\\s+da|resuelve|resultado\\s+de)?\\s*([\\d\\s+\\-*/×÷^().,]+)$"
@@ -144,13 +136,10 @@ object LocalToolsEngine {
         GlossaryEntry("estacion de tren", "train station", "Viaje")
     )
 
-    // Static offline reference rates relative to 1 USD (explicitly labeled as approximate
-    // offline reference, dic. 2026). AED is pegged to the USD at 3.6725 AED = 1 USD,
-    // so 1 AED = 0.2723 USD approx.
+    // Static offline reference rates relative to 1 USD (explicitly labeled as approximate offline reference)
     private val currencyToUsd = mapOf(
         "usd" to 1.0,
         "eur" to 1.08,
-        "aed" to 0.2723,
         "mxn" to 0.058,
         "cop" to 0.00025,
         "ars" to 0.0010,
@@ -190,15 +179,13 @@ object LocalToolsEngine {
         }
 
         // 2) Permission management from chat
-        // Negaciones y preguntas hipotéticas no ejecutan cambios de permisos.
-        val permGuarded = negatedPermRegex.containsMatchIn(normalized)
-        if (!permGuarded && lockAllRegex.containsMatchIn(normalized)) {
+        if (lockAllRegex.containsMatchIn(normalized)) {
             return LocalToolRequest(LocalToolKind.PERMISSIONS_LOCK_ALL)
         }
         if (permissionsShowRegex.containsMatchIn(normalized)) {
             return LocalToolRequest(LocalToolKind.PERMISSIONS_SHOW)
         }
-        if (!permGuarded) connectorPermSetRegex.find(normalized)?.let { m ->
+        connectorPermSetRegex.find(normalized)?.let { m ->
             val conn = when {
                 m.groupValues[1].contains("whatsapp") -> ConnectorType.WHATSAPP
                 m.groupValues[1].contains("gmail") -> ConnectorType.GMAIL
@@ -217,7 +204,7 @@ object LocalToolsEngine {
                 permissionMode = mode
             )
         }
-        if (!permGuarded) hardwarePermSetRegex.find(normalized)?.let { m ->
+        hardwarePermSetRegex.find(normalized)?.let { m ->
             val verb = m.groupValues[1]
             val enable = verb.startsWith("activa") || verb.startsWith("enc") || verb.startsWith("habilit")
             val hwKind = when {
@@ -283,7 +270,6 @@ object LocalToolsEngine {
             val pct = m.groupValues[1].toDoubleOrNull() ?: return null
             val base = m.groupValues[2].toDoubleOrNull() ?: return null
             val res = (pct / 100.0) * base
-            if (!res.isFinite() || !(base + res).isFinite() || !(base - res).isFinite()) return null
             return LocalUtilityCardSummary(
                 toolKind = "CALCULATOR",
                 title = "Calculadora Offline · Porcentaje",
@@ -303,7 +289,6 @@ object LocalToolsEngine {
             val pct = m.groupValues[3].toDoubleOrNull() ?: return null
             val delta = base * (pct / 100.0)
             val res = if (op == "+") base + delta else base - delta
-            if (!res.isFinite() || !delta.isFinite()) return null
             return LocalUtilityCardSummary(
                 toolKind = "CALCULATOR",
                 title = "Calculadora Offline · Variación %",
@@ -313,7 +298,6 @@ object LocalToolsEngine {
         }
 
         // Case C: Arithmetic expression
-        if (clean.length > 300) return null
         val expr = clean
             .replace("×", "*")
             .replace("÷", "/")
@@ -333,8 +317,7 @@ object LocalToolsEngine {
 
     fun convertUnit(rawExpr: String): LocalUtilityCardSummary? {
         val m = unitConvertRegex.find(rawExpr.lowercase()) ?: return null
-        val amount = m.groupValues[1].replace(',', '.').toDoubleOrNull()
-            ?.takeIf { it.isFinite() && abs(it) <= 1e15 } ?: return null
+        val amount = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
         val from = canonicalUnit(m.groupValues[2])
         val to = canonicalUnit(m.groupValues[3])
         if (from == to) {
@@ -348,12 +331,6 @@ object LocalToolsEngine {
 
         // Temperature
         if (from in setOf("c", "f", "k") && to in setOf("c", "f", "k")) {
-            val belowAbsoluteZero = when (from) {
-                "c" -> amount < -273.15
-                "f" -> amount < -459.67
-                else -> amount < 0.0
-            }
-            if (belowAbsoluteZero) return null
             val celsius = when (from) {
                 "c" -> amount
                 "f" -> (amount - 32.0) * 5.0 / 9.0
@@ -411,11 +388,7 @@ object LocalToolsEngine {
                 title = "Conversor Offline · Moneda Base",
                 primaryValue = "${formatNumber(result)} ${to.uppercase()}",
                 subtitle = "${formatNumber(amount)} ${from.uppercase()} → ${to.uppercase()}",
-                disclaimer = if (from == "aed" || to == "aed") {
-                    "Tasa de referencia aproximada (dic. 2026): el dírham (AED) está fijo al dólar, ≈3,6725 AED por USD. No es tipo de cambio en tiempo real."
-                } else {
-                    "Tasa de referencia offline aproximada (dic. 2026); activa Online para tipo de cambio en tiempo real."
-                }
+                disclaimer = "Referencia offline aproximada; activa Online para tipo de cambio en tiempo real."
             )
         }
 
@@ -423,7 +396,6 @@ object LocalToolsEngine {
     }
 
     fun lookupGlossary(query: String): LocalUtilityCardSummary {
-        val query = query.take(120)
         val norm = FuzzyIntentRouter.normalizeAndCorrect(query)
         if (norm.isBlank()) {
             val highlights = glossaryEntries.take(8).map { "${it.es.replaceFirstChar { c -> c.uppercase() }} → ${it.en}" }
@@ -490,7 +462,6 @@ object LocalToolsEngine {
         raw.startsWith("kelvin") || raw == "k" -> "k"
         raw.startsWith("dolar") || raw == "usd" -> "usd"
         raw.startsWith("euro") || raw == "eur" -> "eur"
-        raw.startsWith("dirham") || raw == "aed" -> "aed"
         raw.startsWith("pesos mexicanos") || raw == "mxn" -> "mxn"
         else -> raw
     }
@@ -499,13 +470,11 @@ object LocalToolsEngine {
         "c" -> "°C"
         "f" -> "°F"
         "k" -> "K"
-        "usd", "eur", "aed", "mxn", "cop", "ars", "clp", "pen" -> u.uppercase()
+        "usd", "eur", "mxn", "cop", "ars", "clp", "pen" -> u.uppercase()
         else -> u
     }
 
     private fun formatNumber(value: Double): String {
-        if (!value.isFinite()) return "—"
-        if (abs(value) >= 1e15) return String.format(Locale.US, "%.6g", value)
         val rounded = kotlin.math.round(value * 10000.0) / 10000.0
         return if (abs(rounded - rounded.toLong()) < 1e-9) {
             rounded.toLong().toString()
@@ -520,7 +489,6 @@ object LocalToolsEngine {
     private class ArithmeticParser(private val input: String) {
         private var pos = -1
         private var ch = 0
-        private var depth = 0
 
         private fun nextChar() {
             ch = if (++pos < input.length) input[pos].code else -1
@@ -570,15 +538,6 @@ object LocalToolsEngine {
         }
 
         private fun parseFactor(): Double {
-            if (++depth > 64) throw IllegalArgumentException("Expresión demasiado anidada")
-            try {
-                return parseFactorInner()
-            } finally {
-                depth--
-            }
-        }
-
-        private fun parseFactorInner(): Double {
             if (eat('+'.code)) return parseFactor()
             if (eat('-'.code)) return -parseFactor()
 

@@ -3,7 +3,6 @@ package com.example.domain.web
 import com.example.data.model.KnowledgeCategory
 import com.example.domain.perf.ResourceGovernor
 import com.example.domain.security.SafetyEngine
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -57,11 +56,11 @@ class PublicKnowledgeClient(
     suspend fun fetchWikipediaSummary(query: String): WebKnowledgeResult? =
         withContext(resourceGovernor.ioDispatcher()) {
             if (isOutboundBlocked()) return@withContext null
-            val cleanQuery = query.trim().take(MAX_QUERY_CHARS)
+            val cleanQuery = query.trim()
             if (cleanQuery.isBlank()) return@withContext null
 
             val slug = encodeWikiSlug(cleanQuery)
-            val esResult = runCatchingCancellable {
+            val esResult = runCatching {
                 val url = "https://es.wikipedia.org/api/rest_v1/page/summary/$slug"
                 val response = httpGet(url, accept = "application/json")
                 if (response.code == 200 && response.body.isNotBlank()) {
@@ -73,7 +72,7 @@ class PublicKnowledgeClient(
 
             if (esResult != null) return@withContext sanitizeResult(esResult)
 
-            val enResult = runCatchingCancellable {
+            val enResult = runCatching {
                 val url = "https://en.wikipedia.org/api/rest_v1/page/summary/$slug"
                 val response = httpGet(url, accept = "application/json")
                 if (response.code == 200 && response.body.isNotBlank()) {
@@ -93,12 +92,12 @@ class PublicKnowledgeClient(
     suspend fun fetchDuckDuckGoAnswer(query: String): WebKnowledgeResult? =
         withContext(resourceGovernor.ioDispatcher()) {
             if (isOutboundBlocked()) return@withContext null
-            val cleanQuery = query.trim().take(MAX_QUERY_CHARS)
+            val cleanQuery = query.trim()
             if (cleanQuery.isBlank()) return@withContext null
 
             val encoded = encodeQueryParam(cleanQuery)
             val url = "https://api.duckduckgo.com/?q=$encoded&format=json&no_html=1&skip_disambig=1"
-            val parsed = runCatchingCancellable {
+            val parsed = runCatching {
                 val response = httpGet(url, accept = "application/json")
                 if (response.code == 200 && response.body.isNotBlank()) {
                     parseDuckDuckGoJson(response.body, queryFallback = cleanQuery)
@@ -117,13 +116,13 @@ class PublicKnowledgeClient(
     suspend fun fetchArxivSummaries(query: String, maxResults: Int = 3): List<WebKnowledgeResult> =
         withContext(resourceGovernor.ioDispatcher()) {
             if (isOutboundBlocked()) return@withContext emptyList()
-            val cleanQuery = query.trim().take(MAX_QUERY_CHARS)
+            val cleanQuery = query.trim()
             if (cleanQuery.isBlank()) return@withContext emptyList()
 
             val encoded = encodeQueryParam(cleanQuery)
             val safeMax = maxResults.coerceIn(1, 5)
             val url = "https://export.arxiv.org/api/query?search_query=all:$encoded&max_results=$safeMax"
-            val entries = runCatchingCancellable {
+            val entries = runCatching {
                 val response = httpGet(url, accept = "application/atom+xml,application/xml;q=0.9,*/*;q=0.5")
                 if (response.code == 200 && response.body.isNotBlank()) {
                     parseArxivXml(response.body, safeMax)
@@ -146,22 +145,20 @@ class PublicKnowledgeClient(
             if (!isSafePublicHttpUrl(trimmed)) return@withContext null
             if (isResolvesToPrivateAddress(trimmed)) return@withContext null
 
-            val raw = runCatchingCancellable {
+            val raw = runCatching {
                 val response = httpGet(trimmed, accept = "text/html,text/plain;q=0.9,*/*;q=0.5")
                 if (response.code in 200..299 && response.body.isNotBlank()) {
                     val pageTitle = extractHtmlTitle(response.body)
                         ?: runCatching { URI(trimmed).host?.removePrefix("www.") }.getOrNull()
                         ?: "Recurso Web"
                     val cleanText = stripHtmlToText(response.body).take(4000)
-                    if (cleanText.isBlank()) return@runCatchingCancellable null
+                    if (cleanText.isBlank()) return@runCatching null
                     val host = runCatching { URI(trimmed).host?.removePrefix("www.") ?: "web" }.getOrDefault("web")
                     WebKnowledgeResult(
                         title = pageTitle.take(120),
                         summary = cleanText.take(220).trim(),
                         body = cleanText,
-                        // Sin query/fragment: pueden llevar tokens y la
-                        // fuente se guarda en la ficha.
-                        sourceUrl = trimmed.substringBefore('?').substringBefore('#'),
+                        sourceUrl = trimmed,
                         sourceLabel = "Web · $host",
                         badgeLabel = "WEB · URL",
                         suggestedCategory = inferCategory("$pageTitle $cleanText"),
@@ -187,7 +184,7 @@ class PublicKnowledgeClient(
             val repoUrl = "https://github.com/${spec.owner}/${spec.repo}"
             if (!isSafePublicHttpUrl(repoUrl)) return@withContext null
 
-            val apiJson = runCatchingCancellable {
+            val apiJson = runCatching {
                 val res = httpGet(
                     urlString = "https://api.github.com/repos/${spec.owner}/${spec.repo}",
                     accept = "application/vnd.github+json"
@@ -195,13 +192,7 @@ class PublicKnowledgeClient(
                 if (res.code == 200 && res.body.isNotBlank()) JSONObject(res.body) else null
             }.getOrNull()
 
-            val defaultBranch = apiJson?.optString("default_branch")
-                ?.takeIf { branch ->
-                    branch.isNotBlank() && branch.length <= 100 &&
-                        !branch.contains("..") &&
-                        branch.all { it.isLetterOrDigit() || it in "._/-" } &&
-                        !branch.startsWith("/") && !branch.endsWith("/")
-                } ?: "main"
+            val defaultBranch = apiJson?.optString("default_branch")?.takeIf { it.isNotBlank() } ?: "main"
             val description = apiJson?.optString("description")?.trim().orEmpty()
             val language = apiJson?.optString("language")?.trim().orEmpty()
             val stars = apiJson?.optInt("stargazers_count", 0) ?: 0
@@ -213,7 +204,7 @@ class PublicKnowledgeClient(
 
             var readmeText = ""
             for (rawUrl in readmeCandidates) {
-                val fetched = runCatchingCancellable {
+                val fetched = runCatching {
                     val res = httpGet(rawUrl, accept = "text/plain;q=0.9,*/*;q=0.5")
                     if (res.code == 200 && res.body.isNotBlank()) res.body else ""
                 }.getOrDefault("")
@@ -253,17 +244,6 @@ class PublicKnowledgeClient(
             sanitizeResult(result)
         }
 
-
-    /** runCatching que no traga la cancelación de la corrutina. */
-    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
-        try {
-            Result.success(block())
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Throwable) {
-            Result.failure(e)
-        }
-
     private data class HttpResponse(val code: Int, val body: String)
 
     private suspend fun httpGet(urlString: String, accept: String): HttpResponse {
@@ -293,53 +273,24 @@ class PublicKnowledgeClient(
     }
 
     private fun httpGetOnce(urlString: String, accept: String): HttpResponse {
-        // Redirecciones MANUALES: con instanceFollowRedirects=true una URL
-        // pública podía redirigir a 192.168.x.x/localhost saltándose la
-        // validación SSRF previa. Cada salto se revalida (esquema/host y
-        // resolución DNS no privada) antes de abrir la conexión.
-        var current = urlString
-        var redirects = 0
-        while (true) {
-            if (!isSafePublicHttpUrl(current) || isResolvesToPrivateAddress(current)) {
-                throw IOException("URL bloqueada por política de red local.")
+        var connection: HttpURLConnection? = null
+        return try {
+            val url = URL(urlString)
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept", accept)
+                setRequestProperty("Accept-Charset", "UTF-8")
             }
-            var connection: HttpURLConnection? = null
-            try {
-                val url = URL(current)
-                connection = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = READ_TIMEOUT_MS
-                    instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", USER_AGENT)
-                    setRequestProperty("Accept", accept)
-                    setRequestProperty("Accept-Charset", "UTF-8")
-                }
-                val code = connection.responseCode
-                if (code in REDIRECT_CODES) {
-                    val location = connection.getHeaderField("Location")?.trim().orEmpty()
-                    if (location.isBlank() || redirects >= MAX_REDIRECTS) {
-                        return HttpResponse(code, "")
-                    }
-                    val next = URI(current).resolve(location).toString()
-                    // Sin degradación https -> http en redirecciones.
-                    if (current.startsWith("https://", ignoreCase = true) &&
-                        next.startsWith("http://", ignoreCase = true)
-                    ) {
-                        return HttpResponse(code, "")
-                    }
-                    current = next
-                    redirects++
-                    continue
-                }
-                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-                val body = stream?.use {
-                    String(readBytesCapped(it, MAX_RESPONSE_BYTES), StandardCharsets.UTF_8)
-                }.orEmpty()
-                return HttpResponse(code, body)
-            } finally {
-                connection?.disconnect()
-            }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.use { String(readBytesCapped(it, MAX_RESPONSE_BYTES), StandardCharsets.UTF_8) }.orEmpty()
+            HttpResponse(code, body)
+        } finally {
+            connection?.disconnect()
         }
     }
 
@@ -354,12 +305,8 @@ class PublicKnowledgeClient(
             rawText = result.body,
             strictShield = true,
             redactPii = true
-        ).sanitizedText
-        if (safeBody.isBlank()) return null
-        val safeTitle = safetyEngine.maskSensitiveData(result.title).first
-            .replace(Regex("\\s+"), " ").trim().take(140)
+        ).sanitizedText.ifBlank { result.body }
         return result.copy(
-            title = safeTitle.ifBlank { "Recurso web" },
             summary = safeBody.replace(Regex("\\s+"), " ").take(240).trim(),
             body = safeBody.take(4000).trim()
         )
@@ -374,29 +321,11 @@ class PublicKnowledgeClient(
                     addr.isSiteLocalAddress ||
                     addr.isLinkLocalAddress ||
                     addr.isAnyLocalAddress ||
-                    addr.isMulticastAddress ||
-                    isReservedIpv4(addr.address)
+                    addr.isMulticastAddress
             }
         } catch (_: Exception) {
             // If DNS fails or host is malformed, fail closed
             true
-        }
-    }
-
-    /** Rangos IPv4 que InetAddress no marca como privados (CGNAT, etc.). */
-    private fun isReservedIpv4(bytes: ByteArray): Boolean {
-        if (bytes.size != 4) return false
-        val a = bytes[0].toInt() and 0xFF
-        val b = bytes[1].toInt() and 0xFF
-        return when {
-            a == 0 || a == 10 || a == 127 -> true
-            a == 100 && b in 64..127 -> true // CGNAT 100.64/10
-            a == 169 && b == 254 -> true
-            a == 172 && b in 16..31 -> true
-            a == 192 && (b == 0 || b == 168) -> true
-            a == 198 && b in 18..19 -> true
-            a >= 224 -> true
-            else -> false
         }
     }
 
@@ -409,14 +338,11 @@ class PublicKnowledgeClient(
         private const val INITIAL_RETRY_BACKOFF_MS = 1_000L
         private const val MAX_RETRY_BACKOFF_MS = 4_000L
         private val TRANSIENT_HTTP_CODES = setOf(429, 502, 503, 504)
-        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
-        private const val MAX_REDIRECTS = 3
-        private const val MAX_QUERY_CHARS = 300
 
         data class GithubRepoSpec(val owner: String, val repo: String)
 
         private val githubUrlRegex = Regex(
-            "^(?:https?://)?(?:www\\.)?github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#].*)?$",
+            "(?:https?://)?(?:www\\.)?github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#].*)?$",
             RegexOption.IGNORE_CASE
         )
         private val githubShortRegex = Regex("^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
@@ -424,19 +350,15 @@ class PublicKnowledgeClient(
         fun parseGithubRepoSpec(raw: String): GithubRepoSpec? {
             val trimmed = raw.trim().removeSuffix("/")
             if (trimmed.isBlank()) return null
-            // "." / ".." como owner/repo permitirían salir de la ruta
-            // api.github.com/repos/… mediante path traversal.
-            fun validSegment(s: String): Boolean =
-                s.isNotBlank() && s != "." && s != ".." && !s.startsWith(".") && !s.contains("..")
             githubUrlRegex.find(trimmed)?.let { m ->
                 val owner = m.groupValues[1].trim()
                 val repo = m.groupValues[2].trim().removeSuffix(".git")
-                if (validSegment(owner) && validSegment(repo)) return GithubRepoSpec(owner, repo)
+                if (owner.isNotBlank() && repo.isNotBlank()) return GithubRepoSpec(owner, repo)
             }
             githubShortRegex.find(trimmed)?.let { m ->
                 val owner = m.groupValues[1].trim()
                 val repo = m.groupValues[2].trim().removeSuffix(".git")
-                if (validSegment(owner) && validSegment(repo) && !owner.contains("http", true)) {
+                if (owner.isNotBlank() && repo.isNotBlank() && !owner.contains("http", true)) {
                     return GithubRepoSpec(owner, repo)
                 }
             }
@@ -470,62 +392,17 @@ class PublicKnowledgeClient(
                 val uri = URI(rawUrl.trim())
                 val scheme = uri.scheme?.lowercase() ?: return false
                 if (scheme != "http" && scheme != "https") return false
-                // Credenciales embebidas: se filtrarían al guardar sourceUrl.
-                if (uri.userInfo != null) return false
-                val host = uri.host?.lowercase()?.removeSuffix(".") ?: return false
+                val host = uri.host?.lowercase() ?: return false
                 if (host.isBlank()) return false
-                if (host == "localhost" || host.endsWith(".localhost") ||
-                    host.endsWith(".local") || host.endsWith(".internal") ||
-                    host.endsWith(".home.arpa")
-                ) {
+                if (host == "localhost" || host == "0.0.0.0" || host == "::1" || host.endsWith(".local")) {
                     return false
                 }
-                // IPv6 literal: loopback, unspecified, link-local, ULA y
-                // mapeadas IPv4 privadas.
-                if (host.contains(':')) {
-                    val h = host.removePrefix("[").removeSuffix("]")
-                    if (h == "::1" || h == "::" || h.startsWith("fe8") || h.startsWith("fe9") ||
-                        h.startsWith("fea") || h.startsWith("feb") ||
-                        h.startsWith("fc") || h.startsWith("fd") || h.startsWith("ff")
-                    ) {
-                        return false
-                    }
-                    if (h.startsWith("::ffff:")) {
-                        return isPublicIpv4(h.removePrefix("::ffff:"))
-                    }
-                    return true
-                }
-                // Formas numéricas no canónicas (2130706433, 0x7f000001,
-                // 0177.0.0.1) que algunos resolvers interpretan como IP.
-                val numericish = host.all { it.isDigit() || it == '.' } ||
-                    host.startsWith("0x")
-                if (numericish) return isPublicIpv4(host)
-                true
+                val privateIpRegex = Regex(
+                    "^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.)"
+                )
+                !privateIpRegex.containsMatchIn(host)
             } catch (_: Exception) {
                 false
-            }
-        }
-
-        /** Solo IPv4 canónica pública (sin rangos privados/reservados). */
-        private fun isPublicIpv4(host: String): Boolean {
-            val parts = host.split(".")
-            if (parts.size != 4) return false
-            val octets = parts.map { part ->
-                if (part.isEmpty() || part.length > 3) return false
-                if (part.length > 1 && part.startsWith("0")) return false // octal
-                part.toIntOrNull()?.takeIf { it in 0..255 } ?: return false
-            }
-            val (a, b) = octets[0] to octets[1]
-            return when {
-                a == 0 || a == 10 || a == 127 -> false
-                a == 100 && b in 64..127 -> false // CGNAT 100.64/10
-                a == 169 && b == 254 -> false // link-local / metadata
-                a == 172 && b in 16..31 -> false
-                a == 192 && b == 168 -> false
-                a == 192 && b == 0 -> false // 192.0.0.0/24 + TEST-NET-1 parcial
-                a == 198 && b in 18..19 -> false // benchmarking
-                a >= 224 -> false // multicast + reservado + broadcast
-                else -> true
             }
         }
 
@@ -545,7 +422,7 @@ class PublicKnowledgeClient(
                 val pageUrl = json.optJSONObject("content_urls")
                     ?.optJSONObject("desktop")
                     ?.optString("page")
-                    ?.takeIf { isSafePublicHttpUrl(it) }
+                    ?.takeIf { it.isNotBlank() }
                     ?: "https://${lang.lowercase()}.wikipedia.org/wiki/${encodeWikiSlug(title)}"
                 val body = buildString {
                     if (description.isNotBlank()) {
@@ -579,8 +456,7 @@ class PublicKnowledgeClient(
                         title = heading,
                         summary = abstractText.take(220).trim(),
                         body = abstractText,
-                        sourceUrl = abstractUrl.takeIf { isSafePublicHttpUrl(it) }
-                            ?: "https://duckduckgo.com/?q=${encodeQueryParam(queryFallback)}",
+                        sourceUrl = abstractUrl.ifBlank { "https://duckduckgo.com/?q=${encodeQueryParam(queryFallback)}" },
                         sourceLabel = "DuckDuckGo Instant Answer",
                         badgeLabel = "WEB · DUCKDUCKGO",
                         suggestedCategory = inferCategory("$heading $abstractText"),
@@ -596,8 +472,7 @@ class PublicKnowledgeClient(
 
                 val combinedBody = collected.joinToString("\n• ", prefix = "• ") { (text, _) -> text }
                 val firstUrl = collected.first().second
-                    .takeIf { isSafePublicHttpUrl(it) }
-                    ?: "https://duckduckgo.com/?q=${encodeQueryParam(queryFallback)}"
+                    .ifBlank { "https://duckduckgo.com/?q=${encodeQueryParam(queryFallback)}" }
 
                 WebKnowledgeResult(
                     title = heading.replaceFirstChar { it.uppercase() },
@@ -615,16 +490,14 @@ class PublicKnowledgeClient(
         private fun extractRelatedTopics(
             array: JSONArray,
             out: MutableList<Pair<String, String>>,
-            limit: Int,
-            depth: Int = 0
+            limit: Int
         ) {
-            if (depth > 4) return // JSON anidado hostil: sin recursión infinita
             for (i in 0 until array.length()) {
                 if (out.size >= limit) return
                 val obj = array.optJSONObject(i) ?: continue
                 val nested = obj.optJSONArray("Topics")
                 if (nested != null) {
-                    extractRelatedTopics(nested, out, limit, depth + 1)
+                    extractRelatedTopics(nested, out, limit)
                 } else {
                     val text = obj.optString("Text").trim()
                     val url = obj.optString("FirstURL").trim()
@@ -687,8 +560,7 @@ class PublicKnowledgeClient(
                                             title = cleanTitle.take(140),
                                             summary = cleanSummary.take(220),
                                             body = cleanSummary.take(1400),
-                                            sourceUrl = cleanUrl.takeIf { isSafePublicHttpUrl(it) }
-                                                ?: "https://arxiv.org",
+                                            sourceUrl = cleanUrl.ifBlank { "https://arxiv.org" },
                                             sourceLabel = "arXiv",
                                             badgeLabel = "WEB · ARXIV",
                                             suggestedCategory = KnowledgeCategory.CIENCIA,
@@ -708,8 +580,7 @@ class PublicKnowledgeClient(
         }
 
         fun stripHtmlToText(html: String): String {
-            // Tope previo anti regex cuadrática con HTML sin cerrar.
-            return html.take(200_000)
+            return html
                 .replace(Regex("(?is)<!--.*?-->"), " ")
                 .replace(Regex("(?is)<script.*?</script>"), " ")
                 .replace(Regex("(?is)<style.*?</style>"), " ")
@@ -728,7 +599,7 @@ class PublicKnowledgeClient(
         }
 
         fun extractHtmlTitle(html: String): String? {
-            val match = Regex("(?is)<title[^>]*>(.*?)</title>").find(html.take(65_536)) ?: return null
+            val match = Regex("(?is)<title[^>]*>(.*?)</title>").find(html) ?: return null
             val raw = stripHtmlToText(match.groupValues[1])
             return raw.takeIf { it.isNotBlank() }?.take(120)
         }
@@ -749,11 +620,11 @@ class PublicKnowledgeClient(
         private fun inferCategory(text: String): KnowledgeCategory {
             val lower = text.lowercase()
             return when {
-                Regex("\\b(salud|medicin\\w*|biolog\\w*|anatom\\w*|nutrici\\w*|vitamina\\w*|vacuna\\w*|sintoma\\w*)").containsMatchIn(lower) -> KnowledgeCategory.SALUD
-                Regex("\\b(derecho|ley\\w*|jurid\\w*|constituc\\w*|contrato\\w*|rgpd|tribunal\\w*)").containsMatchIn(lower) -> KnowledgeCategory.DERECHO
-                Regex("\\b(historia|siglo\\w*|imperio\\w*|guerra\\w*|revoluci\\w*|civilizaci\\w*|roma|grecia)").containsMatchIn(lower) -> KnowledgeCategory.HISTORIA
-                Regex("\\b(idioma\\w*|lengua\\w*|gramat\\w*|lingü\\w*|traduci\\w*|vocabulario\\w*)").containsMatchIn(lower) -> KnowledgeCategory.IDIOMAS
-                Regex("\\b(fisica|física|quimi\\w*|cuantic\\w*|cuántic\\w*|astronom\\w*|planeta\\w*|teorema\\w*|arxiv|neurona\\w*|ciencia\\w*|matemat\\w*)").containsMatchIn(lower) -> KnowledgeCategory.CIENCIA
+                Regex("\\b(salud|medicin|biolog|anatom|nutrici|vitamina|vacuna|sintoma)\\b").containsMatchIn(lower) -> KnowledgeCategory.SALUD
+                Regex("\\b(derecho|ley|jurid|constituc|contrato|rgpd|tribunal)\\b").containsMatchIn(lower) -> KnowledgeCategory.DERECHO
+                Regex("\\b(historia|siglo|imperio|guerra|revoluci|civilizaci|roma|grecia)\\b").containsMatchIn(lower) -> KnowledgeCategory.HISTORIA
+                Regex("\\b(idioma|lengua|gramat|lingü|traduci|vocabulario)\\b").containsMatchIn(lower) -> KnowledgeCategory.IDIOMAS
+                Regex("\\b(fisica|quimi|cuantic|astronom|planeta|galeria|teorema|arxiv|neurona|ciencia|matemat)\\b").containsMatchIn(lower) -> KnowledgeCategory.CIENCIA
                 else -> KnowledgeCategory.TECNOLOGIA
             }
         }

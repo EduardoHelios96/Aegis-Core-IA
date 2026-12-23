@@ -30,14 +30,12 @@ import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -49,10 +47,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -64,7 +58,6 @@ import com.example.data.model.PlanStepStatus
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.GuardAmber
 import com.example.ui.theme.NeuralEmerald
-import com.example.ui.theme.OnThreatCrimson
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.StructuralBorder
 import com.example.ui.theme.TextPrimary
@@ -120,8 +113,7 @@ fun StatusPill(
                 style = MaterialTheme.typography.labelSmall,
                 color = accent,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                maxLines = 1
             )
         }
     }
@@ -179,10 +171,7 @@ fun ExecutionPlanCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(role = Role.Button) { expanded = !expanded }
-                    .semantics {
-                        stateDescription = if (expanded) "Pasos visibles" else "Pasos ocultos"
-                    }
+                    .clickable { expanded = !expanded }
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -206,7 +195,7 @@ fun ExecutionPlanCard(
                 }
                 Icon(
                     imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = null,
+                    contentDescription = if (expanded) "Ocultar pasos" else "Ver pasos",
                     tint = TextSecondary,
                     modifier = Modifier.size(16.dp)
                 )
@@ -235,13 +224,7 @@ fun ExecutionPlanCard(
                         ) {
                             Icon(
                                 imageVector = icon,
-                                contentDescription = when (step.status) {
-                                    PlanStepStatus.COMPLETED -> "Paso completado"
-                                    PlanStepStatus.RUNNING -> "Paso en curso"
-                                    PlanStepStatus.PENDING -> "Paso pendiente"
-                                    PlanStepStatus.BLOCKED -> "Paso bloqueado"
-                                    PlanStepStatus.AWAITING_APPROVAL -> "Paso esperando tu confirmación"
-                                },
+                                contentDescription = step.status.name,
                                 tint = color,
                                 modifier = Modifier
                                     .padding(top = 2.dp)
@@ -311,10 +294,10 @@ fun HitlApprovalCard(
                 )
                 Text(
                     text = if (action.resolved) {
-                        if (action.approved) "APROBADO · ${action.connector.displayName.uppercase()}"
-                        else "CANCELADO · ${action.connector.displayName.uppercase()}"
+                        if (action.approved) "HITL APROBADO · ${action.connector.displayName.uppercase()}"
+                        else "HITL CANCELADO · ${action.connector.displayName.uppercase()}"
                     } else {
-                        "NECESITO TU CONFIRMACIÓN"
+                        "CONFIRMACIÓN REQUERIDA (HITL)"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = if (action.resolved) {
@@ -332,13 +315,13 @@ fun HitlApprovalCard(
                 fontWeight = FontWeight.Medium
             )
             Text(
-                text = "Texto exacto: «${action.sanitizedPayload.take(180)}»",
+                text = "Contenido sanitizado: «${action.sanitizedPayload.take(180)}»",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
             if (action.piiRedactedCount > 0) {
                 StatusPill(
-                    label = "${action.piiRedactedCount} dato(s) personal(es) oculto(s)",
+                    label = "${action.piiRedactedCount} PII enmascarado(s)",
                     accent = NeuralEmerald
                 )
             }
@@ -381,47 +364,10 @@ fun HitlApprovalCard(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Sí, enviar")
+                        Text("Aprobar")
                     }
                 }
             }
         }
     }
-}
-
-/**
- * Confirmación clara y reutilizable antes de acciones sensibles
- * (borrar, archivar, deshacer). Cancelar es siempre la salida segura:
- * tocar fuera o pulsar atrás también cancela.
- */
-@Composable
-fun ConfirmActionDialog(
-    title: String,
-    message: String,
-    confirmLabel: String,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = ObsidianSurface,
-        title = { Text(title, color = TextPrimary) },
-        text = { Text(message, color = TextSecondary) },
-        confirmButton = {
-            Button(
-                onClick = onConfirm,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ThreatCrimson,
-                    contentColor = OnThreatCrimson
-                )
-            ) {
-                Text(confirmLabel, fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancelar", color = TextSecondary)
-            }
-        }
-    )
 }

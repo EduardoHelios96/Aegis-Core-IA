@@ -22,10 +22,7 @@ data class CryptoChainVerification(
 class CryptoAuditChain(
     private val cryptoAuditDao: CryptoAuditDao
 ) {
-    // Mutex compartido entre instancias: hay varias CryptoAuditChain en el
-    // proceso (repositorio, pantalla de conectores) y un mutex por instancia
-    // permitía dos append concurrentes con la misma sequenceIndex (índice
-    // único en Room -> excepción y hueco en la cadena).
+    private val appendMutex = Mutex()
 
     suspend fun append(
         timestampMs: Long,
@@ -35,41 +32,31 @@ class CryptoAuditChain(
         reason: String,
         detail: String,
         ruleDigest: String = DEFAULT_GOVERNANCE_DIGEST
-    ): CryptoAuditEntryEntity = APPEND_MUTEX.withLock {
+    ): CryptoAuditEntryEntity = appendMutex.withLock {
         val latest = cryptoAuditDao.getLatestOnce()
         val nextSeq = (latest?.sequenceIndex ?: 0L) + 1L
         val prevHash = latest?.entryHash ?: GENESIS_HASH
-        // Sin '|' ni controles: el hash canónico une campos con '|' y un
-        // campo con separadores podría imitar otra entrada distinta.
-        fun cleanField(value: String, max: Int): String =
-            value.replace('|', '/').filter { it.code >= 32 }.take(max)
-        val safeDetail = cleanField(detail, 280)
-        val safeService = cleanField(service, 80)
-        val safeReason = cleanField(reason, 160)
-        val safeOperation = cleanField(operation, 60)
-        val safeDecision = cleanField(decision, 60)
-        val safeDigest = cleanField(ruleDigest, 128)
-        val safeTimestamp = timestampMs.coerceAtLeast(0L)
+        val safeDetail = detail.take(280)
         val entryHash = computeEntryHash(
             sequenceIndex = nextSeq,
-            timestampMs = safeTimestamp,
-            service = safeService,
-            operation = safeOperation,
-            decision = safeDecision,
-            reason = safeReason,
+            timestampMs = timestampMs,
+            service = service,
+            operation = operation,
+            decision = decision,
+            reason = reason,
             detail = safeDetail,
-            ruleDigest = safeDigest,
+            ruleDigest = ruleDigest,
             prevHash = prevHash
         )
         val entity = CryptoAuditEntryEntity(
             sequenceIndex = nextSeq,
-            timestampMs = safeTimestamp,
-            service = safeService,
-            operation = safeOperation,
-            decision = safeDecision,
-            reason = safeReason,
+            timestampMs = timestampMs,
+            service = service,
+            operation = operation,
+            decision = decision,
+            reason = reason,
             detail = safeDetail,
-            ruleDigest = safeDigest,
+            ruleDigest = ruleDigest,
             prevHash = prevHash,
             entryHash = entryHash
         )
@@ -83,8 +70,6 @@ class CryptoAuditChain(
     }
 
     companion object {
-        private val APPEND_MUTEX = Mutex()
-
         val GENESIS_HASH: String = "0".repeat(64)
         val DEFAULT_GOVERNANCE_DIGEST: String = sha256Hex("AEGIS_CONSTITUTION_V1|HITL_REQUIRED|AIR_GAP_ENFORCED")
 

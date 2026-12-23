@@ -43,41 +43,14 @@ class KnowledgeHarvester(
         val ratioPercent: Int
     )
 
-    /**
-     * Con [asUnverifiedDraft] lo aprendido online entra como borrador:
-     * confianza baja, etiqueta de no verificado y JAMÁS fusionado sobre una
-     * ficha seed, revisada, de confianza alta o nota del usuario (esas no se
-     * sobrescriben; el borrador convive como ficha aparte).
-     */
     suspend fun upsertDeduplicated(
         synthesized: SynthesizedKnowledge,
         sourceLabel: String,
         sourceUrl: String,
         sourceType: KnowledgeSourceType = KnowledgeSourceType.GEMINI_ONLINE,
-        confidenceScore: Float = 0.88f,
-        asUnverifiedDraft: Boolean = false
+        confidenceScore: Float = 0.88f
     ): Result<UpsertResult> {
-        // Saneado central: ningún llamador puede guardar fichas vacías,
-        // gigantes, con confianza NaN (NULL en SQLite) o etiquetas con
-        // comas que rompan el CSV.
-        val cleanSynth = synthesized.copy(
-            title = synthesized.title.trim().take(200),
-            summary = synthesized.summary.trim().take(600),
-            body = synthesized.body.trim().take(30_000),
-            tags = synthesized.tags
-                .map { it.trim().lowercase().replace(",", " ").take(60) }
-                .filter { it.isNotBlank() }.distinct().take(12)
-        )
-        if (cleanSynth.title.isBlank() || cleanSynth.body.isBlank()) {
-            return Result.failure(
-                IllegalArgumentException("La ficha aprendida llegó vacía y no se guardó.")
-            )
-        }
-        val cleanConfidence = confidenceScore
-            .takeIf { it.isFinite() }?.coerceIn(0.1f, 1.0f) ?: 0.5f
-        val cleanSourceLabel = sourceLabel.trim().take(120).ifBlank { "Aprendido online" }
-        val cleanSourceUrl = sourceUrl.trim().take(2_048)
-        val preBundle = CompressionUtil.compress(cleanSynth.body)
+        val preBundle = CompressionUtil.compress(synthesized.body)
         val freeBytes = deviceFreeBytesProvider()
         if (freeBytes < MIN_OS_FREE_SAFETY_BYTES + preBundle.compressedBytes) {
             return Result.failure(
@@ -86,112 +59,25 @@ class KnowledgeHarvester(
         }
 
         val allExisting = knowledgeDao.getAllArticlesOnce()
-        if (asUnverifiedDraft) {
-            val duplicate = KnowledgeEvolutionEngine.findBestDuplicateCandidate(
-                title = cleanSynth.title,
-                keywords = cleanSynth.tags,
-                existing = allExisting
-            )
-            val protectedExisting = duplicate != null && (
-                duplicate.isSeed || duplicate.reviewed ||
-                    duplicate.confidenceScore >= 0.72f ||
-                    duplicate.sourceType == KnowledgeSourceType.USER_NOTE.name
-                )
-            if (protectedExisting) {
-                val draftTitle = "${cleanSynth.title.take(100)} (borrador sin verificar)"
-                val alreadyDraft = allExisting.firstOrNull {
-                    CompressionUtil.normalizeText(it.title) == CompressionUtil.normalizeText(draftTitle)
-                }
-                val bundle = CompressionUtil.compress(cleanSynth.body)
-                val now = System.currentTimeMillis()
-                val tags = (cleanSynth.tags + listOf("borrador-sin-verificar", "no-verificado"))
-                    .map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct().take(12)
-                val entity = KnowledgeArticleEntity(
-                    id = alreadyDraft?.id ?: 0L,
-                    title = draftTitle,
-                    category = cleanSynth.category.name,
-                    summary = cleanSynth.summary,
-                    compressedPayloadBase64 = bundle.base64Data,
-                    searchTokens = CompressionUtil.buildIndexString(
-                        draftTitle, cleanSynth.summary, cleanSynth.body, tags
-                    ),
-                    tagsCsv = tags.joinToString(","),
-                    sourceLabel = cleanSourceLabel,
-                    sourceUrl = cleanSourceUrl,
-                    originalBytes = bundle.originalBytes,
-                    compressedBytes = bundle.compressedBytes,
-                    compressionRatioPercent = bundle.ratioPercent,
-                    createdAtMs = alreadyDraft?.createdAtMs ?: now,
-                    isSeed = false,
-                    sourceType = sourceType.name,
-                    confidenceScore = cleanConfidence.coerceIn(0.1f, 0.55f),
-                    accessCount = alreadyDraft?.accessCount ?: 0,
-                    version = (alreadyDraft?.version ?: 0) + 1,
-                    updatedAtMs = now,
-                    reviewed = false
-                )
-                if (alreadyDraft != null && alreadyDraft.reviewed) {
-                    // Eduardo ya revisó ese borrador: no se sobrescribe.
-                    return Result.success(
-                        UpsertResult(
-                            title = draftTitle,
-                            merged = true,
-                            originalBytes = alreadyDraft.originalBytes,
-                            compressedBytes = alreadyDraft.compressedBytes,
-                            ratioPercent = alreadyDraft.compressionRatioPercent
-                        )
-                    )
-                }
-                if (alreadyDraft != null) knowledgeDao.update(entity) else knowledgeDao.insert(entity)
-                val result = UpsertResult(
-                    title = draftTitle,
-                    merged = alreadyDraft != null,
-                    originalBytes = bundle.originalBytes,
-                    compressedBytes = bundle.compressedBytes,
-                    ratioPercent = bundle.ratioPercent
-                )
-                try {
-                    onKnowledgeUpserted?.invoke(result)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Exception) {
-                    // El aviso posterior no invalida la ficha guardada.
-                }
-                return Result.success(result)
-            }
-        }
         val outcome = KnowledgeEvolutionEngine.evolve(
             incoming = KnowledgeEvolutionEngine.EvolutionCandidateInput(
-                title = cleanSynth.title,
-                category = cleanSynth.category,
-                summary = cleanSynth.summary,
-                body = cleanSynth.body,
-                keywords = cleanSynth.tags,
+                title = synthesized.title,
+                category = synthesized.category,
+                summary = synthesized.summary,
+                body = synthesized.body,
+                keywords = synthesized.tags,
                 sourceType = sourceType,
-                sourceLabel = cleanSourceLabel,
-                sourceUrl = cleanSourceUrl,
-                confidenceScore = cleanConfidence
+                sourceLabel = sourceLabel,
+                sourceUrl = sourceUrl,
+                confidenceScore = confidenceScore
             ),
             existingArticles = allExisting
         )
 
-        val entityToSave = if (asUnverifiedDraft) {
-            // Fusionar un borrador nunca sube la confianza ni marca revisado.
-            outcome.entity.copy(
-                confidenceScore = minOf(outcome.entity.confidenceScore, 0.55f),
-                reviewed = false,
-                tagsCsv = (outcome.entity.tagsCsv.split(",") +
-                    listOf("borrador-sin-verificar", "no-verificado"))
-                    .map { it.trim().lowercase() }.filter { it.isNotBlank() }
-                    .distinct().take(14).joinToString(",")
-            )
-        } else {
-            outcome.entity
-        }
         if (outcome.merged) {
-            knowledgeDao.update(entityToSave)
+            knowledgeDao.update(outcome.entity)
         } else {
-            knowledgeDao.insert(entityToSave)
+            knowledgeDao.insert(outcome.entity)
         }
         val upsertResult = UpsertResult(
             title = outcome.entity.title,
@@ -200,13 +86,7 @@ class KnowledgeHarvester(
             compressedBytes = outcome.compressedBytes,
             ratioPercent = outcome.ratioPercent
         )
-        try {
-            onKnowledgeUpserted?.invoke(upsertResult)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Exception) {
-            // El aviso posterior no invalida la ficha guardada.
-        }
+        runCatching { onKnowledgeUpserted?.invoke(upsertResult) }
         return Result.success(upsertResult)
     }
 
@@ -220,23 +100,10 @@ class KnowledgeHarvester(
         maxSubtopics: Int = 5,
         onProgress: suspend (HarvestProgressSummary) -> Unit
     ): HarvestProgressSummary {
-        val safeMaxSubtopics = maxSubtopics.coerceIn(1, 5)
-        if (topicOrUrl.length > 4_096) {
-            val errSummary = HarvestProgressSummary(
-                topic = topicOrUrl.take(120),
-                totalSteps = 1,
-                completedSteps = 1,
-                currentLabel = "Tema o enlace demasiado largo; acórtalo y vuelve a intentarlo.",
-                isFinished = true,
-                hasError = true
-            )
-            onProgress(errSummary)
-            return errSummary
-        }
         val preSafety = safetyEngine.evaluateExternalSource(topicOrUrl, strictShield)
         if (!preSafety.isAllowed) {
             connectorsManager.logAudit(
-                service = "Aprendizaje online",
+                service = "KnowledgeHarvester",
                 operation = AuditOperation.KNOWLEDGE,
                 decision = AuditDecision.BLOCKED,
                 reason = "Tema/URL rechazado por seguridad",
@@ -246,7 +113,7 @@ class KnowledgeHarvester(
                 topic = topicOrUrl,
                 totalSteps = 1,
                 completedSteps = 1,
-                currentLabel = "Bloqueado por seguridad: ${preSafety.reason}",
+                currentLabel = "Bloqueado por SafetyEngine: ${preSafety.reason}",
                 isFinished = true,
                 hasError = true
             )
@@ -258,17 +125,17 @@ class KnowledgeHarvester(
         onProgress(
             HarvestProgressSummary(
                 topic = cleanTarget,
-                totalSteps = safeMaxSubtopics,
+                totalSteps = maxSubtopics,
                 completedSteps = 0,
                 currentLabel = "Planificando subtemas esenciales con Gemini..."
             )
         )
 
-        val (resolvedCategory, plannedSubtopics) = try {
+        val (resolvedCategory, subtopics) = try {
             if (cleanTarget.startsWith("http://", true) || cleanTarget.startsWith("https://", true)) {
                 (preferredCategory ?: KnowledgeCategory.TECNOLOGIA) to listOf(cleanTarget)
             } else {
-                val (cat, planned) = geminiEngine.planHarvestSubtopics(cleanTarget, safeMaxSubtopics)
+                val (cat, planned) = geminiEngine.planHarvestSubtopics(cleanTarget, maxSubtopics)
                 (preferredCategory ?: cat) to planned
             }
         } catch (e: CancellationException) {
@@ -276,15 +143,6 @@ class KnowledgeHarvester(
         } catch (_: Exception) {
             (preferredCategory ?: KnowledgeCategory.TECNOLOGIA) to listOf(cleanTarget)
         }
-
-        // La planificación externa no puede inflar el ciclo: tope duro de
-        // subtemas, sin duplicados y con longitud acotada (red/batería).
-        val subtopics = plannedSubtopics
-            .map { it.trim().take(160) }
-            .filter { it.isNotBlank() }
-            .distinctBy { CompressionUtil.normalizeText(it) }
-            .take(safeMaxSubtopics)
-            .ifEmpty { listOf(cleanTarget.take(160)) }
 
         var added = 0
         var merged = 0
@@ -309,48 +167,30 @@ class KnowledgeHarvester(
                 )
             )
             try {
-                val rawSynthesized = geminiEngine.synthesizeKnowledgeEntry(
+                val synthesized = geminiEngine.synthesizeKnowledgeEntry(
                     sourceOrTopic = "$cleanTarget — $subtopic",
                     preferredCategory = resolvedCategory
                 )
-                // Se guarda el texto SANEADO campo a campo, no el original:
-                // antes se evaluaba la seguridad y se descartaba el resultado.
-                val titleSafety = safetyEngine.evaluateInput(
-                    rawText = rawSynthesized.title,
+                val postSafety = safetyEngine.evaluateInput(
+                    rawText = "${synthesized.title}\n${synthesized.summary}\n${synthesized.body}",
                     strictShield = strictShield,
                     redactPii = true
                 )
-                val summarySafety = safetyEngine.evaluateInput(
-                    rawText = rawSynthesized.summary,
-                    strictShield = strictShield,
-                    redactPii = true
-                )
-                val bodySafety = safetyEngine.evaluateInput(
-                    rawText = rawSynthesized.body,
-                    strictShield = strictShield,
-                    redactPii = true
-                )
-                if (!titleSafety.isAllowed || !summarySafety.isAllowed || !bodySafety.isAllowed) {
+                if (!postSafety.isAllowed) {
                     connectorsManager.logAudit(
-                        service = "Aprendizaje online",
+                        service = "KnowledgeHarvester",
                         operation = AuditOperation.SECURITY,
                         decision = AuditDecision.BLOCKED,
                         reason = "Subtema descartado post-análisis",
-                        detail = "Contenido bloqueado por seguridad"
+                        detail = subtopic
                     )
                     continue
                 }
-                val synthesized = rawSynthesized.copy(
-                    title = titleSafety.sanitizedText.trim(),
-                    summary = summarySafety.sanitizedText.trim(),
-                    body = bodySafety.sanitizedText.trim()
-                )
-                val isSourceUrl = cleanTarget.startsWith("http://", true) ||
-                    cleanTarget.startsWith("https://", true)
+                val isSourceUrl = cleanTarget.startsWith("http", true)
                 val upsert = upsertDeduplicated(
                     synthesized = synthesized,
-                    sourceLabel = "Aprendido online · ${synthesized.engineUsed}",
-                    sourceUrl = if (isSourceUrl) cleanTarget else "harvest://aprendizaje-online",
+                    sourceLabel = "Cosecha Online · ${synthesized.engineUsed}",
+                    sourceUrl = if (isSourceUrl) cleanTarget else "harvest://${CompressionUtil.normalizeText(cleanTarget).replace(" ", "-")}",
                     sourceType = if (isSourceUrl) KnowledgeSourceType.URL else KnowledgeSourceType.GEMINI_ONLINE,
                     confidenceScore = if (isSourceUrl) 0.90f else 0.87f
                 )
@@ -382,22 +222,22 @@ class KnowledgeHarvester(
             } catch (e: Exception) {
                 val diag = GeminiErrorDiagnostics.format(e)
                 connectorsManager.logAudit(
-                    service = "Aprendizaje online",
+                    service = "KnowledgeHarvester",
                     operation = AuditOperation.KNOWLEDGE,
                     decision = AuditDecision.BLOCKED,
                     reason = "Subtema fallido",
-                    detail = diag
+                    detail = "$subtopic: $diag"
                 )
             }
         }
 
         val ratio = computeRatio(totalOrig, totalComp)
         connectorsManager.logAudit(
-            service = "Aprendizaje online",
+            service = "KnowledgeHarvester",
             operation = AuditOperation.KNOWLEDGE,
             decision = if (added + merged > 0) AuditDecision.ALLOWED else AuditDecision.BLOCKED,
-            reason = "Aprendizaje: +$added nuevas, $merged fusionadas ($ratio% ahorro)",
-            detail = "Tema omitido por privacidad"
+            reason = "Cosecha: +$added nuevas, $merged fusionadas ($ratio% ahorro)",
+            detail = cleanTarget
         )
 
         val finalSummary = HarvestProgressSummary(

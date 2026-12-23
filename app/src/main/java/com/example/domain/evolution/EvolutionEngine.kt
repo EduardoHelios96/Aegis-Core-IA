@@ -24,15 +24,14 @@ class EvolutionEngine(
     private val evolutionDao: EvolutionDao,
     private val resourceGovernor: ResourceGovernor
 ) {
-    // Compartido entre instancias (worker crea su propio repositorio):
-    // sin esto dos recordEvent concurrentes perdían actualizaciones.
+    private val mutex = Mutex()
 
     val stateFlow: Flow<EvolutionStateUi> = evolutionDao.observeState().map { entity ->
         entity?.toUi() ?: EvolutionStateUi()
     }
 
     suspend fun ensureInitialized() = withContext(resourceGovernor.ioDispatcher()) {
-        MUTEX.withLock {
+        mutex.withLock {
             if (evolutionDao.getStateOnce() == null) {
                 evolutionDao.upsert(EvolutionStateEntity())
             }
@@ -50,13 +49,12 @@ class EvolutionEngine(
         event: XpEvent,
         customDetail: String = ""
     ): LevelUpEvent? = withContext(resourceGovernor.ioDispatcher()) {
-        MUTEX.withLock {
+        mutex.withLock {
             val now = System.currentTimeMillis()
             val current = evolutionDao.getStateOnce() ?: EvolutionStateEntity(updatedAtMs = now)
             val prevLevel = current.level.coerceAtLeast(1)
             val prevRank = EvolutionStage.forLevel(prevLevel)
-            val nextXp = (current.xpTotal.toLong() + event.xpDelta)
-                .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            val nextXp = (current.xpTotal + event.xpDelta).coerceAtLeast(0)
             val nextLevel = EvolutionStage.levelForXp(nextXp)
             val nextRank = EvolutionStage.forLevel(nextLevel)
             val nextLabel = EvolutionStage.formatLabel(nextLevel)
@@ -72,7 +70,7 @@ class EvolutionEngine(
                 }
                 append(event.label)
                 if (customDetail.isNotBlank()) {
-                    append(" (${customDetail.replace(Regex("\\s+"), " ").trim().take(80)})")
+                    append(" ($customDetail)")
                 }
             }
             if (event.xpDelta > 0 || leveledUp || logEntries.isEmpty()) {
@@ -94,13 +92,13 @@ class EvolutionEngine(
                 xpTotal = nextXp,
                 level = nextLevel,
                 stageName = nextLabel,
-                knowledgeCreated = bump(current.knowledgeCreated, event == XpEvent.KNOWLEDGE_CREATED),
-                knowledgeMerged = bump(current.knowledgeMerged, event == XpEvent.KNOWLEDGE_MERGED),
-                offlineHits = bump(current.offlineHits, event == XpEvent.OFFLINE_HIT),
-                onlineAssists = bump(current.onlineAssists, event == XpEvent.ONLINE_ASSIST),
-                positiveFeedbackCount = bump(current.positiveFeedbackCount, event == XpEvent.POSITIVE_FEEDBACK),
-                negativeFeedbackCount = bump(current.negativeFeedbackCount, event == XpEvent.NEGATIVE_FEEDBACK),
-                reflectionsCompleted = bump(current.reflectionsCompleted, event == XpEvent.REFLECTION_COMPLETED),
+                knowledgeCreated = current.knowledgeCreated + if (event == XpEvent.KNOWLEDGE_CREATED) 1 else 0,
+                knowledgeMerged = current.knowledgeMerged + if (event == XpEvent.KNOWLEDGE_MERGED) 1 else 0,
+                offlineHits = current.offlineHits + if (event == XpEvent.OFFLINE_HIT) 1 else 0,
+                onlineAssists = current.onlineAssists + if (event == XpEvent.ONLINE_ASSIST) 1 else 0,
+                positiveFeedbackCount = current.positiveFeedbackCount + if (event == XpEvent.POSITIVE_FEEDBACK) 1 else 0,
+                negativeFeedbackCount = current.negativeFeedbackCount + if (event == XpEvent.NEGATIVE_FEEDBACK) 1 else 0,
+                reflectionsCompleted = current.reflectionsCompleted + if (event == XpEvent.REFLECTION_COMPLETED) 1 else 0,
                 evolutionLogJson = encodeLog(cappedLog),
                 updatedAtMs = now
             )
@@ -149,7 +147,7 @@ class EvolutionEngine(
     }
 
     suspend fun importJson(obj: JSONObject) = withContext(resourceGovernor.ioDispatcher()) {
-        MUTEX.withLock {
+        mutex.withLock {
             val current = evolutionDao.getStateOnce() ?: EvolutionStateEntity()
             val incomingXp = obj.optInt("xpTotal", 0).coerceAtLeast(0)
             // Non-destructive: keep the higher XP milestone so restoring never downgrades progress
@@ -157,17 +155,16 @@ class EvolutionEngine(
             val level = EvolutionStage.levelForXp(mergedXp)
             val label = EvolutionStage.formatLabel(level)
             val incomingLogArr = obj.optJSONArray("evolutionLog") ?: JSONArray()
-            val incomingLog = (0 until minOf(incomingLogArr.length(), MAX_LOG_ENTRIES))
-                .mapNotNull { i ->
-                    val e = incomingLogArr.optJSONObject(i) ?: return@mapNotNull null
-                    EvolutionLogEntry(
-                        timestampMs = e.optLong("ts", 0L),
-                        eventLabel = e.optString("ev").take(140).ifBlank { return@mapNotNull null },
-                        xpDelta = e.optInt("xp", 0),
-                        newLevel = e.optInt("lv", 1).coerceAtLeast(1),
-                        stageName = e.optString("st", EvolutionStage.formatLabel(1)).take(80)
-                    )
-                }
+            val incomingLog = (0 until incomingLogArr.length()).mapNotNull { i ->
+                val e = incomingLogArr.optJSONObject(i) ?: return@mapNotNull null
+                EvolutionLogEntry(
+                    timestampMs = e.optLong("ts", 0L),
+                    eventLabel = e.optString("ev").ifBlank { return@mapNotNull null },
+                    xpDelta = e.optInt("xp", 0),
+                    newLevel = e.optInt("lv", 1),
+                    stageName = e.optString("st", EvolutionStage.formatLabel(1))
+                )
+            }
             val mergedLog = (decodeLog(current.evolutionLogJson) + incomingLog)
                 .distinctBy { "${it.timestampMs}_${it.eventLabel}" }
                 .sortedByDescending { it.timestampMs }
@@ -179,13 +176,13 @@ class EvolutionEngine(
                     xpTotal = mergedXp,
                     level = level,
                     stageName = label,
-                    knowledgeCreated = maxOf(current.knowledgeCreated, obj.optInt("knowledgeCreated", 0)).coerceIn(0, 1_000_000_000),
-                    knowledgeMerged = maxOf(current.knowledgeMerged, obj.optInt("knowledgeMerged", 0)).coerceIn(0, 1_000_000_000),
-                    offlineHits = maxOf(current.offlineHits, obj.optInt("offlineHits", 0)).coerceIn(0, 1_000_000_000),
-                    onlineAssists = maxOf(current.onlineAssists, obj.optInt("onlineAssists", 0)).coerceIn(0, 1_000_000_000),
-                    positiveFeedbackCount = maxOf(current.positiveFeedbackCount, obj.optInt("positiveFeedbackCount", 0)).coerceIn(0, 1_000_000_000),
-                    negativeFeedbackCount = maxOf(current.negativeFeedbackCount, obj.optInt("negativeFeedbackCount", 0)).coerceIn(0, 1_000_000_000),
-                    reflectionsCompleted = maxOf(current.reflectionsCompleted, obj.optInt("reflectionsCompleted", 0)).coerceIn(0, 1_000_000_000),
+                    knowledgeCreated = maxOf(current.knowledgeCreated, obj.optInt("knowledgeCreated", 0)),
+                    knowledgeMerged = maxOf(current.knowledgeMerged, obj.optInt("knowledgeMerged", 0)),
+                    offlineHits = maxOf(current.offlineHits, obj.optInt("offlineHits", 0)),
+                    onlineAssists = maxOf(current.onlineAssists, obj.optInt("onlineAssists", 0)),
+                    positiveFeedbackCount = maxOf(current.positiveFeedbackCount, obj.optInt("positiveFeedbackCount", 0)),
+                    negativeFeedbackCount = maxOf(current.negativeFeedbackCount, obj.optInt("negativeFeedbackCount", 0)),
+                    reflectionsCompleted = maxOf(current.reflectionsCompleted, obj.optInt("reflectionsCompleted", 0)),
                     evolutionLogJson = encodeLog(mergedLog),
                     updatedAtMs = System.currentTimeMillis()
                 )
@@ -194,12 +191,6 @@ class EvolutionEngine(
     }
 
     companion object {
-        private val MUTEX = Mutex()
-
-        /** Contador saneado: nunca negativo ni desbordado. */
-        private fun bump(value: Int, active: Boolean): Int =
-            (value.coerceIn(0, 1_000_000_000) + if (active) 1 else 0)
-                .coerceAtMost(1_000_000_000)
         private const val MAX_LOG_ENTRIES = 60
 
         fun encodeLog(entries: List<EvolutionLogEntry>): String {
@@ -218,17 +209,17 @@ class EvolutionEngine(
         }
 
         fun decodeLog(json: String): List<EvolutionLogEntry> {
-            if (json.isBlank() || json.length > 100_000) return emptyList()
+            if (json.isBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(json)
-                (0 until minOf(arr.length(), MAX_LOG_ENTRIES)).mapNotNull { i ->
+                (0 until arr.length()).mapNotNull { i ->
                     val o = arr.optJSONObject(i) ?: return@mapNotNull null
                     EvolutionLogEntry(
                         timestampMs = o.optLong("ts", 0L),
-                        eventLabel = o.optString("ev").take(140).ifBlank { return@mapNotNull null },
+                        eventLabel = o.optString("ev").ifBlank { return@mapNotNull null },
                         xpDelta = o.optInt("xp", 0),
-                        newLevel = o.optInt("lv", 1).coerceAtLeast(1),
-                        stageName = o.optString("st", EvolutionStage.formatLabel(1)).take(80)
+                        newLevel = o.optInt("lv", 1),
+                        stageName = o.optString("st", EvolutionStage.formatLabel(1))
                     )
                 }
             }.getOrDefault(emptyList())
@@ -238,16 +229,16 @@ class EvolutionEngine(
             val resolvedLevel = EvolutionStage.levelForXp(xpTotal)
             val resolvedLabel = EvolutionStage.formatLabel(resolvedLevel)
             return EvolutionStateUi(
-                xpTotal = xpTotal.coerceAtLeast(0),
+                xpTotal = xpTotal,
                 level = resolvedLevel,
                 stageName = resolvedLabel,
-                knowledgeCreated = knowledgeCreated.coerceAtLeast(0),
-                knowledgeMerged = knowledgeMerged.coerceAtLeast(0),
-                offlineHits = offlineHits.coerceAtLeast(0),
-                onlineAssists = onlineAssists.coerceAtLeast(0),
-                positiveFeedbackCount = positiveFeedbackCount.coerceAtLeast(0),
-                negativeFeedbackCount = negativeFeedbackCount.coerceAtLeast(0),
-                reflectionsCompleted = reflectionsCompleted.coerceAtLeast(0),
+                knowledgeCreated = knowledgeCreated,
+                knowledgeMerged = knowledgeMerged,
+                offlineHits = offlineHits,
+                onlineAssists = onlineAssists,
+                positiveFeedbackCount = positiveFeedbackCount,
+                negativeFeedbackCount = negativeFeedbackCount,
+                reflectionsCompleted = reflectionsCompleted,
                 evolutionLog = decodeLog(evolutionLogJson),
                 updatedAtMs = updatedAtMs
             )

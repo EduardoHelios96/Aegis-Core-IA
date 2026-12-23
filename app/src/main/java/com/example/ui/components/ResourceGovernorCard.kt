@@ -3,13 +3,9 @@ package com.example.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -112,7 +108,7 @@ fun ResourceGovernorCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Speed,
-                        contentDescription = null,
+                        contentDescription = "Gobernador de Recursos",
                         tint = profileAccent,
                         modifier = Modifier.size(19.dp)
                     )
@@ -124,7 +120,7 @@ fun ResourceGovernorCard(
                     )
                 }
                 StatusPill(
-                    label = if (telemetry.lowBatteryEcoActive) "ECO AUTOMÁTICO" else telemetry.effectiveProfile.label,
+                    label = if (telemetry.lowBatteryEcoActive) "AUTO-ECO" else telemetry.effectiveProfile.label,
                     accent = if (telemetry.lowBatteryEcoActive) GuardAmber else profileAccent
                 )
             }
@@ -137,7 +133,7 @@ fun ResourceGovernorCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ResourceProfile.entries.forEach { profile ->
-                    val isSelected = savedConfig.profile == profile
+                    val selected = savedConfig.profile == profile
                     val accent = when (profile) {
                         ResourceProfile.ECO -> NeuralEmerald
                         ResourceProfile.BALANCED -> AegisCyan
@@ -148,14 +144,13 @@ fun ResourceGovernorCard(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(12.dp))
-                            .clickable(role = Role.RadioButton) { onSelectProfile(profile) }
-                            .semantics { selected = isSelected }
+                            .clickable { onSelectProfile(profile) }
                             .testTag("resource_profile_${profile.name.lowercase()}"),
                         shape = RoundedCornerShape(12.dp),
-                        color = if (isSelected) accent.copy(alpha = 0.20f) else GraphiteElevated,
+                        color = if (selected) accent.copy(alpha = 0.20f) else GraphiteElevated,
                         border = BorderStroke(
                             1.dp,
-                            if (isSelected) accent.copy(alpha = 0.85f) else StructuralBorder
+                            if (selected) accent.copy(alpha = 0.85f) else StructuralBorder
                         )
                     ) {
                         Row(
@@ -167,15 +162,15 @@ fun ResourceGovernorCard(
                                 Icon(
                                     imageVector = Icons.Rounded.Bolt,
                                     contentDescription = null,
-                                    tint = if (isSelected) accent else TextSecondary,
+                                    tint = if (selected) accent else TextSecondary,
                                     modifier = Modifier.size(14.dp)
                                 )
                             }
                             Text(
                                 text = profile.label,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (isSelected) accent else TextSecondary,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) accent else TextSecondary,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1
                             )
                         }
@@ -205,12 +200,12 @@ fun ResourceGovernorCard(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.BatteryAlert,
-                            contentDescription = null,
+                            contentDescription = "Batería baja",
                             tint = GuardAmber,
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "Batería al ${telemetry.batteryPercent}%: modo ECO activado solo para ahorrar.",
+                            text = "Batería en ${telemetry.batteryPercent}%: perfil ECO activado automáticamente para proteger autonomía.",
                             style = MaterialTheme.typography.labelSmall,
                             color = GuardAmber
                         )
@@ -237,14 +232,14 @@ fun ResourceGovernorCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         TelemetryCell(
-                            label = "MEMORIA DE LA APP",
+                            label = "RAM APP",
                             value = "${telemetry.appUsedRamMb} MB",
                             sub = "${telemetry.systemFreeRamMb} MB libres",
                             accent = AegisCyan,
                             modifier = Modifier.weight(1f)
                         )
                         TelemetryCell(
-                            label = "TAREAS A LA VEZ",
+                            label = "HILOS CPU",
                             value = "${telemetry.activeWorkerLimit}/${telemetry.availableCpuCores}",
                             sub = if (telemetry.backgroundPaused) "Fondo pausado" else "Fondo activo",
                             accent = if (telemetry.backgroundPaused) GuardAmber else NeuralEmerald,
@@ -276,9 +271,9 @@ fun ResourceGovernorCard(
                             modifier = Modifier.weight(1f)
                         )
                         TelemetryCell(
-                            label = "ANIMACIÓN",
+                            label = "ORBE HUD",
                             value = telemetry.orbQuality.label,
-                            sub = "Respuesta ${savedConfig.outputBudget.shortLabel}",
+                            sub = "Tokens ${savedConfig.outputBudget.shortLabel}",
                             accent = profileAccent,
                             modifier = Modifier.weight(1f)
                         )
@@ -299,14 +294,14 @@ fun ResourceGovernorCard(
 
             // Fine-grained Custom Sliders (auto-switches profile to CUSTOM)
             Text(
-                text = "AJUSTE FINO (PERSONALIZADO)",
+                text = "AJUSTE FINO (MODO PERSONALIZADO)",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )
 
             // CPU Worker Threads Slider
             LabeledSlider(
-                label = "Tareas en segundo plano",
+                label = "Hilos CPU de fondo",
                 valueLabel = "${savedConfig.maxWorkerThreads} hilo(s)",
                 value = savedConfig.maxWorkerThreads.toFloat(),
                 valueRange = ResourceConfig.MIN_THREADS.toFloat()..maxThreadsAllowed.toFloat().coerceAtLeast(1f),
@@ -321,7 +316,7 @@ fun ResourceGovernorCard(
 
             // RAM Chat History Slider
             LabeledSlider(
-                label = "Mensajes del chat en memoria",
+                label = "Historial en RAM (chat)",
                 valueLabel = "${savedConfig.maxHistoryMessages} mensajes",
                 value = savedConfig.maxHistoryMessages.toFloat(),
                 valueRange = ResourceConfig.MIN_HISTORY.toFloat()..ResourceConfig.MAX_HISTORY.toFloat(),
@@ -335,7 +330,7 @@ fun ResourceGovernorCard(
 
             // RAG Chunks Slider
             LabeledSlider(
-                label = "Fichas por consulta",
+                label = "Fragmentos RAG por consulta",
                 valueLabel = "${savedConfig.maxRagChunks} fichas",
                 value = savedConfig.maxRagChunks.toFloat(),
                 valueRange = ResourceConfig.MIN_RAG_CHUNKS.toFloat()..ResourceConfig.MAX_RAG_CHUNKS.toFloat(),
@@ -349,7 +344,7 @@ fun ResourceGovernorCard(
 
             // Orb HUD Quality selector
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Calidad de la animación", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+                Text("Calidad del Orbe HUD", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -373,7 +368,7 @@ fun ResourceGovernorCard(
 
             // Gemini maxOutputTokens selector
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Longitud de respuesta de Gemini", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+                Text("Presupuesto de salida Gemini", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -397,8 +392,8 @@ fun ResourceGovernorCard(
 
             // Background / PiP toggle
             ResourceToggleRow(
-                title = "Tareas en segundo plano",
-                desc = "Permite guardar y ordenar fichas con la app minimizada o en ventana flotante.",
+                title = "Tareas en segundo plano / PiP",
+                desc = "Permite indexación y auto-caché cuando la app está minimizada o en ventana flotante.",
                 checked = savedConfig.allowBackgroundTasksInPip,
                 onCheckedChange = { enabled ->
                     onUpdateCustom { it.copy(allowBackgroundTasksInPip = enabled) }
@@ -409,7 +404,7 @@ fun ResourceGovernorCard(
             // Low battery auto-ECO protection toggle
             ResourceToggleRow(
                 title = "Protección batería baja (≤ 20%)",
-                desc = "Pasa solo a modo ECO si la batería baja y no está cargando.",
+                desc = "Degrada automáticamente a ECO al detectar batería baja sin cargador.",
                 checked = savedConfig.lowBatteryAutoEco,
                 onCheckedChange = { enabled ->
                     onUpdateCustom { it.copy(lowBatteryAutoEco = enabled) }
@@ -453,10 +448,10 @@ private fun TelemetryCell(
                         modifier = Modifier.size(12.dp)
                     )
                 }
-                Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1)
             }
-            Text(value, style = MaterialTheme.typography.titleSmall, color = accent, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(sub, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(value, style = MaterialTheme.typography.titleSmall, color = accent, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(sub, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1)
         }
     }
 }
@@ -488,9 +483,7 @@ private fun LabeledSlider(
             valueRange = valueRange,
             steps = steps,
             enabled = enabled,
-            modifier = Modifier
-                .semantics { contentDescription = label }
-                .testTag(testTag),
+            modifier = Modifier.testTag(testTag),
             colors = SliderDefaults.colors(
                 thumbColor = accent,
                 activeTrackColor = accent,
@@ -520,9 +513,7 @@ private fun ResourceToggleRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            modifier = Modifier
-                .semantics { contentDescription = title }
-                .testTag(testTag),
+            modifier = Modifier.testTag(testTag),
             colors = SwitchDefaults.colors(
                 checkedThumbColor = VoidBlack,
                 checkedTrackColor = AegisCyan,

@@ -50,12 +50,6 @@ object SafeFormulaEvaluator {
         if (cleaned.length > MAX_EXPR_LENGTH) {
             return EvalResult.Err("La fórmula excede el máximo seguro de $MAX_EXPR_LENGTH caracteres.")
         }
-        if (variables.size > 32) {
-            return EvalResult.Err("Demasiadas variables (máximo 32).")
-        }
-        if (variables.values.any { !it.isFinite() }) {
-            return EvalResult.Err("Algún valor no es un número finito válido.")
-        }
         val lowerVars = variables.entries.associate { it.key.lowercase() to it.value }
         return try {
             val parser = Parser(cleaned, lowerVars)
@@ -70,9 +64,6 @@ object SafeFormulaEvaluator {
             EvalResult.Ok(result)
         } catch (e: SafeEvalException) {
             EvalResult.Err(e.message ?: "Error al evaluar fórmula segura.")
-        } catch (e: IllegalArgumentException) {
-            // p. ej. roundToLong() con valores fuera del rango de Long
-            EvalResult.Err("El resultado está fuera del rango calculable.")
         }
     }
 
@@ -103,10 +94,6 @@ object SafeFormulaEvaluator {
     ) {
         private var pos = 0
 
-        // >0 al recorrer la rama muerta de un if(): se valida la sintaxis
-        // pero no se evalúa (if(1, 10, 1/0) no debe fallar).
-        private var suppressEval = 0
-
         fun isAtEnd(): Boolean = pos >= input.length
         fun peekChar(): Char = if (pos < input.length) input[pos] else '\u0000'
 
@@ -122,7 +109,7 @@ object SafeFormulaEvaluator {
 
         fun parseComparison(depth: Int): Double {
             checkDepth(depth)
-            var left = parseAddSub(depth)
+            var left = parseAddSub(depth + 1)
             skipSpaces()
             while (pos < input.length) {
                 val op = when {
@@ -134,7 +121,7 @@ object SafeFormulaEvaluator {
                     input[pos] == '>' -> { pos++; ">" }
                     else -> break
                 }
-                val right = parseAddSub(depth)
+                val right = parseAddSub(depth + 1)
                 left = when (op) {
                     "<=" -> if (left <= right) 1.0 else 0.0
                     ">=" -> if (left >= right) 1.0 else 0.0
@@ -151,12 +138,12 @@ object SafeFormulaEvaluator {
 
         private fun parseAddSub(depth: Int): Double {
             checkDepth(depth)
-            var value = parseMulDiv(depth)
+            var value = parseMulDiv(depth + 1)
             while (true) {
                 skipSpaces()
                 when (peekChar()) {
-                    '+' -> { pos++; value += parseMulDiv(depth) }
-                    '-' -> { pos++; value -= parseMulDiv(depth) }
+                    '+' -> { pos++; value += parseMulDiv(depth + 1) }
+                    '-' -> { pos++; value -= parseMulDiv(depth + 1) }
                     else -> return value
                 }
             }
@@ -164,23 +151,21 @@ object SafeFormulaEvaluator {
 
         private fun parseMulDiv(depth: Int): Double {
             checkDepth(depth)
-            var value = parsePower(depth)
+            var value = parsePower(depth + 1)
             while (true) {
                 skipSpaces()
                 when (peekChar()) {
-                    '*' -> { pos++; value *= parsePower(depth) }
+                    '*' -> { pos++; value *= parsePower(depth + 1) }
                     '/' -> {
                         pos++
-                        val denom = parsePower(depth)
-                        if (suppressEval == 0 && abs(denom) < 1e-12) throw SafeEvalException("División entre cero no permitida.")
-                        if (suppressEval > 0) { value = 0.0; continue }
+                        val denom = parsePower(depth + 1)
+                        if (abs(denom) < 1e-12) throw SafeEvalException("División entre cero no permitida.")
                         value /= denom
                     }
                     '%' -> {
                         pos++
-                        val denom = parsePower(depth)
-                        if (suppressEval == 0 && abs(denom) < 1e-12) throw SafeEvalException("Módulo entre cero no permitido.")
-                        if (suppressEval > 0) { value = 0.0; continue }
+                        val denom = parsePower(depth + 1)
+                        if (abs(denom) < 1e-12) throw SafeEvalException("Módulo entre cero no permitido.")
                         value %= denom
                     }
                     else -> return value
@@ -190,7 +175,7 @@ object SafeFormulaEvaluator {
 
         private fun parsePower(depth: Int): Double {
             checkDepth(depth)
-            val base = parseUnary(depth)
+            val base = parseUnary(depth + 1)
             skipSpaces()
             return if (peekChar() == '^') {
                 pos++
@@ -207,7 +192,7 @@ object SafeFormulaEvaluator {
             return when (peekChar()) {
                 '+' -> { pos++; parseUnary(depth + 1) }
                 '-' -> { pos++; -parseUnary(depth + 1) }
-                else -> parsePrimary(depth)
+                else -> parsePrimary(depth + 1)
             }
         }
 
@@ -233,8 +218,7 @@ object SafeFormulaEvaluator {
                     parseFunctionCall(ident.lowercase(), depth + 1)
                 } else {
                     vars[ident.lowercase()]
-                        ?: if (suppressEval > 0) 0.0
-                        else throw SafeEvalException("Variable desconocida o no declarada: '$ident'.")
+                        ?: throw SafeEvalException("Variable desconocida o no declarada: '$ident'.")
                 }
             }
             throw SafeEvalException("Expresión inválida cerca de '$c'.")
@@ -271,7 +255,6 @@ object SafeFormulaEvaluator {
                 throw SafeEvalException("Función no permitida por seguridad: '$name()'.")
             }
             pos++ // consume '('
-            if (name == "if") return parseIfCall(depth)
             val args = mutableListOf<Double>()
             skipSpaces()
             if (peekChar() != ')') {
@@ -289,7 +272,6 @@ object SafeFormulaEvaluator {
             if (peekChar() != ')') throw SafeEvalException("Falta ')' en llamada a $name().")
             pos++
 
-            if (suppressEval > 0) return 0.0
             return when (name) {
                 "pow" -> {
                     requireArgs(name, args, 2)
@@ -316,8 +298,7 @@ object SafeFormulaEvaluator {
                     if (args.size == 1) {
                         args[0].roundToLong().toDouble()
                     } else if (args.size == 2) {
-                        if (args[1] !in 0.0..6.0 || args[1] % 1.0 != 0.0) throw SafeEvalException("round() admite de 0 a 6 decimales enteros.")
-                        val factor = 10.0.pow(args[1].toInt())
+                        val factor = 10.0.pow(args[1].coerceIn(0.0, 6.0).toInt())
                         (args[0] * factor).roundToLong().toDouble() / factor
                     } else {
                         throw SafeEvalException("round() requiere 1 o 2 argumentos.")
@@ -351,39 +332,10 @@ object SafeFormulaEvaluator {
                 }
                 "exp" -> {
                     requireArgs(name, args, 1)
-                    if (args[0] > 700.0) throw SafeEvalException("exp() desborda con ese valor.")
-                    exp(args[0])
+                    exp(args[0].coerceIn(-50.0, 50.0))
                 }
                 else -> throw SafeEvalException("Función no permitida: '$name'.")
             }
-        }
-
-        /** if(cond, a, b) perezoso: la rama no elegida solo se parsea. */
-        private fun parseIfCall(depth: Int): Double {
-            val cond = parseComparison(depth + 1)
-            skipSpaces()
-            if (peekChar() != ',') throw SafeEvalException("if() requiere exactamente 3 argumento(s).")
-            pos++
-            val takeFirst = abs(cond) > 1e-9
-            val first = if (takeFirst) {
-                parseComparison(depth + 1)
-            } else {
-                suppressEval++
-                try { parseComparison(depth + 1) } finally { suppressEval-- }
-            }
-            skipSpaces()
-            if (peekChar() != ',') throw SafeEvalException("if() requiere exactamente 3 argumento(s).")
-            pos++
-            val second = if (!takeFirst) {
-                parseComparison(depth + 1)
-            } else {
-                suppressEval++
-                try { parseComparison(depth + 1) } finally { suppressEval-- }
-            }
-            skipSpaces()
-            if (peekChar() != ')') throw SafeEvalException("Falta ')' en llamada a if().")
-            pos++
-            return if (takeFirst) first else second
         }
 
         private fun requireArgs(name: String, args: List<Double>, count: Int) {

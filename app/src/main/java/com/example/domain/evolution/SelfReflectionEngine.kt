@@ -21,10 +21,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,25 +65,12 @@ class SelfReflectionEngine(
     ): ReflectionReportUi = withContext(resourceGovernor.ioDispatcher()) {
         val now = System.currentTimeMillis()
         val articles = knowledgeDao.getAllArticlesOnce()
-        // No pisar sinapsis de fusión aprobada ni revertidas: recalcularlas
-        // deshacía el rollback y recreaba propuestas ya resueltas.
-        val protectedSynapseIds = synapseDao.getAllOnce()
-            .filter {
-                it.reasonLabel.contains("Fusión aprobada", ignoreCase = true) ||
-                    it.reasonLabel.contains("Revertida", ignoreCase = true) ||
-                    (it.strength.isFinite() && it.strength >= 0.85f)
-            }
-            .map { it.id }
-            .toSet()
         val synapsesToSave = computeSynapses(articles, now)
-            .filter { it.id !in protectedSynapseIds }
         if (synapsesToSave.isNotEmpty()) {
             synapseDao.upsertAll(synapsesToSave)
         }
 
-        val lowConfidence = articles.filter {
-            it.confidenceScore.isFinite() && it.confidenceScore < 0.72f
-        }
+        val lowConfidence = articles.filter { it.confidenceScore < 0.72f }
         val agentMessages = recentMessages.filter { it.sender == MessageSender.AGENT }
         val positiveFeedback = agentMessages.count { it.userFeedback > 0 }
         val negativeFeedback = agentMessages.count { it.userFeedback < 0 }
@@ -95,20 +79,17 @@ class SelfReflectionEngine(
                 it.content.contains("sin coincidencias", ignoreCase = true)
         }
         val allProposals = proposalDao.getAllOnce()
-        // Todos los títulos, no solo pendientes: si el usuario rechazó (o ya
-        // aprobó) una propuesta, no volver a crearla en cada ciclo.
         val existingPendingTitles = allProposals
             .filter { it.status == ProposalStatus.PENDING.name }
             .map { it.title.lowercase() }
             .toSet()
-        val allExistingTitles = allProposals.map { it.title.lowercase() }.toSet()
         val excludedMergePairs = extractExcludedMergePairs(allProposals, synapseDao.getAllOnce())
         val duplicateCandidates = findMergeCandidates(articles, excludedPairs = excludedMergePairs)
 
         val createdProposals = mutableListOf<EvolutionProposalEntity>()
 
         // Proposal 1: Style adaptation based on feedback
-        if (negativeFeedback >= 2 && allExistingTitles.none { it.contains("modo conciso") }) {
+        if (negativeFeedback >= 2 && "modo conciso" !in existingPendingTitles.joinToString(" ")) {
             val currentTwin = userTwinManager.getProfileOnce()
             if (currentTwin.stylePreference != ResponseStylePref.CONCISO) {
                 val payload = JSONObject()
@@ -149,9 +130,6 @@ class SelfReflectionEngine(
 
         // Proposal 2: Near-duplicate knowledge merge opportunity (strictly idempotent per pair)
         if (duplicateCandidates.isNotEmpty() && existingPendingTitles.none { it.contains("consolidar") }) {
-            // Solo una pendiente bloquea: rechazar un par no debe impedir
-            // proponer fusiones de otros pares para siempre (el par
-            // rechazado ya queda excluido por extractExcludedMergePairs).
             val samplePair = duplicateCandidates.first()
             val pairKey = synapseId(samplePair.first.id, samplePair.second.id)
             val payload = JSONObject()
@@ -163,7 +141,7 @@ class SelfReflectionEngine(
                 EvolutionProposalEntity(
                     id = "prop_merge_${pairKey}_$now",
                     title = "Consolidar «${samplePair.first.title.take(36)}»",
-                    rationale = "Fusión real entre «${samplePair.first.title.replace(Regex("\\s+"), " ").take(80)}» y «${samplePair.second.title.replace(Regex("\\s+"), " ").take(80)}» (${duplicateCandidates.size} par(es) pendiente(s)). Al aprobar se combinará el texto único, se archivará la copia secundaria y se incrementará el contador de fusiones.",
+                    rationale = "Fusión real entre «${samplePair.first.title}» y «${samplePair.second.title}» (${duplicateCandidates.size} par(es) pendiente(s)). Al aprobar se combinará el texto único, se archivará la copia secundaria y se incrementará el contador de fusiones.",
                     kind = ProposalKind.MERGE_KNOWLEDGE.name,
                     payloadJson = payload.toString(),
                     status = ProposalStatus.PENDING.name,
@@ -182,7 +160,7 @@ class SelfReflectionEngine(
                 EvolutionProposalEntity(
                     id = "prop_conf_${now}_4",
                     title = "Reforzar ${lowConfidence.size} fichas de baja confianza",
-                    rationale = "Hay fichas por debajo del 72% de confianza local. Al aprobar solo se marcan revisadas las que no sean borrador sin verificar; ninguna sube de confianza sin verificación.",
+                    rationale = "Hay fichas por debajo del 72% de confianza local. Se sugiere recalibrar su prioridad de recuperación tras revisarlas.",
                     kind = ProposalKind.CONFIDENCE_TUNING.name,
                     payloadJson = payload.toString(),
                     status = ProposalStatus.PENDING.name,
@@ -208,17 +186,13 @@ class SelfReflectionEngine(
 
         if (allowOnlineGemini && !resourceGovernor.shouldPauseBackgroundTasks()) {
             val header = constitution.getActiveHeaderText()
-            val geminiRes = try {
+            val geminiRes = runCatching {
                 geminiEngine.reflectWithContext(
                     constitutionHeader = header,
                     metricsSummary = localSummary,
                     maxOutputTokens = resourceGovernor.effectiveConfig.value.outputBudget.maxOutputTokens.coerceAtMost(512)
                 )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                null
-            }
+            }.getOrNull()
             if (!geminiRes.isNullOrBlank()) {
                 finalSummary = "$localSummary\n\nSíntesis cognitiva: ${geminiRes.take(520)}"
                 modeLabel = "Reflexión Híbrida · Gemini"
@@ -244,14 +218,7 @@ class SelfReflectionEngine(
      * Saves previousSnapshotJson so the user can rollback safely.
      * Strictly rejects any proposal attempting to touch aegis_constitution.
      */
-    // Serializa aprobar/rechazar/revertir: sin esto, dos aprobaciones
-    // concurrentes de la misma propuesta podían aplicar el cambio dos veces
-    // (la comprobación de estado PENDING no era atómica).
-    suspend fun approveProposal(proposalId: String): Result<String> =
-        PROPOSAL_MUTEX.withLock { approveProposalLocked(proposalId) }
-
-    private suspend fun approveProposalLocked(proposalId: String): Result<String> =
-        withContext(resourceGovernor.ioDispatcher()) {
+    suspend fun approveProposal(proposalId: String): Result<String> = withContext(resourceGovernor.ioDispatcher()) {
         val entity = proposalDao.getById(proposalId)
             ?: return@withContext Result.failure(IllegalArgumentException("Propuesta no encontrada."))
         if (entity.status != ProposalStatus.PENDING.name) {
@@ -271,12 +238,6 @@ class SelfReflectionEngine(
             return@withContext Result.failure(SecurityException("Bloqueado: ninguna auto-mejora puede modificar la Constitución Aegis."))
         }
 
-        if (target !in setOf("USER_TWIN", "MERGE_HINT", "CONFIDENCE_REVIEW")) {
-            return@withContext Result.failure(
-                IllegalArgumentException("Propuesta con destino no reconocido; no se aplicó ningún cambio.")
-            )
-        }
-
         var snapshotJson = ""
         val now = System.currentTimeMillis()
         when (target) {
@@ -286,13 +247,9 @@ class SelfReflectionEngine(
                     .put("twin", JSONObject(userTwinManager.snapshotJson()))
                     .toString()
                 val current = userTwinManager.getProfileOnce()
-                // Valor desconocido en el payload = se conserva el actual,
-                // no se cae al valor por defecto cambiando el perfil.
-                val newStyle = payload.optString("stylePreference")
-                    .takeIf { raw -> ResponseStylePref.entries.any { it.name == raw } }
+                val newStyle = payload.optString("stylePreference").takeIf { it.isNotBlank() }
                     ?.let { ResponseStylePref.fromString(it) } ?: current.stylePreference
-                val newTone = payload.optString("tonePreference")
-                    .takeIf { raw -> TechnicalTonePref.entries.any { it.name == raw } }
+                val newTone = payload.optString("tonePreference").takeIf { it.isNotBlank() }
                     ?.let { TechnicalTonePref.fromString(it) } ?: current.tonePreference
                 val newCode = if (payload.has("preferredCodeBlocks")) {
                     payload.optBoolean("preferredCodeBlocks", current.preferredCodeBlocks)
@@ -310,31 +267,12 @@ class SelfReflectionEngine(
             "MERGE_HINT" -> {
                 val idA = payload.optLong("articleA", -1L)
                 val idB = payload.optLong("articleB", -1L)
-                if (idA <= 0 || idB <= 0 || idA == idB) {
-                    return@withContext Result.failure(
-                        IllegalArgumentException("Propuesta de fusión sin fichas válidas; no se aplicó ningún cambio.")
-                    )
-                }
-                run {
+                if (idA > 0 && idB > 0 && idA != idB) {
                     val synId = synapseId(idA, idB)
                     val prevSyn = synapseDao.getForArticle(idA).firstOrNull { it.id == synId }
                     val artA = knowledgeDao.getById(idA)
                     val artB = knowledgeDao.getById(idB)
 
-                    val eitherDraft = listOfNotNull(artA, artB).any { art ->
-                        art.tagsCsv.split(",")
-                            .any { it.trim() == SelfImprovementEngine.DRAFT_TAG }
-                    }
-                    val eitherProtected = listOfNotNull(artA, artB).any {
-                        it.isSeed || it.reviewed
-                    }
-                    if (eitherDraft && eitherProtected) {
-                        return@withContext Result.failure(
-                            IllegalStateException(
-                                "No fusiono un borrador sin verificar sobre una ficha base o revisada."
-                            )
-                        )
-                    }
                     if (artA != null && artB != null && artA.mergedIntoId == 0L && artB.mergedIntoId == 0L) {
                         val primary = if (artA.originalBytes >= artB.originalBytes || artA.isSeed) artA else artB
                         val secondary = if (primary.id == artA.id) artB else artA
@@ -354,7 +292,6 @@ class SelfReflectionEngine(
                             .put("primaryRatio", primary.compressionRatioPercent)
                             .put("primaryVersion", primary.version)
                             .put("primaryReviewed", primary.reviewed)
-                            .put("primaryConfidence", primary.confidenceScore.toDouble())
                             .put("secondaryId", secondary.id)
                             .put("secondaryMergedInto", secondary.mergedIntoId)
                             .put("secondaryReviewed", secondary.reviewed)
@@ -378,30 +315,9 @@ class SelfReflectionEngine(
                                 compressionRatioPercent = bundle.ratioPercent,
                                 tagsCsv = mergedTags.joinToString(","),
                                 searchTokens = mergedTokens,
-                                version = primary.version.coerceIn(1, 1_000_000) + 1,
-                                confidenceScore = if (
-                                    listOf(primary, secondary).any { art ->
-                                        art.tagsCsv.split(",")
-                                            .any { it.trim() == SelfImprovementEngine.DRAFT_TAG }
-                                    }
-                                ) {
-                                    // Fusionar un borrador no lo verifica.
-                                    minOf(
-                                        maxOf(primary.confidenceScore, secondary.confidenceScore),
-                                        0.55f
-                                    )
-                                } else {
-                                    // Aprobar la fusión no verifica el
-                                    // contenido: sin suelo artificial de 0,88.
-                                    maxOf(
-                                        primary.confidenceScore.takeIf { it.isFinite() } ?: 0.5f,
-                                        secondary.confidenceScore.takeIf { it.isFinite() } ?: 0.5f
-                                    ).coerceIn(0f, 0.99f)
-                                },
-                                reviewed = listOf(primary, secondary).none { art ->
-                                    art.tagsCsv.split(",")
-                                        .any { it.trim() == SelfImprovementEngine.DRAFT_TAG }
-                                },
+                                version = primary.version + 1,
+                                confidenceScore = maxOf(primary.confidenceScore, secondary.confidenceScore, 0.88f).coerceAtMost(0.99f),
+                                reviewed = true,
                                 updatedAtMs = now
                             )
                         )
@@ -413,9 +329,12 @@ class SelfReflectionEngine(
                             )
                         )
                     } else {
-                        return@withContext Result.failure(
-                            IllegalStateException("Las fichas a fusionar ya no existen o ya están fusionadas.")
-                        )
+                        snapshotJson = JSONObject()
+                            .put("target", "SYNAPSE")
+                            .put("id", synId)
+                            .put("hadPrevious", prevSyn != null)
+                            .put("strength", prevSyn?.strength?.toDouble() ?: 0.0)
+                            .toString()
                     }
                     synapseDao.upsertAll(
                         listOf(
@@ -434,29 +353,13 @@ class SelfReflectionEngine(
             "CONFIDENCE_REVIEW" -> {
                 val idsArr = payload.optJSONArray("articleIds") ?: JSONArray()
                 val prevArr = JSONArray()
-                val seenIds = mutableSetOf<Long>()
-                for (i in 0 until minOf(idsArr.length(), 20)) {
+                for (i in 0 until idsArr.length()) {
                     val artId = idsArr.optLong(i, -1L)
-                    if (artId <= 0 || !seenIds.add(artId)) continue
+                    if (artId <= 0) continue
                     val art = knowledgeDao.getById(artId) ?: continue
-                    if (art.mergedIntoId != 0L) continue
-                    prevArr.put(
-                        JSONObject().put("id", art.id)
-                            .put("conf", art.confidenceScore.toDouble())
-                            .put("reviewed", art.reviewed)
-                    )
-                    // Aprobar no verifica nada: la confianza no sube. Solo se
-                    // marca revisada una ficha que no sea borrador sin verificar.
-                    val isDraft = art.tagsCsv.split(",")
-                        .any { it.trim() == SelfImprovementEngine.DRAFT_TAG }
-                    if (!isDraft) {
-                        knowledgeDao.update(art.copy(reviewed = true, updatedAtMs = now))
-                    }
-                }
-                if (prevArr.length() == 0) {
-                    return@withContext Result.failure(
-                        IllegalStateException("No quedan fichas válidas para recalibrar.")
-                    )
+                    prevArr.put(JSONObject().put("id", art.id).put("conf", art.confidenceScore.toDouble()))
+                    val tuned = (art.confidenceScore + 0.12f).coerceAtMost(0.86f)
+                    knowledgeDao.update(art.copy(confidenceScore = tuned, updatedAtMs = now))
                 }
                 snapshotJson = JSONObject()
                     .put("target", "CONFIDENCE")
@@ -475,15 +378,8 @@ class SelfReflectionEngine(
         Result.success("Evolución aprobada: ${entity.title}")
     }
 
-    suspend fun rejectProposal(proposalId: String) =
-        PROPOSAL_MUTEX.withLock { rejectProposalLocked(proposalId) }
-
-    private suspend fun rejectProposalLocked(proposalId: String) =
-        withContext(resourceGovernor.ioDispatcher()) {
+    suspend fun rejectProposal(proposalId: String) = withContext(resourceGovernor.ioDispatcher()) {
         val entity = proposalDao.getById(proposalId) ?: return@withContext
-        // Solo pendientes: rechazar una aprobada borraría su estado/snapshot
-        // de rollback sin deshacer el cambio.
-        if (entity.status != ProposalStatus.PENDING.name) return@withContext
         proposalDao.upsert(
             entity.copy(
                 status = ProposalStatus.REJECTED.name,
@@ -492,11 +388,7 @@ class SelfReflectionEngine(
         )
     }
 
-    suspend fun rollbackProposal(proposalId: String): Result<String> =
-        PROPOSAL_MUTEX.withLock { rollbackProposalLocked(proposalId) }
-
-    private suspend fun rollbackProposalLocked(proposalId: String): Result<String> =
-        withContext(resourceGovernor.ioDispatcher()) {
+    suspend fun rollbackProposal(proposalId: String): Result<String> = withContext(resourceGovernor.ioDispatcher()) {
         val entity = proposalDao.getById(proposalId)
             ?: return@withContext Result.failure(IllegalArgumentException("Propuesta no encontrada."))
         if (entity.status != ProposalStatus.APPROVED.name || entity.previousSnapshotJson.isBlank()) {
@@ -506,31 +398,19 @@ class SelfReflectionEngine(
         val snap = runCatching { JSONObject(entity.previousSnapshotJson) }.getOrNull()
             ?: return@withContext Result.failure(IllegalStateException("Snapshot corrupto."))
 
-        var restored = false
         when (snap.optString("target")) {
             "USER_TWIN" -> {
                 val twinObj = snap.optJSONObject("twin")
-                if (twinObj != null) {
-                    userTwinManager.restoreFromSnapshot(twinObj.toString())
-                    restored = true
-                }
+                if (twinObj != null) userTwinManager.restoreFromSnapshot(twinObj.toString())
             }
             "CONFIDENCE" -> {
                 val arr = snap.optJSONArray("articles") ?: JSONArray()
-                for (i in 0 until minOf(arr.length(), 20)) {
+                for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val id = o.optLong("id", -1L)
-                    val prevConf = o.optDouble("conf", 0.7)
-                        .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 0.7f
+                    val prevConf = o.optDouble("conf", 0.7).toFloat()
                     val art = knowledgeDao.getById(id) ?: continue
-                    knowledgeDao.update(
-                        art.copy(
-                            confidenceScore = prevConf,
-                            reviewed = o.optBoolean("reviewed", art.reviewed),
-                            updatedAtMs = System.currentTimeMillis()
-                        )
-                    )
-                    restored = true
+                    knowledgeDao.update(art.copy(confidenceScore = prevConf, updatedAtMs = System.currentTimeMillis()))
                 }
             }
             "MERGE_ARTICLES" -> {
@@ -540,30 +420,18 @@ class SelfReflectionEngine(
                     knowledgeDao.getById(primaryId)?.let { art ->
                         knowledgeDao.update(
                             art.copy(
-                                compressedPayloadBase64 = snap.optString(
-                                    "primaryCompressed", art.compressedPayloadBase64
-                                ).take(2_000_000),
-                                summary = snap.optString("primarySummary", art.summary).take(600),
-                                tagsCsv = snap.optString("primaryTags", art.tagsCsv).take(2_000),
-                                searchTokens = snap.optString("primaryTokens", art.searchTokens)
-                                    .take(20_000),
-                                originalBytes = snap.optInt("primaryOrigBytes", art.originalBytes)
-                                    .coerceIn(0, 10_000_000),
-                                compressedBytes = snap.optInt("primaryCompBytes", art.compressedBytes)
-                                    .coerceIn(0, 10_000_000),
-                                compressionRatioPercent = snap.optInt(
-                                    "primaryRatio", art.compressionRatioPercent
-                                ).coerceIn(0, 10_000),
-                                version = snap.optInt("primaryVersion", art.version)
-                                    .coerceIn(1, 1_000_000),
-                                confidenceScore = snap.optDouble("primaryConfidence", Double.NaN)
-                                    .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f)
-                                    ?: art.confidenceScore,
+                                compressedPayloadBase64 = snap.optString("primaryCompressed", art.compressedPayloadBase64),
+                                summary = snap.optString("primarySummary", art.summary),
+                                tagsCsv = snap.optString("primaryTags", art.tagsCsv),
+                                searchTokens = snap.optString("primaryTokens", art.searchTokens),
+                                originalBytes = snap.optInt("primaryOrigBytes", art.originalBytes),
+                                compressedBytes = snap.optInt("primaryCompBytes", art.compressedBytes),
+                                compressionRatioPercent = snap.optInt("primaryRatio", art.compressionRatioPercent),
+                                version = snap.optInt("primaryVersion", art.version),
                                 reviewed = snap.optBoolean("primaryReviewed", false),
                                 updatedAtMs = System.currentTimeMillis()
                             )
                         )
-                        restored = true
                     }
                 }
                 if (secondaryId > 0) {
@@ -578,53 +446,24 @@ class SelfReflectionEngine(
                     }
                 }
                 val synId = snap.optString("synId")
-                if (synId.isNotBlank()) {
-                    val existing = synapseDao.getAllOnce().firstOrNull { it.id == synId }
-                    if (existing != null) {
-                        // Sin borrado por id en el DAO: si la fusión creó la
-                        // sinapsis, se neutraliza (antes quedaba a 0.96 tras
-                        // el rollback, como si la fusión siguiera vigente).
-                        val restoredStrength = if (snap.optBoolean("hadPreviousSyn", false)) {
-                            snap.optDouble("prevStrength", 0.5)
-                                .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
-                        } else {
-                            0.1f
-                        }
-                        synapseDao.upsertAll(
-                            listOf(
-                                existing.copy(
-                                    strength = restoredStrength,
-                                    reasonLabel = "Revertida",
-                                    updatedAtMs = System.currentTimeMillis()
-                                )
-                            )
-                        )
+                if (snap.optBoolean("hadPreviousSyn", false) && synId.isNotBlank()) {
+                    val prevStrength = snap.optDouble("prevStrength", 0.5).toFloat()
+                    synapseDao.getAllOnce().firstOrNull { it.id == synId }?.let { existing ->
+                        synapseDao.upsertAll(listOf(existing.copy(strength = prevStrength)))
                     }
                 }
             }
             "SYNAPSE" -> {
                 val synId = snap.optString("id")
                 val hadPrev = snap.optBoolean("hadPrevious", false)
-                val prevStrength = snap.optDouble("strength", 0.5)
-                    .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                val prevStrength = snap.optDouble("strength", 0.5).toFloat()
                 if (hadPrev && synId.isNotBlank()) {
                     val existing = synapseDao.getAllOnce().firstOrNull { it.id == synId }
                     if (existing != null) {
                         synapseDao.upsertAll(listOf(existing.copy(strength = prevStrength)))
-                        restored = true
                     }
                 }
             }
-            else -> {
-                return@withContext Result.failure(
-                    IllegalStateException("No reconozco el tipo de cambio; no se ha revertido nada.")
-                )
-            }
-        }
-        if (!restored) {
-            return@withContext Result.failure(
-                IllegalStateException("No había datos que restaurar; no se ha revertido nada.")
-            )
         }
 
         proposalDao.upsert(
@@ -673,62 +512,49 @@ class SelfReflectionEngine(
 
     suspend fun importSynapsesJson(arr: JSONArray) = withContext(resourceGovernor.ioDispatcher()) {
         val list = mutableListOf<KnowledgeSynapseEntity>()
-        for (i in 0 until minOf(arr.length(), 2_000)) {
+        for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id").trim()
             val s = o.optLong("sourceArticleId", -1L)
             val t = o.optLong("targetArticleId", -1L)
-            if (s <= 0 || t <= 0 || s == t) continue
+            if (id.isBlank() || s <= 0 || t <= 0 || s == t) continue
             list.add(
                 KnowledgeSynapseEntity(
-                    // Id canónico: un id importado arbitrario duplicaba pares.
-                    id = synapseId(s, t),
+                    id = id,
                     sourceArticleId = minOf(s, t),
                     targetArticleId = maxOf(s, t),
-                    strength = o.optDouble("strength", 0.5)
-                        .takeIf { it.isFinite() }?.toFloat()?.coerceIn(0.1f, 1.0f) ?: 0.5f,
-                    reasonLabel = o.optString("reasonLabel", "Sinapsis importada").take(64),
+                    strength = o.optDouble("strength", 0.5).toFloat().coerceIn(0.1f, 1.0f),
+                    reasonLabel = o.optString("reasonLabel", "Sinapsis importada"),
                     updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis())
-                        .coerceIn(0L, System.currentTimeMillis())
                 )
             )
         }
-        if (list.isNotEmpty()) synapseDao.upsertAll(list.distinctBy { it.id })
+        if (list.isNotEmpty()) synapseDao.upsertAll(list)
     }
 
     suspend fun importProposalsJson(arr: JSONArray) = withContext(resourceGovernor.ioDispatcher()) {
-        for (i in 0 until minOf(arr.length(), 200)) {
+        for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("id").trim().take(120)
-            val title = o.optString("title").trim().take(160)
+            val id = o.optString("id").trim()
+            val title = o.optString("title").trim()
             if (id.isBlank() || title.isBlank()) continue
-            // Restaurar no resucita ni reescribe propuestas ya existentes
-            // (una aprobada no debe volver a pendiente y reaplicarse).
-            if (proposalDao.getById(id) != null) continue
             proposalDao.upsert(
                 EvolutionProposalEntity(
                     id = id,
                     title = title,
-                    rationale = o.optString("rationale").take(600),
-                    kind = ProposalKind.fromString(
-                        o.optString("kind", ProposalKind.SYSTEM_HINT.name)
-                    ).name,
-                    payloadJson = o.optString("payloadJson", "{}").take(4_000),
-                    previousSnapshotJson = o.optString("previousSnapshotJson", "").take(20_000),
-                    status = ProposalStatus.fromString(
-                        o.optString("status", ProposalStatus.PENDING.name)
-                    ).name,
-                    createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis())
-                        .coerceIn(0L, System.currentTimeMillis()),
+                    rationale = o.optString("rationale"),
+                    kind = o.optString("kind", ProposalKind.SYSTEM_HINT.name),
+                    payloadJson = o.optString("payloadJson", "{}"),
+                    previousSnapshotJson = o.optString("previousSnapshotJson", ""),
+                    status = o.optString("status", ProposalStatus.PENDING.name),
+                    createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis()),
                     resolvedAtMs = o.optLong("resolvedAtMs", 0L)
-                        .coerceIn(0L, System.currentTimeMillis())
                 )
             )
         }
     }
 
     companion object {
-        private val PROPOSAL_MUTEX = Mutex()
-
         fun synapseId(a: Long, b: Long): String {
             val low = minOf(a, b)
             val high = maxOf(a, b)
@@ -744,20 +570,8 @@ class SelfReflectionEngine(
             nowMs: Long = System.currentTimeMillis(),
             maxLinksPerArticle: Int = 4
         ): List<KnowledgeSynapseEntity> {
-            if (articles.size < 2 || maxLinksPerArticle <= 0) return emptyList()
-            val cappedLinks = maxLinksPerArticle.coerceAtMost(8)
-            // Muestra ANTES de tokenizar: antes se tokenizaba toda la base
-            // aunque el barrido O(n^2) ya estaba acotado a 160.
-            val usable = articles
-                .filter { it.id > 0 && it.mergedIntoId == 0L }
-                .distinctBy { it.id }
-            if (usable.size < 2) return emptyList()
-            val sample = if (usable.size > 160) {
-                usable.sortedByDescending { it.updatedAtMs }.take(160)
-            } else {
-                usable
-            }
-            val tokenSets = sample.associate { art ->
+            if (articles.size < 2) return emptyList()
+            val tokenSets = articles.associate { art ->
                 val tagTokens = art.tagsCsv.split(",")
                     .flatMap { CompressionUtil.tokenize(it) }
                     .toSet()
@@ -769,6 +583,7 @@ class SelfReflectionEngine(
             val linksCount = mutableMapOf<Long, Int>()
 
             // Bound O(n^2) sweep safely on very large knowledge bases
+            val sample = if (articles.size > 160) articles.sortedByDescending { it.updatedAtMs }.take(160) else articles
             for (i in 0 until sample.size) {
                 val a = sample[i]
                 val tokensA = tokenSets[a.id].orEmpty()
@@ -810,7 +625,7 @@ class SelfReflectionEngine(
                 .filter { syn ->
                     val ca = linksCount.getOrDefault(syn.sourceArticleId, 0)
                     val cb = linksCount.getOrDefault(syn.targetArticleId, 0)
-                    if (ca < cappedLinks && cb < cappedLinks) {
+                    if (ca < maxLinksPerArticle && cb < maxLinksPerArticle) {
                         linksCount[syn.sourceArticleId] = ca + 1
                         linksCount[syn.targetArticleId] = cb + 1
                         true
@@ -860,25 +675,21 @@ class SelfReflectionEngine(
         fun mergeUniqueParagraphs(primaryBody: String, secondaryBody: String, secondaryTitle: String): String {
             val primaryLines = primaryBody.lines().map { it.trim() }.filter { it.isNotBlank() }
             val existingNorm = primaryLines.map { CompressionUtil.normalizeText(it) }.toSet()
-            val seenExtra = mutableSetOf<String>()
             val extra = secondaryBody.lines()
-                .map { it.trim().take(4_000) }
+                .map { it.trim() }
                 .filter { line ->
-                    if (line.length < 16) return@filter false
-                    val norm = CompressionUtil.normalizeText(line)
-                    norm !in existingNorm && seenExtra.add(norm)
+                    line.length >= 16 && CompressionUtil.normalizeText(line) !in existingNorm
                 }
-            val safeTitle = secondaryTitle.replace(Regex("\\s+"), " ").trim().take(120)
             return if (extra.isEmpty()) {
-                primaryBody.take(60_000)
+                primaryBody
             } else {
                 buildString {
                     append(primaryBody.trim())
                     appendLine()
                     appendLine()
-                    appendLine("— Fusionado desde «$safeTitle»:")
+                    appendLine("— Fusionado desde «$secondaryTitle»:")
                     extra.forEach { appendLine(it) }
-                }.trim().take(60_000)
+                }.trim()
             }
         }
 
@@ -887,27 +698,14 @@ class SelfReflectionEngine(
             excludedPairs: Set<String> = emptySet()
         ): List<Pair<KnowledgeArticleEntity, KnowledgeArticleEntity>> {
             val out = mutableListOf<Pair<KnowledgeArticleEntity, KnowledgeArticleEntity>>()
-            val active = articles
-                .filter { art ->
-                    art.id > 0 && art.mergedIntoId == 0L && !art.reviewed &&
-                        art.sourceType != com.example.data.model.KnowledgeSourceType.USER_NOTE.name &&
-                        art.sourceType != com.example.data.model.KnowledgeSourceType.CONVERSATION.name &&
-                        !art.sourceLabel.startsWith("Archivo Local") &&
-                        art.tagsCsv.split(",").none {
-                            it.trim() == SelfImprovementEngine.DRAFT_TAG
-                        }
-                }
-                .distinctBy { it.id }
-                .sortedByDescending { it.updatedAtMs }
-                .take(100)
-            val titleTokens = active.map { CompressionUtil.tokenize(it.title).toSet() }
+            val active = articles.filter { it.mergedIntoId == 0L && !it.reviewed }.take(100)
             for (i in 0 until active.size) {
-                val tA = titleTokens[i]
+                val tA = CompressionUtil.tokenize(active[i].title).toSet()
                 if (tA.size < 2) continue
                 for (j in i + 1 until active.size) {
                     val pairKey = synapseId(active[i].id, active[j].id)
                     if (pairKey in excludedPairs) continue
-                    val tB = titleTokens[j]
+                    val tB = CompressionUtil.tokenize(active[j].title).toSet()
                     if (tB.size < 2) continue
                     val inter = tA.intersect(tB).size.toDouble()
                     val union = tA.union(tB).size.toDouble()

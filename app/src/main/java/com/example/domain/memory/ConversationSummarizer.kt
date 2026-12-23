@@ -23,7 +23,6 @@ data class SynthesizedKnowledgeChip(
  */
 object ConversationSummarizer {
 
-    private const val MAX_CONVERSATION_CHIPS = 100
     private const val MIN_TURNS_TO_CHIP = 2
     private const val MIN_TOTAL_CHARS = 90
 
@@ -67,7 +66,7 @@ object ConversationSummarizer {
         val summary = "Memoria comprimida (${meaningful.size} turnos): ${topTerms.joinToString(", ")}."
             .take(210)
         val body = buildString {
-            appendLine("Resumen automático de turnos anteriores de la conversación.")
+            appendLine("Chip semántico generado automáticamente desde turnos evicted del buffer LRU.")
             appendLine("Conceptos clave: ${topTerms.joinToString(", ")}")
             appendLine()
             bullets.forEach { appendLine(it) }
@@ -90,15 +89,7 @@ object ConversationSummarizer {
         knowledgeDao: KnowledgeDao,
         chip: SynthesizedKnowledgeChip
     ): Boolean {
-        if (chip.title.isBlank() || chip.body.isBlank()) return false
-        // Incluye archivadas: un chip archivado no resucita.
-        val existing = knowledgeDao.getAllIncludingArchivedOnce()
-        // Tope de chips de conversación: al llegar no se crean más (no se
-        // borra nada sin que Eduardo lo pida).
-        val chipCount = existing.count {
-            it.sourceType == KnowledgeSourceType.CONVERSATION.name && it.mergedIntoId == 0L
-        }
-        if (chipCount >= MAX_CONVERSATION_CHIPS) return false
+        val existing = knowledgeDao.getAllArticlesOnce()
         val normTitle = CompressionUtil.normalizeText(chip.title)
         val duplicate = existing.any { art ->
             art.sourceUrl == chip.sourceUrl ||
@@ -106,32 +97,24 @@ object ConversationSummarizer {
         }
         if (duplicate) return false
 
-        val safeChip = chip.copy(
-            title = chip.title.trim().take(120),
-            summary = chip.summary.trim().take(300),
-            body = chip.body.trim().take(6_000),
-            tags = chip.tags.map { it.trim().lowercase().replace(",", " ").take(60) }
-                .filter { it.isNotBlank() }.distinct().take(10),
-            sourceUrl = chip.sourceUrl.trim().take(300)
-        )
-        val compressed = CompressionUtil.compress(safeChip.body)
+        val compressed = CompressionUtil.compress(chip.body)
         val indexTokens = CompressionUtil.buildIndexString(
-            title = safeChip.title,
-            summary = safeChip.summary,
-            body = safeChip.body,
-            tags = safeChip.tags
+            title = chip.title,
+            summary = chip.summary,
+            body = chip.body,
+            tags = chip.tags
         )
         val now = System.currentTimeMillis()
         knowledgeDao.insert(
             KnowledgeArticleEntity(
-                title = safeChip.title,
-                category = safeChip.category.name,
-                summary = safeChip.summary,
+                title = chip.title,
+                category = chip.category.name,
+                summary = chip.summary,
                 compressedPayloadBase64 = compressed.base64Data,
                 searchTokens = indexTokens,
-                tagsCsv = safeChip.tags.joinToString(","),
+                tagsCsv = chip.tags.joinToString(","),
                 sourceLabel = "Chip Memoria Chat",
-                sourceUrl = safeChip.sourceUrl,
+                sourceUrl = chip.sourceUrl,
                 originalBytes = compressed.originalBytes,
                 compressedBytes = compressed.compressedBytes,
                 compressionRatioPercent = compressed.ratioPercent,
@@ -148,19 +131,14 @@ object ConversationSummarizer {
     }
 
     private fun inferCategory(topTerms: List<String>): KnowledgeCategory {
-        // Términos exactos, no subcadenas («api» dentro de «capital»).
-        val terms = topTerms.map { CompressionUtil.normalizeText(it) }.toSet()
+        val joined = topTerms.joinToString(" ")
         return when {
-            terms.any { it in setOf("salud", "dosis", "ejercicio", "nutricion", "sueno", "medico") } ->
+            Regex("kotlin|room|android|compose|fts5|onnx|rag|api|json|codigo|gradle").containsMatchIn(joined) ->
+                KnowledgeCategory.TECNOLOGIA
+            Regex("salud|agua|dosis|energia|sueño|sueno|ejercicio|nutricion").containsMatchIn(joined) ->
                 KnowledgeCategory.SALUD
-            terms.any { it in setOf("historia", "roma", "guerra", "siglo", "imperio") } ->
+            Regex("historia|roma|guerra|siglo|imperio|fecha").containsMatchIn(joined) ->
                 KnowledgeCategory.HISTORIA
-            terms.any { it in setOf("derecho", "contrato", "ley", "rgpd", "licencia") } ->
-                KnowledgeCategory.DERECHO
-            terms.any { it in setOf("idioma", "ingles", "frances", "traduccion", "vocabulario") } ->
-                KnowledgeCategory.IDIOMAS
-            terms.any { it in setOf("ciencia", "fisica", "quimica", "biologia", "energia") } ->
-                KnowledgeCategory.CIENCIA
             else -> KnowledgeCategory.TECNOLOGIA
         }
     }

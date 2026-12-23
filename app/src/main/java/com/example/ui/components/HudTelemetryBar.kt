@@ -33,12 +33,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.domain.ai.CircuitState
 import com.example.domain.vector.HudTelemetryState
 import com.example.domain.vector.HudTelemetryTracker
@@ -104,12 +103,7 @@ fun HudTelemetryBar(
             ) {
                 TelemetryMetric(
                     icon = Icons.Rounded.Speed,
-                    description = if (telemetry.lastLatencyMs > 0L) {
-                        "Última respuesta en ${telemetry.lastLatencyMs} milisegundos"
-                    } else {
-                        "Aún sin respuestas medidas"
-                    },
-                    value = if (telemetry.lastLatencyMs > 0L) "${telemetry.lastLatencyMs} ms" else "—",
+                    value = if (telemetry.lastLatencyMs > 0L) "${telemetry.lastLatencyMs}ms" else "--ms",
                     tint = when {
                         telemetry.lastLatencyMs in 1..250 -> NeuralEmerald
                         telemetry.lastLatencyMs > 1500 -> GuardAmber
@@ -121,8 +115,7 @@ fun HudTelemetryBar(
 
                 TelemetryMetric(
                     icon = Icons.Rounded.Memory,
-                    description = "Memoria usada por la app: $usedRamMb megabytes",
-                    value = "$usedRamMb MB",
+                    value = "${usedRamMb}MB",
                     tint = TextSecondary
                 )
 
@@ -130,8 +123,7 @@ fun HudTelemetryBar(
 
                 TelemetryMetric(
                     icon = Icons.Rounded.Bolt,
-                    description = "Respuestas reutilizadas de memoria: ${telemetry.cacheHitPercent} por ciento",
-                    value = "Memoria: ${telemetry.cacheHitPercent}%",
+                    value = "Caché: ${telemetry.cacheHitPercent}%",
                     tint = if (telemetry.cacheHits > 0) NeuralEmerald else AegisCyan.copy(alpha = 0.85f)
                 )
 
@@ -139,11 +131,10 @@ fun HudTelemetryBar(
                     TelemetryDivider()
                     TelemetryMetric(
                         icon = Icons.Rounded.WarningAmber,
-                        description = "Gemini en pausa, respondiendo en local",
                         value = if (telemetry.circuitRemainingSec > 0L) {
-                            "En local ${telemetry.circuitRemainingSec} s"
+                            "Respaldo ${telemetry.circuitRemainingSec}s"
                         } else {
-                            "En local"
+                            "Respaldo"
                         },
                         tint = GuardAmber.copy(alpha = 0.95f)
                     )
@@ -157,15 +148,9 @@ fun HudTelemetryBar(
 private fun TelemetryMetric(
     icon: ImageVector,
     value: String,
-    tint: Color,
-    description: String = value
+    tint: Color
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.semantics(mergeDescendants = true) {
-            contentDescription = description
-        }
-    ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(
             imageVector = icon,
             contentDescription = null,
@@ -177,7 +162,8 @@ private fun TelemetryMetric(
             text = value,
             style = MaterialTheme.typography.labelSmall.copy(
                 fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 10.sp
             ),
             color = tint,
             maxLines = 1,

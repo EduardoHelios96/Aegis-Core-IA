@@ -1,10 +1,5 @@
 package com.example.data.model
 
-/** Normaliza para comparar nombres de categoría: minúsculas y sin acentos. */
-internal fun normalizeCategoryName(raw: String): String =
-    java.text.Normalizer.normalize(raw.trim().lowercase(), java.text.Normalizer.Form.NFD)
-        .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
-
 enum class AppTab(val label: String, val route: String) {
     AGENT("Agente", "agent"),
     KNOWLEDGE("Cerebro", "knowledge"),
@@ -22,13 +17,9 @@ enum class KnowledgeCategory(val displayName: String) {
 
     companion object {
         fun fromString(raw: String): KnowledgeCategory {
-            // «Tecnología», «TECNOLOGÍA» o «Salud» deben caer en su
-            // categoría, no en el fallback TECNOLOGIA.
-            val norm = normalizeCategoryName(raw)
             return entries.firstOrNull {
-                normalizeCategoryName(it.name) == norm ||
-                    normalizeCategoryName(it.displayName) == norm ||
-                    normalizeCategoryName(it.displayName).substringBefore(' ') == norm
+                it.name.equals(raw, ignoreCase = true) ||
+                    it.displayName.equals(raw, ignoreCase = true)
             } ?: TECNOLOGIA
         }
     }
@@ -81,7 +72,7 @@ enum class PermissionMode(val displayName: String, val shortLabel: String) {
 enum class AuditDecision(val displayName: String) {
     ALLOWED("PERMITIDO"),
     BLOCKED("BLOQUEADO"),
-    PENDING_HITL("ESPERANDO TU APROBACIÓN"),
+    PENDING_HITL("ESPERANDO HITL"),
     SANITIZED("SANITIZADO")
 }
 
@@ -117,8 +108,7 @@ data class PendingWriteAction(
     val sanitizedPayload: String,
     val piiRedactedCount: Int,
     val resolved: Boolean = false,
-    val approved: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val approved: Boolean = false
 )
 
 enum class PhoneActionKind(val displayName: String) {
@@ -130,13 +120,7 @@ enum class PhoneActionKind(val displayName: String) {
     ADJUST_VOLUME("Volumen"),
     PREPARE_DIAL("Preparar llamada"),
     PREPARE_SMS("Preparar SMS"),
-    PREPARE_EMAIL("Preparar correo"),
-    DEVICE_STATUS("Estado del teléfono"),
-    COPY_CLIPBOARD("Copiar texto"),
-    SHARE_TEXT("Compartir texto"),
-    OPEN_URL("Abrir enlace"),
-    OPEN_MAPS("Abrir mapas"),
-    CREATE_CALENDAR_EVENT("Crear evento")
+    PREPARE_EMAIL("Preparar correo")
 }
 
 data class PendingPhoneAction(
@@ -148,8 +132,7 @@ data class PendingPhoneAction(
     val summary: String,
     val warning: String,
     val resolved: Boolean = false,
-    val approved: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val approved: Boolean = false
 )
 
 enum class MessageSender {
@@ -264,8 +247,7 @@ data class PendingPermissionChange(
     val summary: String,
     val warning: String,
     val resolved: Boolean = false,
-    val approved: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val approved: Boolean = false
 )
 
 data class LearnedCardSummary(
@@ -339,29 +321,11 @@ data class CustomToolDefinition(
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
-/**
- * Tarjeta HITL de búsqueda online de auto-aprendizaje: muestra exactamente
- * qué temas se buscarían (máx. 5) y en qué fuentes antes de salir a internet.
- * Sin aprobación no hay búsqueda; caduca como el resto de tarjetas (30 min).
- */
-data class PendingEvolutionSearch(
-    val requestId: String,
-    val topics: List<String>,
-    val reasons: List<String> = emptyList(),
-    val sourceHints: List<String> = emptyList(),
-    val summary: String,
-    val warning: String,
-    val resolved: Boolean = false,
-    val approved: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
-)
-
 data class PendingCustomToolProposal(
     val proposalId: String,
     val tool: CustomToolDefinition,
     val resolved: Boolean = false,
-    val approved: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val approved: Boolean = false
 )
 
 data class ChatMessageUi(
@@ -386,7 +350,6 @@ data class ChatMessageUi(
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
     val pendingToolProposal: PendingCustomToolProposal? = null,
-    val pendingEvolutionSearch: PendingEvolutionSearch? = null,
     val pendingPhoneAction: PendingPhoneAction? = null,
     val ragTelemetry: RagTelemetry? = null,
     val userFeedback: Int = 0, // 0 = none, 1 = thumbs up, -1 = thumbs down
@@ -409,9 +372,9 @@ enum class KnowledgeSourceType(val displayName: String) {
 
 enum class KnowledgeSourceFilter(val label: String) {
     ALL("Todos"),
-    SEED("Base"),
-    LEARNED("Aprendido"),
-    MERGED("Fusionado")
+    SEED("SEED"),
+    LEARNED("APRENDIDO"),
+    MERGED("FUSIONADO")
 }
 
 data class KnowledgeArticleUi(
@@ -512,17 +475,13 @@ enum class EpisodicCategory(val displayName: String) {
     PREFERENCIA("Preferencia"),
     PERFIL("Perfil"),
     PROYECTO("Proyecto"),
-    CONTEXTO("Contexto"),
-    CORRECCION("Corrección");
+    CONTEXTO("Contexto");
 
     companion object {
         fun fromString(raw: String): EpisodicCategory {
-            // «CORRECCIÓN» con acento no debe degradarse a PREFERENCIA:
-            // perdería la prioridad máxima de la corrección.
-            val norm = normalizeCategoryName(raw)
             return entries.firstOrNull {
-                normalizeCategoryName(it.name) == norm ||
-                    normalizeCategoryName(it.displayName) == norm
+                it.name.equals(raw, ignoreCase = true) ||
+                    it.displayName.equals(raw, ignoreCase = true)
             } ?: PREFERENCIA
         }
     }

@@ -7,12 +7,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.util.Log
 import android.widget.RemoteViews
 import com.example.MainActivity
 import com.example.R
-
-private const val TAG = "AegisWidgetProvider"
 
 data class WidgetSnapshot(
     val level: Int = 1,
@@ -45,14 +42,14 @@ object WidgetStateCache {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_LEVEL, level.coerceAtLeast(1))
-            .putString(KEY_STAGE, stageName.ifBlank { "Núcleo Inicial" }.take(60))
+            .putString(KEY_STAGE, stageName.ifBlank { "Núcleo Inicial" })
             .apply()
     }
 
     fun writeMode(context: Context, engineLabel: String, isAirGap: Boolean) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_ENGINE, engineLabel.ifBlank { if (isAirGap) "SIN RED" else "AUTO" }.take(24))
+            .putString(KEY_ENGINE, engineLabel.ifBlank { if (isAirGap) "AIR-GAP" else "AUTO" })
             .putBoolean(KEY_AIR_GAP, isAirGap)
             .apply()
     }
@@ -61,9 +58,6 @@ object WidgetStateCache {
 /**
  * Home screen HUD widget displaying Aegis Core evolution level/stage and active engine mode,
  * with 3 PendingIntent (FLAG_IMMUTABLE) quick action buttons: Escribir, Modo Live, Evolucionar.
- *
- * Anti-crash: ningún fallo del widget (AppWidgetManager, RemoteViews o
- * SharedPreferences) debe propagarse a la app; se registra y se sigue.
  */
 class AegisWidgetProvider : AppWidgetProvider() {
 
@@ -72,12 +66,8 @@ class AegisWidgetProvider : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        runCatching {
-            for (appWidgetId in appWidgetIds) {
-                updateSingleWidget(context, appWidgetManager, appWidgetId)
-            }
-        }.onFailure { e ->
-            Log.e(TAG, "Error actualizando el widget", e)
+        for (appWidgetId in appWidgetIds) {
+            updateSingleWidget(context, appWidgetManager, appWidgetId)
         }
     }
 
@@ -102,16 +92,12 @@ class AegisWidgetProvider : AppWidgetProvider() {
         }
 
         fun refreshAll(context: Context) {
-            runCatching {
-                val appCtx = context.applicationContext
-                val manager = AppWidgetManager.getInstance(appCtx) ?: return@runCatching
-                val ids = manager.getAppWidgetIds(ComponentName(appCtx, AegisWidgetProvider::class.java))
-                if (ids.isEmpty()) return@runCatching
-                for (id in ids) {
-                    updateSingleWidget(appCtx, manager, id)
-                }
-            }.onFailure { e ->
-                Log.e(TAG, "Error refrescando el widget", e)
+            val appCtx = context.applicationContext
+            val manager = AppWidgetManager.getInstance(appCtx) ?: return
+            val ids = manager.getAppWidgetIds(ComponentName(appCtx, AegisWidgetProvider::class.java))
+            if (ids.isEmpty()) return
+            for (id in ids) {
+                updateSingleWidget(appCtx, manager, id)
             }
         }
 
@@ -120,41 +106,37 @@ class AegisWidgetProvider : AppWidgetProvider() {
             manager: AppWidgetManager,
             appWidgetId: Int
         ) {
-            runCatching {
-                val snap = WidgetStateCache.read(context)
-                val views = RemoteViews(context.packageName, R.layout.aegis_widget)
+            val snap = WidgetStateCache.read(context)
+            val views = RemoteViews(context.packageName, R.layout.aegis_widget)
 
-                views.setTextViewText(R.id.widget_title, "AEGIS CORE")
-                views.setTextViewText(R.id.widget_stage, "Nv.${snap.level} · ${snap.stageName.take(40)}")
+            views.setTextViewText(R.id.widget_title, "AEGIS CORE")
+            views.setTextViewText(R.id.widget_stage, "Nv.${snap.level} · ${snap.stageName}")
 
-                val badgeText = if (snap.isAirGap) "SIN RED" else snap.engineLabel.uppercase().take(16)
-                views.setTextViewText(R.id.widget_mode_badge, badgeText)
-                views.setTextColor(
-                    R.id.widget_mode_badge,
-                    if (snap.isAirGap) Color.parseColor("#FFB74D") else Color.parseColor("#00F5D4")
-                )
+            val badgeText = if (snap.isAirGap) "AIR-GAP" else snap.engineLabel.uppercase()
+            views.setTextViewText(R.id.widget_mode_badge, badgeText)
+            views.setTextColor(
+                R.id.widget_mode_badge,
+                if (snap.isAirGap) Color.parseColor("#FFB74D") else Color.parseColor("#00F5D4")
+            )
 
-                views.setOnClickPendingIntent(
-                    R.id.widget_root,
-                    buildActionPendingIntent(context, 200, MainActivity.WIDGET_ACTION_ASK)
-                )
-                views.setOnClickPendingIntent(
-                    R.id.widget_btn_ask,
-                    buildActionPendingIntent(context, 201, MainActivity.WIDGET_ACTION_ASK)
-                )
-                views.setOnClickPendingIntent(
-                    R.id.widget_btn_live,
-                    buildActionPendingIntent(context, 202, MainActivity.WIDGET_ACTION_LIVE)
-                )
-                views.setOnClickPendingIntent(
-                    R.id.widget_btn_evolve,
-                    buildActionPendingIntent(context, 203, MainActivity.WIDGET_ACTION_EVOLVE)
-                )
+            views.setOnClickPendingIntent(
+                R.id.widget_root,
+                buildActionPendingIntent(context, 200, MainActivity.WIDGET_ACTION_ASK)
+            )
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_ask,
+                buildActionPendingIntent(context, 201, MainActivity.WIDGET_ACTION_ASK)
+            )
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_live,
+                buildActionPendingIntent(context, 202, MainActivity.WIDGET_ACTION_LIVE)
+            )
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_evolve,
+                buildActionPendingIntent(context, 203, MainActivity.WIDGET_ACTION_EVOLVE)
+            )
 
-                manager.updateAppWidget(appWidgetId, views)
-            }.onFailure { e ->
-                Log.e(TAG, "Error actualizando el widget $appWidgetId", e)
-            }
+            manager.updateAppWidget(appWidgetId, views)
         }
 
         private fun buildActionPendingIntent(
@@ -163,7 +145,6 @@ class AegisWidgetProvider : AppWidgetProvider() {
             widgetAction: String
         ): PendingIntent {
             val intent = Intent(context, MainActivity::class.java).apply {
-                action = "com.example.widget.action.$widgetAction"
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 putExtra(MainActivity.EXTRA_WIDGET_ACTION, widgetAction)
             }

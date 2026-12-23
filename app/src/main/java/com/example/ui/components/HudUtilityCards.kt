@@ -3,7 +3,6 @@ package com.example.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -343,7 +342,7 @@ fun PermissionEscalationCard(
                             .weight(1f)
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button, onClick = onReject)
+                            .clickable(onClick = onReject)
                             .testTag("reject_permission_button"),
                         shape = RoundedCornerShape(10.dp),
                         color = GraphiteElevated,
@@ -356,7 +355,7 @@ fun PermissionEscalationCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = null,
+                                contentDescription = "Cancelar permiso",
                                 tint = ThreatCrimson,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -372,7 +371,7 @@ fun PermissionEscalationCard(
                             .weight(1f)
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button, onClick = onApprove)
+                            .clickable(onClick = onApprove)
                             .testTag("approve_permission_button"),
                         shape = RoundedCornerShape(10.dp),
                         color = AegisCyan,
@@ -385,7 +384,7 @@ fun PermissionEscalationCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
+                                contentDescription = "Autorizar permiso",
                                 tint = VoidBlack,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -433,7 +432,7 @@ fun HarvestProgressHudCard(progress: HarvestProgressSummary) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (progress.isFinished) "APRENDIZAJE COMPLETADO" else "APRENDIENDO…",
+                    text = if (progress.isFinished) "COSECHA COMPLETADA" else "APRENDIENDO EN LOTES",
                     style = MaterialTheme.typography.labelSmall,
                     color = accent,
                     fontWeight = FontWeight.Bold
@@ -546,15 +545,15 @@ fun ToolProposalPreviewCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.AutoFixHigh,
-                        contentDescription = null,
+                        contentDescription = "Propuesta ToolForge",
                         tint = headerAccent,
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
                         text = when {
-                            proposal.resolved && proposal.approved -> "HERRAMIENTA GUARDADA"
+                            proposal.resolved && proposal.approved -> "HERRAMIENTA GUARDADA OFFLINE"
                             proposal.resolved -> "PROPUESTA CANCELADA"
-                            else -> "HERRAMIENTA PROPUESTA"
+                            else -> "VISTA PREVIA · SIN EVAL()"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = headerAccent,
@@ -612,7 +611,7 @@ fun ToolProposalPreviewCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = "REGLA O FÓRMULA",
+                        text = "REGLA / FÓRMULA VALIDADA",
                         style = MaterialTheme.typography.labelSmall,
                         color = NeuralEmerald
                     )
@@ -635,7 +634,7 @@ fun ToolProposalPreviewCard(
                 ) {
                     tool.checklistItems.forEach { item ->
                         Text(
-                            text = "• $item",
+                            text = "[ ] $item",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
                         )
@@ -645,7 +644,7 @@ fun ToolProposalPreviewCard(
 
             if (tool.outputTemplate.isNotBlank()) {
                 Text(
-                    text = "Resultado: ${tool.outputTemplate}",
+                    text = "Salida: ${tool.outputTemplate}",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
@@ -661,7 +660,7 @@ fun ToolProposalPreviewCard(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button, onClick = onReject)
+                            .clickable(onClick = onReject)
                             .testTag("reject_tool_proposal_button"),
                         shape = RoundedCornerShape(10.dp),
                         color = GraphiteElevated,
@@ -674,7 +673,7 @@ fun ToolProposalPreviewCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = null,
+                                contentDescription = "Cancelar herramienta",
                                 tint = ThreatCrimson,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -691,7 +690,7 @@ fun ToolProposalPreviewCard(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button, onClick = onApprove)
+                            .clickable(onClick = onApprove)
                             .testTag("approve_tool_proposal_button"),
                         shape = RoundedCornerShape(10.dp),
                         color = NeuralEmerald,
@@ -704,141 +703,12 @@ fun ToolProposalPreviewCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
+                                contentDescription = "Guardar herramienta offline",
                                 tint = VoidBlack,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = " Guardar herramienta",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = VoidBlack,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * Tarjeta de confirmación de búsqueda online de auto-aprendizaje: lista los
- * temas exactos y exige el «sí» de Eduardo antes de salir a internet.
- */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun EvolutionSearchConfirmationCard(
-    pending: com.example.data.model.PendingEvolutionSearch,
-    onApprove: () -> Unit,
-    onReject: () -> Unit
-) {
-    val accent = when {
-        pending.resolved && pending.approved -> NeuralEmerald
-        pending.resolved -> ThreatCrimson
-        else -> GuardAmber
-    }
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("evolution_search_confirmation_card"),
-        shape = RoundedCornerShape(14.dp),
-        color = accent.copy(alpha = 0.08f),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f))
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                text = when {
-                    pending.resolved && pending.approved -> "BÚSQUEDA APROBADA"
-                    pending.resolved -> "BÚSQUEDA CANCELADA"
-                    else -> "¿BUSCO ESTO FUERA?"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = accent,
-                fontWeight = FontWeight.Bold
-            )
-            pending.topics.forEachIndexed { idx, topic ->
-                val reason = pending.reasons.getOrNull(idx).orEmpty()
-                val source = pending.sourceHints.getOrNull(idx).orEmpty()
-                Text(
-                    text = buildString {
-                        append("${idx + 1}. $topic")
-                        if (source.isNotBlank()) append(" · $source")
-                        if (reason.isNotBlank()) append("\n   $reason")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextPrimary
-                )
-            }
-            Text(
-                text = pending.warning,
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSecondary
-            )
-            if (!pending.resolved) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button, onClick = onReject)
-                            .testTag("reject_evolution_search_button"),
-                        shape = RoundedCornerShape(10.dp),
-                        color = GraphiteElevated,
-                        border = BorderStroke(1.dp, StructuralBorder)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = null,
-                                tint = ThreatCrimson,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = " No, no busques",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                    Surface(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button, onClick = onApprove)
-                            .testTag("approve_evolution_search_button"),
-                        shape = RoundedCornerShape(10.dp),
-                        color = NeuralEmerald,
-                        border = BorderStroke(1.dp, NeuralEmerald)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                tint = VoidBlack,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = " Sí, busca",
+                                text = " Guardar herramienta offline",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = VoidBlack,
                                 fontWeight = FontWeight.Bold,

@@ -11,8 +11,6 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.example.data.local.AegisDatabase
 import com.example.data.local.WhatsAppMessageEntity
-import com.example.data.model.ConnectorType
-import com.example.data.model.PermissionMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,11 +23,6 @@ import java.util.Calendar
  * Real local-only WhatsApp / WhatsApp Business Notification Listener.
  * Captures incoming message notifications strictly on-device into Room (`whatsapp_messages`).
  * Never transmits notification contents to external servers automatically.
- *
- * Capture is fail-closed: nothing is stored while Air-Gap mode is active or
- * while the WhatsApp connector is disconnected / has no read permission,
- * even if the system notification access is still granted. Revoking the
- * system access itself is only possible in Android Settings.
  */
 class WhatsAppNotificationListener : NotificationListenerService() {
 
@@ -39,76 +32,43 @@ class WhatsAppNotificationListener : NotificationListenerService() {
     private var lastPruneMs: Long = 0L
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        // Nunca lanza: este callback lo invoca el sistema y una excepción
-        // aquí (extras raros, Bundle corrupto, etc.) tumbaría la app.
-        // Etiqueta explícita para no confundir estos retornos con los del
-        // runCatching interno de la corrutina de inserción.
-        runCatching posted@{
-            val statusBar = sbn ?: return@posted
-            val pkg = statusBar.packageName ?: return@posted
-            if (pkg !in SUPPORTED_PACKAGES) return@posted
+        val statusBar = sbn ?: return
+        val pkg = statusBar.packageName ?: return
+        if (pkg !in SUPPORTED_PACKAGES) return
 
-            // Air-Gap: do not even parse notification contents.
-            if (isAirGapped()) return@posted
+        val notification = statusBar.notification ?: return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
-            val notification = statusBar.notification ?: return@posted
-            if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return@posted
+        val extras = notification.extras ?: return
+        val parsed = extractMessageFromExtras(extras) ?: return
 
-            val extras = notification.extras ?: return@posted
-            val parsed = extractMessageFromExtras(extras) ?: return@posted
+        val timestamp = statusBar.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val dedupKey = buildDedupKey(
+            packageName = pkg,
+            chatTitle = parsed.chatTitle,
+            sender = parsed.sender,
+            body = parsed.body,
+            timestampMs = timestamp
+        )
 
-            val timestamp = statusBar.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
-            val dedupKey = buildDedupKey(
-                packageName = pkg,
-                chatTitle = parsed.chatTitle,
-                sender = parsed.sender,
-                body = parsed.body,
-                timestampMs = timestamp
-            )
+        val entity = WhatsAppMessageEntity(
+            sender = parsed.sender.take(120),
+            chatTitle = parsed.chatTitle.take(140),
+            body = parsed.body.take(1200),
+            packageName = pkg,
+            timestampMs = timestamp,
+            dedupKey = dedupKey
+        )
 
-            val entity = WhatsAppMessageEntity(
-                sender = parsed.sender.take(120),
-                chatTitle = parsed.chatTitle.take(140),
-                body = parsed.body.take(1200),
-                packageName = pkg,
-                timestampMs = timestamp,
-                dedupKey = dedupKey
-            )
-
-            serviceScope.launch {
-                runCatching {
-                    // Re-check at insert time: the user may have enabled Air-Gap or
-                    // disconnected WhatsApp between posting and this coroutine.
-                    if (isAirGapped()) return@runCatching
-                    val db = AegisDatabase.getInstance(applicationContext)
-                    val config = db.connectorDao().getByKey(ConnectorType.WHATSAPP.name)
-                    val captureAllowed = config != null &&
-                        config.isConnected &&
-                        PermissionMode.fromString(config.permissionMode).allowsRead()
-                    if (!captureAllowed) return@runCatching
-
-                    val dao = db.whatsAppMessageDao()
-                    dao.insertIgnore(entity)
-                    val now = System.currentTimeMillis()
-                    if (now - lastPruneMs >= PRUNE_INTERVAL_MS) {
-                        lastPruneMs = now
-                        dao.pruneOlderThan(now - RETENTION_MS)
-                    }
-                }
-            }
-        }
-    }
-
-    override fun onListenerConnected() {
-        super.onListenerConnected()
-        // Poda de caducados aunque no llegue ningún mensaje nuevo: sin esto,
-        // los mensajes viejos podían quedarse más de la retención si WhatsApp
-        // dejaba de notificar. Solo borra; no captura nada.
         serviceScope.launch {
             runCatching {
-                AegisDatabase.getInstance(applicationContext)
-                    .whatsAppMessageDao()
-                    .pruneOlderThan(System.currentTimeMillis() - RETENTION_MS)
+                val dao = AegisDatabase.getInstance(applicationContext).whatsAppMessageDao()
+                dao.insertIgnore(entity)
+                val now = System.currentTimeMillis()
+                if (now - lastPruneMs >= PRUNE_INTERVAL_MS) {
+                    lastPruneMs = now
+                    dao.pruneOlderThan(now - RETENTION_MS)
+                }
             }
         }
     }
@@ -117,13 +77,6 @@ class WhatsAppNotificationListener : NotificationListenerService() {
         serviceScope.cancel()
         super.onDestroy()
     }
-
-    private fun isAirGapped(): Boolean =
-        runCatching {
-            applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_AIR_GAPPED, false)
-        }.getOrDefault(true) // fail closed if prefs cannot be read
 
     private data class ParsedWhatsAppMessage(
         val sender: String,
@@ -154,30 +107,20 @@ class WhatsAppNotificationListener : NotificationListenerService() {
             if (isUsefulBody(msgText)) {
                 val chat = convTitle.ifBlank { rawTitle }.ifBlank { "WhatsApp" }
                 val sender = msgSender.ifBlank { rawTitle }.ifBlank { chat }
-                return ParsedWhatsAppMessage(sender = sender.take(120), chatTitle = chat.take(140), body = msgText.take(1200))
+                return ParsedWhatsAppMessage(sender = sender, chatTitle = chat, body = msgText)
             }
         }
 
-        var body = bigText.ifBlank { plainText }
-        if (!isUsefulBody(body)) {
-            val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
-                ?.mapNotNull { it?.toString()?.trim()?.takeIf { line -> isUsefulBody(line) } }
-                .orEmpty()
-            body = lines.lastOrNull().orEmpty()
-        }
+        val body = bigText.ifBlank { plainText }
         if (!isUsefulBody(body)) return null
 
         val chat = convTitle.ifBlank { rawTitle }.ifBlank { "WhatsApp" }
         val sender = rawTitle.ifBlank { chat }
-        return ParsedWhatsAppMessage(sender = sender.take(120), chatTitle = chat.take(140), body = body.take(1200))
+        return ParsedWhatsAppMessage(sender = sender, chatTitle = chat, body = body)
     }
 
     companion object {
         val SUPPORTED_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
-
-        // Must match PreferencesManager (its constants are private there).
-        private const val PREFS_NAME = "aegis_core_prefs"
-        private const val KEY_AIR_GAPPED = "air_gapped_mode"
         private const val RETENTION_MS = 7L * 24L * 60L * 60L * 1000L
         private const val PRUNE_INTERVAL_MS = 60L * 60L * 1000L
 
@@ -218,34 +161,23 @@ class WhatsAppNotificationListener : NotificationListenerService() {
             return cal.timeInMillis
         }
 
-        fun isEnabled(context: Context): Boolean = runCatching {
+        fun isEnabled(context: Context): Boolean {
             val flat = Settings.Secure.getString(
                 context.contentResolver,
                 "enabled_notification_listeners"
             ) ?: return false
-            val target = ComponentName(context, WhatsAppNotificationListener::class.java)
+            val target = ComponentName(context, WhatsAppNotificationListener::class.java).flattenToString()
             return flat.split(':').any { entry ->
-                val parsed = ComponentName.unflattenFromString(entry)
-                parsed != null &&
-                    parsed.packageName == target.packageName &&
-                    parsed.className == target.className
+                entry.equals(target, ignoreCase = true) ||
+                    entry.contains(WhatsAppNotificationListener::class.java.name)
             }
-        }.getOrDefault(false)
+        }
 
         fun openSettings(context: Context) {
             val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             runCatching { context.startActivity(intent) }
-                .onFailure {
-                    // Algunos fabricantes no exponen esa pantalla: Ajustes general.
-                    runCatching {
-                        context.startActivity(
-                            Intent(Settings.ACTION_SETTINGS)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
-                    }
-                }
         }
     }
 }

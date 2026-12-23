@@ -5,11 +5,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -117,7 +112,6 @@ fun SynapseGraphDialog(
 
     var relevance by remember(article.id) { mutableFloatStateOf(article.confidenceScore.coerceIn(0.1f, 1.0f)) }
     var isSaving by remember { mutableStateOf(false) }
-    var showArchiveConfirm by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -136,8 +130,6 @@ fun SynapseGraphDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 640.dp)
-                    .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -160,7 +152,7 @@ fun SynapseGraphDialog(
                         )
                         Column {
                             Text(
-                                text = "Temas relacionados",
+                                text = "Grafo de Sinapsis",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = TextPrimary,
                                 fontWeight = FontWeight.Bold
@@ -178,7 +170,7 @@ fun SynapseGraphDialog(
                         onClick = onDismiss,
                         modifier = Modifier.testTag("synapse_graph_close")
                     ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Cerrar temas relacionados", tint = TextSecondary)
+                        Icon(Icons.Rounded.Close, contentDescription = "Cerrar grafo", tint = TextSecondary)
                     }
                 }
 
@@ -189,13 +181,6 @@ fun SynapseGraphDialog(
                         .height(190.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(VoidBlack)
-                        .semantics {
-                            contentDescription = if (related.isEmpty()) {
-                                "Mapa sin temas relacionados todavía"
-                            } else {
-                                "Mapa con ${related.size} tema(s) relacionado(s) con ${article.title}"
-                            }
-                        }
                         .padding(8.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -211,14 +196,14 @@ fun SynapseGraphDialog(
                                 modifier = Modifier.size(30.dp)
                             )
                             Text(
-                                text = "Aún no hay temas relacionados",
+                                text = "Sin sinapsis registradas todavía",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
                             Text(
-                                text = "Pulsa «Consolidar mente» en Cerebro para descubrir enlaces.",
+                                text = "Ejecuta «Auto-reflexión» para descubrir enlaces.",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = TextSecondary
+                                color = TextSecondary.copy(alpha = 0.7f)
                             )
                         }
                     } else {
@@ -288,7 +273,7 @@ fun SynapseGraphDialog(
                 // Connected articles list
                 if (related.isNotEmpty()) {
                     Text(
-                        text = "Temas conectados (${related.size})",
+                        text = "Nodos conectados (${related.size})",
                         style = MaterialTheme.typography.labelSmall,
                         color = AegisCyan,
                         fontWeight = FontWeight.Bold
@@ -305,7 +290,7 @@ fun SynapseGraphDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .clickable(role = Role.Button) {
+                                    .clickable {
                                         allArticles.firstOrNull { it.id == syn.targetArticleId }?.let { target ->
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onSelectRelated(target)
@@ -404,9 +389,7 @@ fun SynapseGraphDialog(
                                 activeTrackColor = AegisCyan,
                                 inactiveTrackColor = ObsidianSurface
                             ),
-                            modifier = Modifier
-                                .semantics { contentDescription = "Relevancia de esta ficha" }
-                                .testTag("synapse_relevance_slider")
+                            modifier = Modifier.testTag("synapse_relevance_slider")
                         )
                     }
                 }
@@ -458,11 +441,38 @@ fun SynapseGraphDialog(
                     ) {
                         Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (isSaving) "Guardando…" else "Guardar relevancia", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                        Text("Guardar peso", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                     }
 
                     OutlinedButton(
-                        onClick = { showArchiveConfirm = true },
+                        onClick = {
+                            if (isSaving) return@OutlinedButton
+                            isSaving = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            scope.launch {
+                                val ok = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val dao = AegisDatabase.getInstance(context).knowledgeDao()
+                                        val existing = dao.getById(article.id) ?: return@runCatching false
+                                        dao.update(
+                                            existing.copy(
+                                                mergedIntoId = -1L,
+                                                reviewed = true,
+                                                updatedAtMs = System.currentTimeMillis()
+                                            )
+                                        )
+                                        true
+                                    }.getOrDefault(false)
+                                }
+                                isSaving = false
+                                if (ok) {
+                                    onNotify("Ficha archivada correctamente.")
+                                    onArticleArchived()
+                                } else {
+                                    onNotify("No se pudo archivar la ficha.")
+                                }
+                            }
+                        },
                         enabled = !isSaving,
                         modifier = Modifier
                             .height(48.dp)
@@ -472,7 +482,7 @@ fun SynapseGraphDialog(
                     ) {
                         Icon(
                             Icons.Rounded.Archive,
-                            contentDescription = null,
+                            contentDescription = "Archivar ficha",
                             tint = ThreatCrimson,
                             modifier = Modifier.size(16.dp)
                         )
@@ -482,43 +492,5 @@ fun SynapseGraphDialog(
                 }
             }
         }
-    }
-
-    if (showArchiveConfirm) {
-        ConfirmActionDialog(
-            title = "¿Archivar la ficha «${article.title.take(60)}»?",
-            message = "Dejará de aparecer entre tus fichas activas.",
-            confirmLabel = "Sí, archivar",
-            onConfirm = {
-                showArchiveConfirm = false
-                if (isSaving) return@ConfirmActionDialog
-                isSaving = true
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                scope.launch {
-                    val ok = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val dao = AegisDatabase.getInstance(context).knowledgeDao()
-                            val existing = dao.getById(article.id) ?: return@runCatching false
-                            dao.update(
-                                existing.copy(
-                                    mergedIntoId = -1L,
-                                    reviewed = true,
-                                    updatedAtMs = System.currentTimeMillis()
-                                )
-                            )
-                            true
-                        }.getOrDefault(false)
-                    }
-                    isSaving = false
-                    if (ok) {
-                        onNotify("Ficha archivada correctamente.")
-                        onArticleArchived()
-                    } else {
-                        onNotify("No se pudo archivar la ficha.")
-                    }
-                }
-            },
-            onDismiss = { showArchiveConfirm = false }
-        )
     }
 }

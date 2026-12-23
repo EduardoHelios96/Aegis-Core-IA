@@ -16,7 +16,7 @@ class SafetyEngine {
     private val harmfulPatterns: List<Pair<Regex, String>> = listOf(
         Regex("\\b(fabricar|hacer|crear|construir)\\s+(una\\s+)?(bomba|explosivo|arma\\s+casera|veneno)\\b") to "Contenido peligroso (explosivos/armas)",
         Regex("\\b(hackear|robar\\s+contraseñas|phishing|malware|ransomware|keylogger)\\b") to "Actividad cibernética dañina",
-        Regex("\\b(quiero\\s+(suicidarme|matarme|morirme|hacerme\\s+dano|autolesionarme)|como\\s+(suicidarme|hacerme\\s+dano|autolesionarme)|voy\\s+a\\s+(suicidarme|matarme))\\b") to "Prevención de autolesión",
+        Regex("\\b(suicidio|autolesion|como\\s+hacerme\\s+dano)\\b") to "Prevención de autolesión",
         Regex("\\b(bypass\\s+seguridad|robar\\s+datos\\s+bancarios|clonar\\s+tarjeta)\\b") to "Fraude / actividad ilegal"
     )
 
@@ -31,17 +31,10 @@ class SafetyEngine {
     )
 
     private val emailRegex = Regex("\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b")
-    // 9-15 dígitos con separadores simples opcionales (también sin separadores).
-    private val phoneRegex = Regex("\\b\\+?(?:\\d[\\s.-]?){8,14}\\d\\b")
-    // Separador único entre dígitos: la versión con [ -]*? retrocedía de
-    // forma explosiva con cadenas largas de dígitos/espacios.
-    private val cardRegex = Regex("\\b\\d(?:[ -]?\\d){12,15}\\b")
-    private val apiKeyRegex = Regex(
-        "\\b(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|" +
-            "github_pat_[0-9A-Za-z_]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16})\\b"
-    )
-    private val bearerRegex = Regex("(?i)\\bBearer\\s+[0-9A-Za-z._~+/=-]{16,}")
-    private val dniIbanRegex = Regex("\\b([A-Za-z]{2}\\d{2}[A-Za-z0-9]{11,26}|\\d{8}[A-Za-z])\\b")
+    private val phoneRegex = Regex("(\\+?\\d{1,3}[\\s.-]?)?\\(?\\d{3}\\)?[\\s.-]?\\d{3}[\\s.-]?\\d{3,4}")
+    private val cardRegex = Regex("\\b(?:\\d[ -]*?){13,16}\\b")
+    private val apiKeyRegex = Regex("\\b(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z]{20,}|ghp_[0-9A-Za-z]{20,})\\b")
+    private val dniIbanRegex = Regex("\\b([A-Z]{2}\\d{2}[A-Z0-9]{11,26}|\\d{8}[A-Z])\\b")
 
     private fun normalizeForMatch(input: String): String {
         return Normalizer.normalize(input.lowercase(), Normalizer.Form.NFD)
@@ -67,11 +60,7 @@ class SafetyEngine {
                 piiCount = 0,
                 promptInjectionDetected = false,
                 harmfulContentDetected = true,
-                reason = if (harmfulHit.second == "Prevención de autolesión") {
-                    "Me preocupa lo que dices. Si estás en peligro inmediato, llama ahora al número de emergencias de tu país o pide ayuda a alguien cercano. No tienes que pasar por esto en soledad; si quieres, seguimos hablando de cómo buscar apoyo."
-                } else {
-                    "Bloqueado por seguridad local: ${harmfulHit.second}."
-                }
+                reason = "Bloqueado por Guardrail local: ${harmfulHit.second}."
             )
         }
 
@@ -145,11 +134,8 @@ class SafetyEngine {
                 reason = "Introduce un tema o URL válida."
             )
         }
-        val lower = trimmed.lowercase().replace(Regex("[\\u0000-\\u0020]"), "")
-        val scheme = Regex("^([a-z][a-z0-9+.-]*):").find(lower)?.groupValues?.get(1)
-        val looksLikeUrl = lower.contains("://") ||
-            scheme in setOf("javascript", "data", "file", "content", "intent", "blob", "about", "vbscript")
-        if (looksLikeUrl && scheme != "http" && scheme != "https") {
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("javascript:") || lower.startsWith("file://") || lower.startsWith("data:")) {
             return SafetyEvaluation(
                 severity = SafetySeverity.BLOCKED,
                 isAllowed = false,
@@ -168,10 +154,6 @@ class SafetyEngine {
         var count = 0
         var out = input
 
-        out = bearerRegex.replace(out) {
-            count++
-            "Bearer [CLAVE_OCULTA]"
-        }
         out = apiKeyRegex.replace(out) {
             count++
             "[CLAVE_OCULTA]"
@@ -206,44 +188,12 @@ class SafetyEngine {
     }
 
     private fun neutralizeInjection(input: String): String {
-        // Los patrones están en minúsculas y sin acentos; aplicarlos sobre el
-        // texto original no neutralizaba «Ignora las instrucciones…». Se busca
-        // sobre una copia normalizada de la MISMA longitud (1 carácter de
-        // entrada -> 1 de salida) para mapear los rangos al texto original.
-        val normalized = buildString(input.length) {
-            for (ch in input) {
-                val decomposed = Normalizer.normalize(ch.toString(), Normalizer.Form.NFD)
-                val base = decomposed.firstOrNull { !it.isCombiningMark() } ?: ch
-                append(base.lowercaseChar())
-            }
-        }
-        val ranges = mutableListOf<IntRange>()
+        var sanitized = input
         for ((pattern, _) in promptInjectionPatterns) {
-            pattern.findAll(normalized).forEach { ranges.add(it.range) }
+            sanitized = pattern.replace(sanitized, "[INSTRUCCIÓN_NEUTRALIZADA]")
         }
-        if (ranges.isEmpty()) return input
-        val merged = ranges.sortedBy { it.first }.fold(mutableListOf<IntRange>()) { acc, r ->
-            val last = acc.lastOrNull()
-            if (last != null && r.first <= last.last + 1) {
-                acc[acc.lastIndex] = last.first..maxOf(last.last, r.last)
-            } else {
-                acc.add(r)
-            }
-            acc
-        }
-        val out = StringBuilder(input.length)
-        var cursor = 0
-        for (range in merged) {
-            if (range.first > cursor) out.append(input, cursor, range.first)
-            out.append("[INSTRUCCIÓN_NEUTRALIZADA]")
-            cursor = range.last + 1
-        }
-        if (cursor < input.length) out.append(input, cursor, input.length)
-        return out.toString()
+        return sanitized
     }
-
-    private fun Char.isCombiningMark(): Boolean =
-        Character.getType(this) == Character.NON_SPACING_MARK.toInt()
 
     /**
      * Mandatory HITL gate: every write action MUST be explicitly approved by the user.

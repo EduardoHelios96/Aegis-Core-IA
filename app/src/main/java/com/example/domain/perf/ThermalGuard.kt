@@ -21,7 +21,7 @@ data class ThermalGuardStatus(
  * Guardia térmica y energética para Snapdragon / Redmagic.
  *
  * Regla de protección:
- * - Si la batería es `<= 20%` (sin cargar) O el estado térmico es `THERMAL_STATUS_MODERATE` o superior:
+ * - Si la batería es `< 20%` (sin cargar) O el estado térmico es `THERMAL_STATUS_MODERATE` o superior:
  *   pospone automáticamente `AutonomousLearningWorker`, limita vectorización en segundo plano
  *   y reduce animaciones del HUD.
  */
@@ -59,9 +59,7 @@ object ThermalGuard {
             else -> "Desconocido"
         }
 
-        // <= umbral y también al 0%: antes `1 until 20` dejaba sin freno
-        // justo la batería agotada y discrepaba del ResourceGovernor (<=20).
-        val lowBatteryUnplugged = batteryPercent in 0..LOW_BATTERY_THRESHOLD_PCT && !isCharging
+        val lowBatteryUnplugged = batteryPercent in 1 until LOW_BATTERY_THRESHOLD_PCT && !isCharging
         val hotDevice = thermalStatusCode >= PowerManager.THERMAL_STATUS_MODERATE
         val shouldThrottle = lowBatteryUnplugged || hotDevice
 
@@ -96,8 +94,7 @@ object ThermalGuard {
             val pct = if (level >= 0 && scale > 0) {
                 ((level * 100) / scale).coerceIn(0, 100)
             } else {
-                bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-                    ?.takeIf { it in 0..100 } ?: 100
+                bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.coerceIn(0, 100) ?: 100
             }
             val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||

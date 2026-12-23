@@ -142,19 +142,18 @@ class EngineCircuitBreaker(
         fun isTripWorthyError(message: String?): Boolean {
             if (message.isNullOrBlank()) return true
             val lower = message.lowercase()
-            // Palabras/códigos completos: «rate» dentro de «generated» o un
-            // «500» dentro de un conteo de tokens no deben abrir el circuito.
-            return Regex("\\b(?:429|500|503)\\b").containsMatchIn(lower) ||
+            return lower.contains("429") ||
                 lower.contains("quota") ||
-                lower.contains("rate limit") ||
-                lower.contains("too many requests") ||
+                lower.contains("rate") ||
                 lower.contains("timeout") ||
                 lower.contains("timed out") ||
-                lower.contains("connection") ||
+                lower.contains("connect") ||
                 lower.contains("network") ||
                 lower.contains("unable to resolve host") ||
                 lower.contains("unknownhost") ||
                 lower.contains("ioexception") ||
+                lower.contains("503") ||
+                lower.contains("500") ||
                 lower.contains("unavailable") ||
                 lower.contains("no está configurado") ||
                 lower.contains("sin conexión") ||

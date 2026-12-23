@@ -1,5 +1,6 @@
 package com.example
 
+import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,7 +10,6 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -60,8 +60,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.AppTab
@@ -131,26 +131,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun captureWidgetIntent(intent: Intent?) {
-        // La actividad es exportada: un extra con tipo inesperado de otra
-        // app no debe tumbar el arranque.
-        val action = runCatching { intent?.getStringExtra(EXTRA_WIDGET_ACTION) }
-            .getOrNull() ?: return
+        val action = intent?.getStringExtra(EXTRA_WIDGET_ACTION) ?: return
         pendingWidgetAction = System.currentTimeMillis() to action
-        intent?.removeExtra(EXTRA_WIDGET_ACTION)
+        intent.removeExtra(EXTRA_WIDGET_ACTION)
     }
 
     private fun captureSharedImageIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND) return
         val mime = intent.type.orEmpty()
         if (!mime.startsWith("image/", ignoreCase = true)) return
-        val uri: Uri? = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-            }
-        }.getOrNull()
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
         if (uri != null) {
             pendingSharedImageUri = System.currentTimeMillis() to uri
             intent.removeExtra(Intent.EXTRA_STREAM)
@@ -202,6 +197,7 @@ class MainActivity : ComponentActivity() {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 enterPictureInPictureMode(buildLivePipParams(autoEnter = true))
+                true
             } else {
                 false
             }
@@ -300,19 +296,17 @@ private fun AegisCoreApp(
             MainActivity.WIDGET_ACTION_ASK -> {
                 viewModel.selectTab(AppTab.AGENT)
             }
-            MainActivity.WIDGET_ACTION_LIVE,
-            MainActivity.WIDGET_ACTION_VOICE -> {
-                // No abrir el modo de voz solo por un extra de intent: esta
-                // actividad es exportada y otra app podría dispararlo. El
-                // usuario confirma tocando el micrófono en la pantalla.
+            MainActivity.WIDGET_ACTION_LIVE -> {
                 viewModel.selectTab(AppTab.AGENT)
-                viewModel.showNotice("Toca el micrófono para hablar con Aegis.")
+                viewModel.openLiveMode()
             }
             MainActivity.WIDGET_ACTION_EVOLVE -> {
-                // Tampoco autoenviar «evoluciona»: podría disparar búsquedas
-                // en línea sin que el usuario lo pida en ese momento.
                 viewModel.selectTab(AppTab.AGENT)
-                viewModel.showNotice("Escribe «evoluciona» en el chat si quieres que me revise y aprenda.")
+                viewModel.sendMessage("evoluciona", speakInLive = false)
+            }
+            MainActivity.WIDGET_ACTION_VOICE -> {
+                viewModel.selectTab(AppTab.AGENT)
+                viewModel.openLiveMode()
             }
         }
         onConsumeWidgetAction()
@@ -326,12 +320,6 @@ private fun AegisCoreApp(
 
     LaunchedEffect(isLiveModeOpen) {
         onLiveModeChanged(isLiveModeOpen)
-    }
-
-    // Atrás desde Cerebro/Conectores/Seguridad vuelve a Agente antes de salir
-    // de la app. En Modo Live manda el BackHandler propio del overlay.
-    BackHandler(enabled = !isLiveModeOpen && !isInPipMode && selectedTab != AppTab.AGENT) {
-        viewModel.selectTab(AppTab.AGENT)
     }
 
     LaunchedEffect(isInPipMode) {
@@ -348,16 +336,37 @@ private fun AegisCoreApp(
         }
     }
 
-
-    val triggerCameraSafe = {
-        viewModel.toggleCameraHud {
-            // TakePicturePreview delega en la app de cámara del sistema:
-            // no necesita permiso CAMERA propio.
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
             try {
                 cameraPreviewLauncher.launch(null)
             } catch (_: Exception) {
                 viewModel.stopCameraHud()
-                viewModel.showNotice("Cámara no disponible en este dispositivo.")
+                viewModel.showNotice("Cámara no disponible en este emulador.")
+            }
+        } else {
+            viewModel.stopCameraHud()
+            viewModel.showNotice("Permiso de cámara del sistema denegado.")
+        }
+    }
+
+    val triggerCameraSafe = {
+        viewModel.toggleCameraHud {
+            val hasSysPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasSysPerm) {
+                try {
+                    cameraPreviewLauncher.launch(null)
+                } catch (_: Exception) {
+                    viewModel.stopCameraHud()
+                    viewModel.showNotice("Cámara no disponible en este emulador.")
+                }
+            } else {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
             }
         }
     }
@@ -411,8 +420,7 @@ private fun AegisCoreApp(
                                             Text(
                                                 text = tab.label,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                                maxLines = 1
                                             )
                                         },
                                         colors = NavigationBarItemDefaults.colors(
@@ -470,7 +478,6 @@ private fun AegisCoreApp(
                                 onResolveHitl = viewModel::resolveHitl,
                                 onResolvePermissionChange = viewModel::resolvePermissionChange,
                                 onResolveToolProposal = viewModel::resolveToolProposal,
-                                onResolveEvolutionSearch = viewModel::resolveEvolutionSearch,
                                 onResolvePhoneAction = viewModel::resolvePhoneAction,
                                 onInlineAction = viewModel::handleInlineAction,
                                 onNavigateTab = viewModel::selectTab,
@@ -534,7 +541,6 @@ private fun AegisCoreApp(
                                 isEcoMode = effectiveResourceConfig.profile == com.example.data.model.ResourceProfile.ECO,
                                 isBackgroundEvolutionRunning = isEvolutionRunning,
                                 onToggleBgLearning = viewModel::setBackgroundLearningEnabled,
-                                onToggleSelfLearning = viewModel::setSelfLearningEnabled,
                                 onToggleBgOnlyWifi = viewModel::setBackgroundOnlyOnWifi,
                                 onToggleBgPauseLowBattery = viewModel::setBackgroundPauseOnLowBattery,
                                 onToggleBgNotifications = viewModel::setBackgroundNotificationsEnabled,
@@ -590,7 +596,6 @@ private fun AegisCoreApp(
                                 backgroundLearningConfig = backgroundLearningConfig,
                                 isBackgroundEvolutionRunning = isEvolutionRunning,
                                 onToggleBgLearning = viewModel::setBackgroundLearningEnabled,
-                                onToggleSelfLearning = viewModel::setSelfLearningEnabled,
                                 onToggleBgOnlyWifi = viewModel::setBackgroundOnlyOnWifi,
                                 onToggleBgPauseLowBattery = viewModel::setBackgroundPauseOnLowBattery,
                                 onToggleBgNotifications = viewModel::setBackgroundNotificationsEnabled,
@@ -624,7 +629,7 @@ private fun AegisCoreApp(
                 onEnterPip = {
                     val ok = onEnterPipRequested()
                     if (!ok) {
-                        viewModel.showNotice("La ventana flotante no está disponible en este dispositivo.")
+                        viewModel.showNotice("Picture-in-Picture no está disponible en este dispositivo.")
                     }
                 },
                 onSetOrbState = viewModel::setOrbState,

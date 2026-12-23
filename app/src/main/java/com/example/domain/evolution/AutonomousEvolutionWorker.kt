@@ -29,7 +29,6 @@ import com.example.domain.perf.ThermalGuard
 import com.example.domain.web.WebKnowledgeResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
 data class AutonomousEvolutionOutcome(
@@ -43,8 +42,7 @@ data class AutonomousEvolutionOutcome(
     val proposalsCreated: Int = 0,
     val xpGained: Int = 0,
     val summary: String = "",
-    val shouldRetry: Boolean = false,
-    val searchedTopics: List<String> = emptyList()
+    val shouldRetry: Boolean = false
 )
 
 /**
@@ -60,44 +58,10 @@ object AutonomousEvolutionRunner {
     private const val MAX_GOALS_PER_CYCLE = 2
     private const val MAX_GOALS_STRICT_BATTERY = 1
 
-    // Un solo ciclo a la vez en el proceso: el periódico, el one-time manual
-    // y el foreground tienen nombres únicos distintos en WorkManager y
-    // podían solaparse (doble red, doble XP, fichas duplicadas).
-    private val cycleMutex = Mutex()
-
-    // Búsquedas online ya hechas en esta sesión del proceso (tope duro).
-    private val sessionSearches = java.util.concurrent.atomic.AtomicInteger(0)
-
-    fun sessionSearchesUsed(): Int = sessionSearches.get()
-
     suspend fun runCycle(
         context: Context,
         triggerSource: String,
-        isManualOverride: Boolean,
-        // Temas exactos aprobados en la tarjeta HITL del chat; si viene,
-        // no se replantea la agenda ni se busca nada fuera de esta lista.
-        approvedGoals: List<LearningGoal>? = null
-    ): AutonomousEvolutionOutcome {
-        if (!cycleMutex.tryLock()) {
-            return AutonomousEvolutionOutcome(
-                executed = false,
-                skippedReason = "Ya hay un ciclo de evolución en curso.",
-                summary = "Omitido: ya hay un ciclo de evolución en curso.",
-                shouldRetry = !isManualOverride
-            )
-        }
-        try {
-            return runCycleLocked(context, triggerSource, isManualOverride, approvedGoals)
-        } finally {
-            cycleMutex.unlock()
-        }
-    }
-
-    private suspend fun runCycleLocked(
-        context: Context,
-        triggerSource: String,
-        isManualOverride: Boolean,
-        approvedGoals: List<LearningGoal>? = null
+        isManualOverride: Boolean
     ): AutonomousEvolutionOutcome {
         val appContext = context.applicationContext
         val bgPrefs = BackgroundLearningPrefs(appContext)
@@ -108,40 +72,33 @@ object AutonomousEvolutionRunner {
         val effConfig = resourceGovernor.refreshTelemetry()
 
         // 1) Mandatory safety & resource gates before any network/CPU work
-        if (!bgConfig.selfLearningEnabled) {
-            return AutonomousEvolutionOutcome(
-                executed = false,
-                skippedReason = "Auto-aprendizaje apagado.",
-                summary = "Omitido: el auto-aprendizaje está apagado en Cerebro."
-            )
-        }
         if (!isManualOverride && !bgConfig.backgroundLearningEnabled) {
             return AutonomousEvolutionOutcome(
                 executed = false,
-                skippedReason = "Aprendizaje en segundo plano apagado.",
+                skippedReason = "Trabajo en segundo plano en OFF.",
                 summary = "Omitido: auto-evolución en segundo plano desactivada."
             )
         }
         if (prefs.airGappedMode.value) {
             return AutonomousEvolutionOutcome(
                 executed = false,
-                skippedReason = "Modo aislado (Air-Gap) activo.",
-                summary = "Omitido: el modo aislado (Air-Gap) bloquea toda salida a internet."
+                skippedReason = "Modo Air-Gapped activo.",
+                summary = "Omitido: Air-Gapped bloquea toda salida a internet."
             )
         }
         val queryMode = prefs.queryEngineMode.value
         if (queryMode == QueryEngineMode.OFFLINE) {
             return AutonomousEvolutionOutcome(
                 executed = false,
-                skippedReason = "Motor sin conexión seleccionado.",
-                summary = "Omitido: motor configurado sin conexión (offline local)."
+                skippedReason = "Motor OFFLINE seleccionado.",
+                summary = "Omitido: motor configurado en OFFLINE LOCAL."
             )
         }
         if (effConfig.effectiveProfile == ResourceProfile.ECO) {
             return AutonomousEvolutionOutcome(
                 executed = false,
-                skippedReason = "Perfil de ahorro activo (batería o ahorro estricto).",
-                summary = "Omitido: perfil de ahorro de recursos activo."
+                skippedReason = "Perfil ECO activo (batería o ahorro estricto).",
+                summary = "Omitido: Gobernador de Recursos en modo ECO."
             )
         }
         val thermalStatus = ThermalGuard.evaluate(appContext)
@@ -149,7 +106,7 @@ object AutonomousEvolutionRunner {
             return AutonomousEvolutionOutcome(
                 executed = false,
                 skippedReason = thermalStatus.reason,
-                summary = "Pospuesto por temperatura del teléfono: ${thermalStatus.reason}",
+                summary = "Pospuesto por Guardia Térmica: ${thermalStatus.reason}",
                 shouldRetry = true
             )
         }
@@ -161,23 +118,6 @@ object AutonomousEvolutionRunner {
                 shouldRetry = !isManualOverride
             )
         }
-        // Wifi por defecto: con «solo wifi» activado no se gastan datos
-        // móviles ni siquiera en el ciclo manual aprobado.
-        if (bgConfig.onlyOnWifi && !repo.isWifiConnected()) {
-            return AutonomousEvolutionOutcome(
-                executed = false,
-                skippedReason = "Solo wifi activado y no hay wifi.",
-                summary = "Omitido: tienes «solo con wifi» activado y ahora no hay wifi; no gasto datos móviles.",
-                shouldRetry = !isManualOverride
-            )
-        }
-        if (sessionSearches.get() >= SelfImprovementEngine.MAX_SEARCHES_PER_SESSION) {
-            return AutonomousEvolutionOutcome(
-                executed = false,
-                skippedReason = "Tope de búsquedas de la sesión alcanzado.",
-                summary = "Omitido: ya hice ${SelfImprovementEngine.MAX_SEARCHES_PER_SESSION} búsquedas en esta sesión; el tope protege datos y batería."
-            )
-        }
 
         return withContext(resourceGovernor.ioDispatcher()) {
             val db = AegisDatabase.getInstance(appContext)
@@ -186,24 +126,18 @@ object AutonomousEvolutionRunner {
             val recentEntities = db.chatDao().getRecentMessagesOnce(limit = 40)
             val userTwin = repo.userTwinManager.getProfileOnce()
 
-            val batteryAwareCap = if (effConfig.batteryPercent in 0..35 && !effConfig.isCharging) {
+            val batteryAwareCap = if (effConfig.batteryPercent in 1..35 && !effConfig.isCharging) {
                 MAX_GOALS_STRICT_BATTERY
             } else {
                 MAX_GOALS_PER_CYCLE
             }
-            val remainingSearches = (SelfImprovementEngine.MAX_SEARCHES_PER_SESSION -
-                sessionSearches.get()).coerceAtLeast(0)
-            val safeApprovedGoals = approvedGoals
-                ?.map { it.copy(topic = it.topic.trim().replace(Regex("\\s+"), " ").take(120)) }
-                ?.filter { it.topic.length >= 3 }
-                ?.distinctBy { it.topic.lowercase() }
-            var goals = (safeApprovedGoals ?: LearningAgendaPlanner.planGoals(
+            val goals = LearningAgendaPlanner.planGoals(
                 articles = articles,
                 recentMessagesNewestFirst = recentEntities,
                 userTwin = userTwin,
                 focusTopics = bgConfig.autoFocusTopics,
                 maxGoals = batteryAwareCap
-            )).take(minOf(remainingSearches, SelfImprovementEngine.MAX_SEARCHES_PER_SESSION))
+            )
 
             if (goals.isEmpty()) {
                 return@withContext AutonomousEvolutionOutcome(
@@ -212,93 +146,54 @@ object AutonomousEvolutionRunner {
                 )
             }
 
-            val draftCount = articles.count { art ->
-                art.tagsCsv.split(",").any { it.trim() == SelfImprovementEngine.DRAFT_TAG }
-            }
-            goals = goals.take(
-                (SelfImprovementEngine.MAX_UNVERIFIED_DRAFTS - draftCount).coerceAtLeast(0)
-            )
-            if (draftCount >= SelfImprovementEngine.MAX_UNVERIFIED_DRAFTS) {
-                return@withContext AutonomousEvolutionOutcome(
-                    executed = false,
-                    skippedReason = "Demasiados borradores sin verificar.",
-                    summary = "Omitido: ya hay $draftCount fichas borrador sin verificar (tope ${SelfImprovementEngine.MAX_UNVERIFIED_DRAFTS}). Revisa o borra algunas en Cerebro antes de aprender más."
-                )
-            }
-
             var added = 0
             var merged = 0
             var errorCount = 0
             val learnedTitles = mutableListOf<String>()
-            val searchedTopics = mutableListOf<String>()
             val sourcesUsed = linkedSetOf<String>()
-            // Sin refinado con Gemini: el borrador guarda la fuente pública
-            // tal cual, etiquetada sin verificar, sin síntesis que invente.
+            val allowGeminiRefinement = !prefs.airGappedMode.value &&
+                prefs.preferOnlineGemini.value &&
+                (queryMode == QueryEngineMode.AUTO || queryMode == QueryEngineMode.GEMINI)
 
             for ((index, goal) in goals.withIndex()) {
-                // Re-chequeo entre metas con preferencias FRESCAS: la
-                // instancia creada al inicio no ve cambios hechos desde
-                // la UI (otro PreferencesManager) durante el ciclo.
-                val freshPrefs = PreferencesManager(appContext)
-                val freshBg = bgPrefs.current
-                if (!freshBg.selfLearningEnabled ||
-                    freshPrefs.airGappedMode.value ||
-                    freshPrefs.queryEngineMode.value == QueryEngineMode.OFFLINE ||
-                    (!isManualOverride && !freshBg.backgroundLearningEnabled) ||
-                    (freshBg.onlyOnWifi && !repo.isWifiConnected()) ||
-                    !repo.isNetworkAvailable()
+                // Re-check gates between goals in case user enabled Air-Gap or toggled OFF mid-cycle
+                if (prefs.airGappedMode.value ||
+                    prefs.queryEngineMode.value == QueryEngineMode.OFFLINE ||
+                    (!isManualOverride && !bgPrefs.current.backgroundLearningEnabled)
                 ) {
                     break
                 }
 
-                sessionSearches.incrementAndGet()
-                searchedTopics += goal.topic
-                // Fuentes públicas existentes (Wikipedia/DuckDuckGo/arXiv/GitHub)
-                val webResult = try {
-                    fetchForGoal(repo, goal)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Exception) {
-                    errorCount++
-                    null
-                }
+                // Free public sources are ALWAYS queried first before optional Gemini refinement
+                val webResult = runCatching { fetchForGoal(repo, goal) }
+                    .onFailure { errorCount++ }
+                    .getOrNull()
                 if (webResult != null) {
                     val primarySource = webResult.sourceLabel.substringBefore(" ").ifBlank { "Web" }
-                    // Fast lexical/title similarity guard to avoid storing exact duplicates.
-                    // Reusa la foto inicial del ciclo (la deduplicación al
-                    // guardar cubre lo aprendido dentro del mismo ciclo) en
-                    // vez de recargar todas las fichas por cada meta.
+                    // Fast lexical/title similarity guard to avoid storing exact duplicates
+                    val currentSnapshot = db.knowledgeDao().getAllArticlesOnce()
                     val incomingTokens = com.example.domain.knowledge.CompressionUtil.tokenize(webResult.title).toSet()
-                    val isNearIdentical = incomingTokens.size >= 2 && articles.any { existing ->
+                    val isNearIdentical = incomingTokens.size >= 2 && currentSnapshot.any { existing ->
                         val exTokens = com.example.domain.knowledge.CompressionUtil.tokenize(existing.title).toSet()
                         val union = incomingTokens.union(exTokens).size
                         union > 0 && incomingTokens.intersect(exTokens).size.toDouble() / union.toDouble() >= 0.90 &&
                             existing.confidenceScore >= 0.86f
                     }
                     if (!isNearIdentical) {
-                        val dateLabel = java.text.SimpleDateFormat(
-                            "dd/MM/yyyy", java.util.Locale("es", "ES")
-                        ).format(java.util.Date())
-                        val synthesized = SynthesizedKnowledge(
-                            title = webResult.title.take(120),
-                            category = webResult.suggestedCategory,
-                            summary = "Borrador sin verificar: ${webResult.summary.take(180)}",
-                            body = "BORRADOR SIN VERIFICAR · Fuente: ${webResult.sourceLabel} · " +
-                                "Fecha: $dateLabel · Puede contener errores o rumores; " +
-                                "no sustituye datos confirmados ni correcciones tuyas.\n\n" +
-                                webResult.body.take(3600),
-                            tags = (webResult.tags + listOf(
-                                SelfImprovementEngine.DRAFT_TAG, "no-verificado"
-                            )).distinct().take(8),
-                            engineUsed = webResult.badgeLabel
+                        val synthesized = buildSynthesizedKnowledge(
+                            repo = repo,
+                            goal = goal,
+                            webResult = webResult,
+                            allowGeminiRefinement = allowGeminiRefinement &&
+                                (webResult.body.length < 280), // Save Gemini quota when free source is already rich
+                            maxOutputTokens = resourceGovernor.effectiveConfig.value.outputBudget.maxOutputTokens.coerceAtMost(768)
                         )
                         val upsert = repo.knowledgeHarvester.upsertDeduplicated(
                             synthesized = synthesized,
-                            sourceLabel = "Borrador sin verificar · ${webResult.sourceLabel} · $dateLabel",
+                            sourceLabel = "Auto-Evolución · ${webResult.sourceLabel}",
                             sourceUrl = webResult.sourceUrl,
                             sourceType = KnowledgeSourceType.URL,
-                            confidenceScore = 0.45f,
-                            asUnverifiedDraft = true
+                            confidenceScore = 0.85f
                         )
                         upsert.onSuccess { res ->
                             sourcesUsed.add(primarySource)
@@ -344,7 +239,7 @@ object AutonomousEvolutionRunner {
             val summary = buildString {
                 if (added > 0 || merged > 0) {
                     val srcLabel = sourcesUsed.joinToString("/").ifBlank { "fuente pública" }
-                    if (added > 0) append("+$added ficha${if (added == 1) "" else "s"} borrador sin verificar de $srcLabel")
+                    if (added > 0) append("+$added ficha${if (added == 1) "" else "s"} de $srcLabel")
                     if (merged > 0) {
                         if (isNotEmpty()) append(", ")
                         append("$merged fusionada${if (merged == 1) "" else "s"}")
@@ -371,23 +266,20 @@ object AutonomousEvolutionRunner {
                 operation = AuditOperation.KNOWLEDGE,
                 decision = if (added + merged > 0 || report.synapsesCreated > 0) AuditDecision.ALLOWED else AuditDecision.SANITIZED,
                 reason = "Ciclo $triggerSource completado",
-                detail = summary
+                detail = "${goals.joinToString { it.topic }} → $summary"
             )
 
             if (bgConfig.notificationsEnabled && (added + merged > 0 || report.proposalsCreated > 0)) {
                 postDiscreetNotification(
                     context = appContext,
                     learnedCount = added + merged,
-                    xpGained = xpGained
+                    xpGained = xpGained,
+                    topicsPreview = learnedTitles.take(2).joinToString(", ")
                 )
             }
 
             AutonomousEvolutionOutcome(
                 executed = true,
-                // Si todas las metas fallaron (red caída a mitad), reintentar
-                // con backoff en vez de dar el ciclo por bueno.
-                shouldRetry = !isManualOverride && goals.isNotEmpty() &&
-                    added + merged == 0 && errorCount >= goals.size,
                 goalsPlanned = goals,
                 learnedTitles = learnedTitles,
                 mergedCount = merged,
@@ -395,8 +287,7 @@ object AutonomousEvolutionRunner {
                 synapsesCreated = report.synapsesCreated,
                 proposalsCreated = report.proposalsCreated,
                 xpGained = xpGained,
-                summary = summary,
-                searchedTopics = searchedTopics
+                summary = summary
             )
         }
     }
@@ -425,11 +316,41 @@ object AutonomousEvolutionRunner {
                     ?: client.fetchWikipediaSummary(goal.topic)
             }
             LearningSourceHint.AUTO -> {
-                // Máx. 2 peticiones por meta: cada fallback gasta datos.
                 client.fetchWikipediaSummary(goal.topic)
                     ?: client.fetchDuckDuckGoAnswer(goal.topic)
+                    ?: client.fetchArxivSummaries(goal.topic, maxResults = 1).firstOrNull()
             }
         }
+    }
+
+    private suspend fun buildSynthesizedKnowledge(
+        repo: AegisRepository,
+        goal: LearningGoal,
+        webResult: WebKnowledgeResult,
+        allowGeminiRefinement: Boolean,
+        maxOutputTokens: Int
+    ): SynthesizedKnowledge {
+        if (allowGeminiRefinement) {
+            val geminiRes = runCatching {
+                repo.geminiEngine.synthesizeKnowledgeEntry(
+                    sourceOrTopic = goal.topic,
+                    preferredCategory = webResult.suggestedCategory,
+                    extractedContent = webResult.body.take(2400),
+                    maxOutputTokens = maxOutputTokens
+                )
+            }.getOrNull()
+            if (geminiRes != null) {
+                return geminiRes
+            }
+        }
+        return SynthesizedKnowledge(
+            title = webResult.title.take(120),
+            category = webResult.suggestedCategory,
+            summary = webResult.summary.take(220),
+            body = webResult.body.take(3600),
+            tags = (webResult.tags + listOf("autonomo")).distinct().take(8),
+            engineUsed = webResult.badgeLabel
+        )
     }
 
     fun ensureNotificationChannel(context: Context) {
@@ -452,7 +373,8 @@ object AutonomousEvolutionRunner {
     private fun postDiscreetNotification(
         context: Context,
         learnedCount: Int,
-        xpGained: Int
+        xpGained: Int,
+        topicsPreview: String
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -467,15 +389,13 @@ object AutonomousEvolutionRunner {
                 if (learnedCount > 0) append("$learnedCount ficha(s) indexada(s)")
                 else append("Auto-reflexión completada")
                 if (xpGained > 0) append(" · +$xpGained XP")
-                // Sin títulos en la notificación: pueden ser temas
-                // personales y se ven en la pantalla de bloqueo.
+                if (topicsPreview.isNotBlank()) append(": $topicsPreview")
             }
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_popup_sync)
                 .setContentTitle("Aegis Core evolucionó en segundo plano")
                 .setContentText(contentText)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setVisibility(NotificationCompat.VISIBILITY_SECRET)
                 .setAutoCancel(true)
                 .build()
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
@@ -493,8 +413,7 @@ class AutonomousEvolutionWorker(
 
     override suspend fun doWork(): Result {
         return try {
-            val trigger = (inputData.getString(KEY_TRIGGER_SOURCE) ?: "periodic")
-                .replace(Regex("[^\\p{L}0-9 _-]"), "").trim().take(40).ifBlank { "periodic" }
+            val trigger = inputData.getString(KEY_TRIGGER_SOURCE) ?: "periodic"
             val isManual = inputData.getBoolean(KEY_IS_MANUAL, false)
             val outcome = AutonomousEvolutionRunner.runCycle(
                 context = applicationContext,
@@ -520,7 +439,7 @@ class AutonomousEvolutionWorker(
             } else {
                 Result.failure(
                     workDataOf(
-                        KEY_SUMMARY to "Error en evolución autónoma."
+                        KEY_SUMMARY to (e.localizedMessage ?: "Error en evolución autónoma.")
                     )
                 )
             }

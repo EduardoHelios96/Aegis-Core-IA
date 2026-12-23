@@ -17,7 +17,7 @@ object MacrosEngine {
         MacroDefinitionUi(
             id = "macro_morning_briefing",
             name = "Briefing Matutino",
-            description = "Resume los mensajes de WhatsApp capturados hoy en el teléfono (si activaste ese acceso), el estado de auto-aprendizaje y una recomendación.",
+            description = "Resume WhatsApp reales de hoy, estado de auto-aprendizaje y 1 recomendación del User Twin.",
             iconKey = "DASHBOARD",
             steps = listOf(
                 MacroStep(MacroActionType.MORNING_BRIEFING)
@@ -28,7 +28,7 @@ object MacrosEngine {
         MacroDefinitionUi(
             id = "macro_focus_offline",
             name = "Modo Enfoque Offline",
-            description = "Cambia el motor a modo sin conexión y pausa las consultas de red en segundo plano.",
+            description = "Cambia el motor a Offline, pausa polling de red y reduce la verbosidad.",
             iconKey = "SCHOOL",
             steps = listOf(
                 MacroStep(MacroActionType.FOCUS_MODE_OFFLINE)
@@ -39,7 +39,7 @@ object MacrosEngine {
         MacroDefinitionUi(
             id = "macro_quick_audit",
             name = "Auditoría Rápida",
-            description = "Revisa el tamaño de los datos locales, las propuestas pendientes y los permisos.",
+            description = "Verifica Circuit Breaker, tamaño de BD/caché, propuestas pendientes y permisos.",
             iconKey = "SHIELD",
             steps = listOf(
                 MacroStep(MacroActionType.RUN_SECURITY_AUDIT)
@@ -49,16 +49,13 @@ object MacrosEngine {
         )
     )
 
-    private const val MAX_STEPS = 20
-    private const val MAX_PARAM_CHARS = 1_000
-
     fun encodeSteps(steps: List<MacroStep>): String {
         val arr = JSONArray()
-        steps.take(MAX_STEPS).forEach { step ->
+        steps.forEach { step ->
             arr.put(
                 JSONObject()
                     .put("type", step.type.name)
-                    .put("param", step.param.take(MAX_PARAM_CHARS))
+                    .put("param", step.param)
             )
         }
         return arr.toString()
@@ -68,27 +65,22 @@ object MacrosEngine {
         if (stepsJson.isBlank()) return emptyList()
         return runCatching {
             val arr = JSONArray(stepsJson)
-            (0 until minOf(arr.length(), MAX_STEPS)).mapNotNull { idx ->
+            (0 until arr.length()).mapNotNull { idx ->
                 val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
                 val typeRaw = obj.optString("type").ifBlank { return@mapNotNull null }
-                // Tipo desconocido = paso descartado. fromString() caía a SEND_PROMPT,
-                // convirtiendo un paso corrupto/futuro en «enviar orden al chat».
-                val type = MacroActionType.entries
-                    .firstOrNull { it.name.equals(typeRaw, ignoreCase = true) }
-                    ?: return@mapNotNull null
                 MacroStep(
-                    type = type,
-                    param = obj.optString("param", "").take(MAX_PARAM_CHARS)
+                    type = MacroActionType.fromString(typeRaw),
+                    param = obj.optString("param", "")
                 )
             }
         }.getOrDefault(emptyList())
     }
 
     fun toEntity(macro: MacroDefinitionUi): MacroEntity = MacroEntity(
-        id = macro.id.trim().take(80),
-        name = macro.name.trim().take(120),
-        description = macro.description.trim().take(500),
-        iconKey = macro.iconKey.trim().take(40),
+        id = macro.id,
+        name = macro.name.trim(),
+        description = macro.description.trim(),
+        iconKey = macro.iconKey,
         stepsJson = encodeSteps(macro.steps),
         isBuiltIn = macro.isBuiltIn,
         updatedAtMs = macro.updatedAtMs

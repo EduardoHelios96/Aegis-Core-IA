@@ -57,26 +57,17 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             val resTokenId = context.resources.getIdentifier(DEBUG_TOKEN_RES, "string", context.packageName)
             val resourceToken = if (resTokenId != 0) context.getString(resTokenId).trim() else ""
 
-            // MainActivity es exportada: cualquier app podría mandar el
-            // extra. Solo se acepta con formato UUID de debug token; un
-            // valor arbitrario no se persiste en las preferencias de App Check.
-            val uuidRegex = Regex(
-                "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-            )
             val resolvedToken = when {
-                !intentToken.isNullOrEmpty() && uuidRegex.matches(intentToken) -> intentToken
-                resourceToken.isNotEmpty() && uuidRegex.matches(resourceToken) -> resourceToken
+                !intentToken.isNullOrEmpty() -> intentToken
+                resourceToken.isNotEmpty() -> resourceToken
                 else -> ""
             }
 
             if (resolvedToken.isNotEmpty()) {
                 // Must use commit() synchronously before DebugAppCheckProviderFactory reads it
-                val saved = prefs.edit()
+                prefs.edit()
                     .putString(DEBUG_SECRET_KEY, resolvedToken)
                     .commit()
-                if (!saved) {
-                    Log.w(TAG, "No se pudo guardar el token debug de App Check.")
-                }
                 Log.d(TAG, "App Check debug secret guardado sincrónicamente (commit).")
             }
 

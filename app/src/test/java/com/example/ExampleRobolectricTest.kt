@@ -123,13 +123,13 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `seed knowledge asset json is valid and contains 71 entries`() {
+  fun `seed knowledge asset json is valid and contains 30 entries`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val raw = context.assets.open("aegis_seed_knowledge.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
     val root = org.json.JSONObject(raw)
-    org.junit.Assert.assertEquals(6, root.getInt("seedVersion"))
+    org.junit.Assert.assertEquals(2, root.getInt("seedVersion"))
     val articles = root.getJSONArray("articles")
-    org.junit.Assert.assertEquals(71, articles.length())
+    org.junit.Assert.assertEquals(30, articles.length())
     val seenTitles = mutableSetOf<String>()
     for (i in 0 until articles.length()) {
       val obj = articles.getJSONObject(i)

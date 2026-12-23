@@ -51,11 +51,7 @@ class ConversationContextPruner(
         maxTokenBudget: Int = defaultMaxTokenBudget
     ): PrunedContextResult {
         if (chronologicalTurns.isEmpty()) {
-            val formatted = if (personaHint.isNotBlank()) {
-                "Persona activa: " + personaHint.replace(Regex("\\s+"), " ").trim().take(240)
-            } else {
-                ""
-            }
+            val formatted = if (personaHint.isNotBlank()) "Persona activa: $personaHint" else ""
             return PrunedContextResult(
                 retainedTurns = emptyList(),
                 evictedTurns = emptyList(),
@@ -65,11 +61,8 @@ class ConversationContextPruner(
             )
         }
 
-        val safeBudget = maxTokenBudget.coerceIn(80, 8_000)
-        // La pista de persona se acota antes de presupuestar y va en una
-        // sola línea: con saltos podría fingir turnos del historial.
-        val cleanPersonaHint = personaHint.replace(Regex("\\s+"), " ").trim().take(240)
-        val personaTokens = if (cleanPersonaHint.isNotBlank()) (cleanPersonaHint.length + 20) / 4 else 0
+        val safeBudget = maxTokenBudget.coerceAtLeast(80)
+        val personaTokens = if (personaHint.isNotBlank()) (personaHint.length + 20) / 4 else 0
         val availableTurnBudget = (safeBudget - personaTokens).coerceAtLeast(48)
 
         val queryTokens = CompressionUtil.tokenize(activeQuery).toSet()
@@ -84,11 +77,6 @@ class ConversationContextPruner(
                 isPersonaOrIntentAnchor(turn.role, turn.content)
             turn.copy(isPinnedCore = core)
         }
-
-        // El mapa LRU no crece sin límite entre conversaciones: solo se
-        // conservan los ids del historial actual.
-        val currentIds = annotated.map { it.id }.toSet()
-        lruAccessOrder.keys.retainAll(currentIds)
 
         // Seed LRU clock in chronological order, then touch turns relevant to activeQuery
         for (turn in annotated) {
@@ -142,21 +130,14 @@ class ConversationContextPruner(
         val evicted = annotated.filter { it.id !in activeIds }
 
         val formatted = buildString {
-            if (cleanPersonaHint.isNotBlank()) {
-                appendLine("Persona activa: $cleanPersonaHint")
+            if (personaHint.isNotBlank()) {
+                appendLine("Persona activa: ${personaHint.take(240)}")
             }
             retained.forEach { turn ->
                 val pinTag = if (turn.isPinnedCore) " [CORE]" else ""
-                val cleanRole = turn.role.replace(Regex("\\s+"), " ").trim().take(24)
-                    .ifBlank { "Turno" }
-                appendLine("$cleanRole$pinTag: ${turn.content.replace(Regex("\\s+"), " ").trim().take(320)}")
+                appendLine("${turn.role}$pinTag: ${turn.content.replace('\n', ' ').take(320)}")
             }
-        }.trim().let { text ->
-            // Presupuesto duro también en el texto final: un turno fijado
-            // gigante no debe pasarse del límite de tokens prometido.
-            val maxChars = safeBudget * 4
-            if (text.length > maxChars) text.take(maxChars).trimEnd() else text
-        }
+        }.trim()
 
         return PrunedContextResult(
             retainedTurns = retained,
@@ -175,7 +156,7 @@ class ConversationContextPruner(
 
     companion object {
         private val personaAnchorRegex = Regex(
-            "(?i)\\b(prefiero|siempre|nunca|recuerda|mi\\s+objetivo|mi\\s+proyecto|mi\\s+nombre|me\\s+llamo|responde\\s+en|estilo\\s+conciso|arquitectura|restricci[oó]n)\\b"
+            "(?i)\\b(prefiero|siempre|nunca|recuerda|mi\\s+objetivo|mi\\s+proyecto|mi\\s+nombre|me\\s+llamo|responde\\s+en|estilo\\s+conciso|arquitectura|restriccion)\\b"
         )
 
         fun isPersonaOrIntentAnchor(role: String, content: String): Boolean {

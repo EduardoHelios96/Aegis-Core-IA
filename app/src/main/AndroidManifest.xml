@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -40,32 +41,6 @@
         <intent>
             <action android:name="android.intent.action.SET_TIMER" />
         </intent>
-        <!-- Open https links in the browser (ACTION_VIEW, https only) -->
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <category android:name="android.intent.category.DEFAULT" />
-            <category android:name="android.intent.category.BROWSABLE" />
-            <data android:scheme="https" />
-        </intent>
-        <!-- Open a place in maps (ACTION_VIEW, geo: only) -->
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <category android:name="android.intent.category.DEFAULT" />
-            <data android:scheme="geo" />
-        </intent>
-        <!-- Share plain text via the system chooser (ACTION_SEND) -->
-        <intent>
-            <action android:name="android.intent.action.SEND" />
-            <category android:name="android.intent.category.DEFAULT" />
-            <data android:mimeType="text/plain" />
-        </intent>
-        <!-- Create a calendar event in the user's calendar app (ACTION_INSERT,
-             no calendar permission; the calendar app asks to save) -->
-        <intent>
-            <action android:name="android.intent.action.INSERT" />
-            <category android:name="android.intent.category.DEFAULT" />
-            <data android:mimeType="vnd.android.cursor.dir/event" />
-        </intent>
         <package android:name="com.spotify.music" />
         <package android:name="com.whatsapp" />
         <package android:name="com.whatsapp.w4b" />
@@ -77,7 +52,7 @@
     </queries>
 
     <application
-        android:allowBackup="false"
+        android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"

@@ -17,9 +17,6 @@ data class CompressedBundle(
 )
 
 object CompressionUtil {
-    // Nota: "nombre", "resumen", "online", "offline", "modo" y "buscar" NO son
-    // stopwords a propósito: son términos reales de consulta ("modo offline",
-    // "buscar resumen", "cuál es tu nombre") y filtrarlos dañaba el ranking.
     private val spanishStopWords = setOf(
         // Spanish function words
         "de", "la", "que", "el", "en", "y", "a", "los", "del", "se", "las", "por", "un",
@@ -27,17 +24,17 @@ object CompressionUtil {
         "ya", "o", "este", "si", "porque", "esta", "entre", "cuando", "muy", "sin", "sobre",
         "es", "son", "me", "mi", "tu", "te", "qué", "cómo", "cuál", "cuáles", "dónde",
         "que", "cual", "cuales", "como", "donde", "quien", "quienes", "cuanto", "cuanta",
-        "cuantos", "cuantas", "llamas", "llamo", "eres", "soy", "dices", "dijiste",
-        "resumelo", "resumeme", "resumir", "explicalo", "explicar", "mejor",
+        "cuantos", "cuantas", "nombre", "llamas", "llamo", "eres", "soy", "dices", "dijiste",
+        "resumen", "resumelo", "resumeme", "resumir", "explicalo", "explicar", "mejor",
         "detalles", "detalle", "anterior", "antes", "ultimo", "ultima", "mas", "menos",
         "todo", "todos", "toda", "todas", "algo", "nada", "unos", "unas", "ese", "esa",
         "eso", "esto", "estos", "estas", "aqui", "alli", "alla", "hay", "fue", "era",
         "ser", "estar", "esta", "estan", "tener", "tiene", "tienen", "hacer", "hace",
         "puede", "puedes", "puedo", "quiero", "necesito", "dime", "dame", "muestra",
         "muestrame", "explica", "explicame", "habla", "hablame", "acerca", "buscame",
-        "busca", "encuentra", "encontrar", "aprende", "aprender", "indexa",
+        "busca", "buscar", "encuentra", "encontrar", "aprende", "aprender", "indexa",
         "indexar", "activa", "activar", "desactiva", "desactivar", "pasa", "pasar",
-        "internet", "ve", "ir", "hola", "hey", "buenas",
+        "modo", "online", "offline", "internet", "ve", "ir", "hola", "hey", "buenas",
         "buenos", "dias", "tardes", "noches", "gracias", "adios", "chao", "favor",
         // English common stopwords
         "the", "is", "are", "was", "were", "and", "or", "of", "to", "in", "for", "on",
@@ -48,28 +45,16 @@ object CompressionUtil {
     fun compress(text: String): CompressedBundle {
         val inputBytes = text.toByteArray(StandardCharsets.UTF_8)
         val deflater = Deflater(Deflater.BEST_COMPRESSION)
-        try {
-            deflater.setInput(inputBytes)
-            deflater.finish()
+        deflater.setInput(inputBytes)
+        deflater.finish()
 
-            val outputStream = ByteArrayOutputStream(inputBytes.size.coerceAtLeast(32))
-            val buffer = ByteArray(1024)
-            while (!deflater.finished()) {
-                val count = deflater.deflate(buffer)
-                // Sin progreso no se itera para siempre.
-                if (count == 0) break
-                outputStream.write(buffer, 0, count)
-            }
-            return finishBundle(inputBytes, outputStream)
-        } finally {
-            deflater.end()
+        val outputStream = ByteArrayOutputStream(inputBytes.size.coerceAtLeast(32))
+        val buffer = ByteArray(1024)
+        while (!deflater.finished()) {
+            val count = deflater.deflate(buffer)
+            outputStream.write(buffer, 0, count)
         }
-    }
-
-    private fun finishBundle(
-        inputBytes: ByteArray,
-        outputStream: ByteArrayOutputStream
-    ): CompressedBundle {
+        deflater.end()
 
         val compressed = outputStream.toByteArray()
         val encoded = Base64.encodeToString(compressed, Base64.NO_WRAP)
@@ -85,49 +70,32 @@ object CompressionUtil {
     }
 
     fun decompress(base64Data: String): String {
-        // Tope anti zip-bomb: un payload importado/corrupto no debe
-        // descomprimir sin límite hasta agotar la memoria.
-        if (base64Data.length > MAX_BASE64_CHARS) return ""
-        var inflater: Inflater? = null
         return try {
             val input = Base64.decode(base64Data, Base64.NO_WRAP)
-            val inf = Inflater().also { inflater = it }
-            inf.setInput(input)
+            val inflater = Inflater()
+            inflater.setInput(input)
 
-            val outputStream = ByteArrayOutputStream(minOf(input.size * 2, 8192))
+            val outputStream = ByteArrayOutputStream(input.size * 2)
             val buffer = ByteArray(1024)
-            while (!inf.finished()) {
-                val count = inf.inflate(buffer)
-                // Sin progreso (needsInput, needsDictionary o payload
-                // corrupto) seguir iterando sería un bucle infinito que
-                // cuelga el hilo: se corta y se devuelve lo descomprimido.
-                if (count == 0) break
-                if (outputStream.size() + count > MAX_DECOMPRESSED_BYTES) {
-                    outputStream.write(buffer, 0, MAX_DECOMPRESSED_BYTES - outputStream.size())
-                    break
-                }
+            while (!inflater.finished()) {
+                val count = inflater.inflate(buffer)
+                if (count == 0 && inflater.needsInput()) break
                 outputStream.write(buffer, 0, count)
             }
+            inflater.end()
             String(outputStream.toByteArray(), StandardCharsets.UTF_8)
         } catch (_: Exception) {
             ""
-        } finally {
-            inflater?.end()
         }
     }
 
-    private const val MAX_DECOMPRESSED_BYTES = 1_000_000
-    private const val MAX_BASE64_CHARS = 2_000_000
-
     fun normalizeText(raw: String): String {
-        val normalized = Normalizer.normalize(raw.take(100_000).lowercase(), Normalizer.Form.NFD)
+        val normalized = Normalizer.normalize(raw.lowercase(), Normalizer.Form.NFD)
         return normalized.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
     }
 
     fun tokenize(text: String): List<String> {
-        // Tope de entrada: tokenizar un texto enorme en cada búsqueda
-        // bloqueaba el hilo; para indexar/buscar bastan los primeros KB.
-        return normalizeText(text.take(24_000))
+        return normalizeText(text)
             .replace(Regex("[^a-z0-9\\s]"), " ")
             .split(Regex("\\s+"))
             .filter { it.length >= 2 && it !in spanishStopWords }
@@ -146,19 +114,7 @@ object CompressionUtil {
     }
 
     private fun phraseContainsWord(normalizedText: String, token: String): Boolean {
-        // Búsqueda manual de palabra completa: compilar un Regex por token
-        // y por ficha era el coste dominante del ranking local.
-        if (token.isEmpty()) return false
-        var from = 0
-        while (true) {
-            val idx = normalizedText.indexOf(token, from)
-            if (idx < 0) return false
-            val beforeOk = idx == 0 || !normalizedText[idx - 1].isLetterOrDigit()
-            val end = idx + token.length
-            val afterOk = end >= normalizedText.length || !normalizedText[end].isLetterOrDigit()
-            if (beforeOk && afterOk) return true
-            from = idx + 1
-        }
+        return Regex("\\b${Regex.escape(token)}\\b").containsMatchIn(normalizedText)
     }
 
     fun buildIndexString(title: String, summary: String, body: String, tags: List<String>): String {
@@ -179,13 +135,13 @@ object CompressionUtil {
         totalDocs: Int,
         docFrequencyProvider: (String) -> Int
     ): Double {
-        val qTokens = tokenize(query).distinct().take(32)
+        val qTokens = tokenize(query).distinct()
         if (qTokens.isEmpty()) return 0.0
 
         val titleNorm = normalizeText(title)
         val tagsNorm = normalizeText(tagsCsv)
         val summaryNorm = normalizeText(summary)
-        val docTokens = indexTokens.take(8_000).split(" ").filter { it.isNotBlank() }.take(500)
+        val docTokens = indexTokens.split(" ").filter { it.isNotBlank() }
         val docLen = docTokens.size.coerceAtLeast(1)
         val avgDl = 48.0
         val k1 = 1.4
@@ -230,13 +186,13 @@ object CompressionUtil {
         score: Double
     ): Boolean {
         if (score < MIN_RELEVANCE_THRESHOLD) return false
-        val qTokens = tokenize(query).distinct().take(32)
+        val qTokens = tokenize(query).distinct()
         if (qTokens.isEmpty()) return false
 
         val titleNorm = normalizeText(title)
         val tagsNorm = normalizeText(tagsCsv)
         val summaryNorm = normalizeText(summary)
-        val docTokens = indexTokens.take(8_000).split(" ").filter { it.isNotBlank() }.take(500)
+        val docTokens = indexTokens.split(" ").filter { it.isNotBlank() }
 
         var matchedCount = 0
         var titleMatchedCount = 0
@@ -260,13 +216,10 @@ object CompressionUtil {
     const val MIN_RELEVANCE_THRESHOLD: Double = 2.6
 
     fun formatBytes(bytes: Long): String {
-        val safe = bytes.coerceAtLeast(0L)
         return when {
-            safe < 1024L -> "$safe B"
-            safe < 1024L * 1024L -> String.format("%.1f KB", safe / 1024.0)
-            safe < 1024L * 1024L * 1024L ->
-                String.format("%.2f MB", safe / (1024.0 * 1024.0))
-            else -> String.format("%.2f GB", safe / (1024.0 * 1024.0 * 1024.0))
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> String.format("%.1f KB", bytes / 1024.0)
+            else -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
         }
     }
 }

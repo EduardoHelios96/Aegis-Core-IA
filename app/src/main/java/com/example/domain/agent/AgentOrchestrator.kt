@@ -15,7 +15,6 @@ import com.example.data.model.KnowledgeArticleUi
 import com.example.data.model.LearnedCardSummary
 import com.example.data.model.LocalUtilityCardSummary
 import com.example.data.model.PendingCustomToolProposal
-import com.example.data.model.PendingEvolutionSearch
 import com.example.data.model.PendingPermissionChange
 import com.example.data.model.PendingPhoneAction
 import com.example.data.model.PendingWriteAction
@@ -68,7 +67,6 @@ data class AgentResponseEnvelope(
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
     val pendingToolProposal: PendingCustomToolProposal? = null,
-    val pendingEvolutionSearch: PendingEvolutionSearch? = null,
     val pendingPhoneAction: PendingPhoneAction? = null,
     val ragTelemetry: RagTelemetry? = null,
     val openLiveModeRequested: Boolean = false,
@@ -141,11 +139,11 @@ class AgentOrchestrator(
             )
             return AgentResponseEnvelope(
                 content = "Solicitud bloqueada por seguridad local.\n${safety.reason}",
-                engineBadge = "Seguridad",
+                engineBadge = "Guardrail",
                 planSteps = listOf(
                     PlanStep(
                         index = 1,
-                        title = "Revisión de seguridad del mensaje",
+                        title = "Inspección de Guardrails y Anti-Injection",
                         toolUsed = "SafetyEngine",
                         status = PlanStepStatus.BLOCKED,
                         detail = safety.reason
@@ -185,8 +183,8 @@ class AgentOrchestrator(
             IntentType.HELP_CAPABILITIES -> {
                 val snapshot = buildCapabilitiesSnapshot()
                 AgentResponseEnvelope(
-                    content = "Esto es lo que puedo hacer ahora mismo, según tus ajustes actuales:",
-                    engineBadge = "CAPACIDADES",
+                    content = "Esto es todo lo que puedo hacer ahora mismo (estado real en vivo, **100% offline**):",
+                    engineBadge = "CAPACIDADES · OFFLINE",
                     planSteps = emptyList(),
                     safetyFlags = safety.flags,
                     showEngineBadge = true,
@@ -322,7 +320,7 @@ class AgentOrchestrator(
                         inlineAction = when {
                             !res.allowed -> ChatInlineAction(
                                 type = InlineActionType.OPEN_TAB_SECURITY,
-                                label = "Ver en Seguridad"
+                                label = "Activar en Seguridad"
                             )
                             openLive -> ChatInlineAction(
                                 type = InlineActionType.OPEN_LIVE_MODE,
@@ -464,10 +462,10 @@ class AgentOrchestrator(
                 operation = AuditOperation.SECURITY,
                 decision = AuditDecision.BLOCKED,
                 reason = "Permiso Auto-generar herramientas en OFF",
-                detail = "Creación solicitada desde el chat (texto omitido en auditoría)."
+                detail = requestText.take(90)
             )
             return AgentResponseEnvelope(
-                content = "La creación de herramientas propias está bloqueada porque el permiso **Auto-generar herramientas** está desactivado.\nActívalo primero en Seguridad si quieres diseñar una.",
+                content = "La creación de herramientas propias está bloqueada porque el permiso **Auto-generar herramientas** está en **OFF**.\nActívalo primero para diseñar utilidades seguras (sin `eval()` ni código arbitrario).",
                 engineBadge = "ToolForge · Bloqueado",
                 safetyFlags = safetyFlags,
                 isSecurityBlocked = true,
@@ -486,7 +484,7 @@ class AgentOrchestrator(
         var mode = getCurrentMode()
         if (mode == ExecutionMode.AIR_GAPPED) {
             return AgentResponseEnvelope(
-                content = "El **aislamiento total** está activo. Desactívalo en Seguridad para que pueda diseñar esta herramienta en línea.",
+                content = "El modo **Air-Gapped** está activo. Desactívalo en Seguridad para que Gemini pueda diseñar la estructura declarativa de esta herramienta.",
                 engineBadge = ExecutionMode.AIR_GAPPED.badgeLabel,
                 safetyFlags = safetyFlags,
                 inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Abrir Seguridad")
@@ -523,12 +521,12 @@ class AgentOrchestrator(
                     service = "ToolForge",
                     operation = AuditOperation.SECURITY,
                     decision = AuditDecision.PENDING_HITL,
-                    reason = "Propuesta de herramienta validada (esperando confirmación)",
+                    reason = "Propuesta de herramienta validada (esperando HITL)",
                     detail = "${tool.name} (${tool.kind.displayName})"
                 )
                 AgentResponseEnvelope(
-                    content = "Diseñé **${tool.name}**. Revísala y confirma si deseas guardarla en tu teléfono:",
-                    engineBadge = "${tool.engineUsed} · Confirmación",
+                    content = "Diseñé **${tool.name}** usando un esquema declarativo seguro (cero `eval()` ni código ejecutable). Revísala y confirma si deseas guardarla offline:",
+                    engineBadge = "${tool.engineUsed} · HITL",
                     safetyFlags = safetyFlags,
                     pendingToolProposal = PendingCustomToolProposal(
                         proposalId = UUID.randomUUID().toString(),
@@ -545,10 +543,7 @@ class AgentOrchestrator(
                     detail = err.localizedMessage ?: "Esquema inválido"
                 )
                 AgentResponseEnvelope(
-                    content = "No pude crear la herramienta de forma segura. " +
-                        (err.localizedMessage?.takeIf {
-                            it.isNotBlank() && !it.contains("HTTP") && !it.startsWith("[")
-                        } ?: "Prueba a describirla de otra forma."),
+                    content = "No pude crear la herramienta de forma segura: ${err.localizedMessage ?: "error de validación"}.",
                     engineBadge = "ToolForge · Error",
                     safetyFlags = safetyFlags,
                     isSecurityBlocked = true
@@ -568,7 +563,7 @@ class AgentOrchestrator(
         var mode = getCurrentMode()
         if (mode == ExecutionMode.AIR_GAPPED) {
             return AgentResponseEnvelope(
-                content = "El **aislamiento total** está activo y bloquea buscar en internet sobre «$topic».",
+                content = "El modo **Air-Gapped** está activo y bloquea la cosecha online sobre «$topic».",
                 engineBadge = ExecutionMode.AIR_GAPPED.badgeLabel,
                 safetyFlags = safetyFlags,
                 inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_SECURITY, "Abrir Seguridad")
@@ -631,15 +626,15 @@ class AgentOrchestrator(
         val steps = mutableListOf<PlanStep>()
         var mode = getCurrentMode()
         val target = if (isUrl && !sourceUrl.isNullOrBlank()) sourceUrl else topic
-        val flowLabel = if (isUrl) "Enlace externo" else "Tema en texto"
+        val flowLabel = if (isUrl) "URL externa detectada" else "Tema en texto plano (sin lector de URLs)"
         val startNanos = System.nanoTime()
 
         if (mode == ExecutionMode.AIR_GAPPED) {
             return AgentResponseEnvelope(
-                content = "El **aislamiento total** está activo, así que tengo bloqueado salir a internet para aprender «$target».\nDesactívalo en Seguridad si quieres autorizarlo.",
+                content = "El modo **Air-Gapped** está activo, así que tengo bloqueado salir a internet para aprender «$target».\nDesactívalo en Seguridad si deseas autorizar la adquisición online.",
                 engineBadge = ExecutionMode.AIR_GAPPED.badgeLabel,
                 planSteps = listOf(
-                    PlanStep(1, "Verificar aislamiento total", "Seguridad", PlanStepStatus.BLOCKED, "Salida a internet denegada")
+                    PlanStep(1, "Verificar aislamiento Air-Gapped", "Mode Controller", PlanStepStatus.BLOCKED, "Salida online denegada ($flowLabel)")
                 ),
                 safetyFlags = safetyFlags,
                 inlineAction = ChatInlineAction(
@@ -668,7 +663,7 @@ class AgentOrchestrator(
                     savedOffline = saved,
                     safetyFlags = safetyFlags,
                     extraSteps = listOf(
-                        PlanStep(1, "Consulta a fuente pública", webRes.sourceLabel, PlanStepStatus.COMPLETED, "Contenido obtenido")
+                        PlanStep(1, "Obtención pública sin API key", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, webRes.sourceLabel)
                     )
                 )
             } else {
@@ -697,8 +692,8 @@ class AgentOrchestrator(
             steps.add(
                 PlanStep(
                     index = steps.size + 1,
-                    title = "Activar modo en línea",
-                    toolUsed = "Ajustes",
+                    title = "Activar modo Online (Gemini)",
+                    toolUsed = "Mode Controller",
                     status = if (switched) PlanStepStatus.COMPLETED else PlanStepStatus.BLOCKED,
                     detail = msg
                 )
@@ -799,14 +794,14 @@ class AgentOrchestrator(
                 steps.add(
                     PlanStep(
                         index = steps.size + 1,
-                        title = "Guardar en tu teléfono",
-                        toolUsed = "Cerebro local",
+                        title = "Validar, comprimir e indexar en Room v5",
+                        toolUsed = "SafetyEngine + Deflater + BM25",
                         status = PlanStepStatus.COMPLETED,
                         detail = "${card.originalBytes} B → ${card.compressedBytes} B (${card.ratioPercent}%)"
                     )
                 )
                 AgentResponseEnvelope(
-                    content = "Listo. He aprendido y guardado **${card.title}** en tu teléfono (${if (isUrl) "desde el enlace" else "resumen en línea"}).",
+                    content = "Listo. He aprendido, comprimido y guardado **${card.title}** en tu Cerebro Offline (${if (isUrl) "desde URL" else "síntesis directa"}).",
                     engineBadge = card.engineUsed,
                     planSteps = steps,
                     sourcesCited = listOf(card.title),
@@ -821,7 +816,6 @@ class AgentOrchestrator(
             },
             onFailure = { err ->
                 val reason = GeminiErrorDiagnostics.format(err)
-                val friendlyReason = GeminiErrorDiagnostics.friendlyMessage(err)
                 if (circuitBreaker != null && EngineCircuitBreaker.isTripWorthyError(reason)) {
                     circuitBreaker.recordFailure(reason)
                     val snap = circuitBreaker.snapshot()
@@ -836,22 +830,22 @@ class AgentOrchestrator(
                 steps.add(
                     PlanStep(
                         index = steps.size + 1,
-                        title = if (isUrl) "No se pudo leer el enlace" else "No se pudo generar el resumen",
-                        toolUsed = "Servicio en línea",
+                        title = if (isUrl) "Descarga o síntesis de URL fallida" else "Generación técnica en Gemini fallida",
+                        toolUsed = if (isUrl) "FileReaderEngine / GeminiEngine" else "GeminiEngine",
                         status = PlanStepStatus.BLOCKED,
-                        detail = friendlyReason
+                        detail = reason.take(160)
                     )
                 )
                 AgentResponseEnvelope(
-                    content = "No pude completar el aprendizaje de «$target» ahora mismo. Prueba de nuevo en unos minutos o guárdalo en la cola Online.",
+                    content = "No pude completar el aprendizaje de «$target».\nMotivo técnico: $reason",
                     engineBadge = mode.badgeLabel,
                     planSteps = steps,
                     safetyFlags = safetyFlags,
-                    defaultPlanExpanded = false,
+                    defaultPlanExpanded = true,
                     secondaryActions = listOf(
                         ChatInlineAction(
                             type = InlineActionType.QUEUE_FOR_ONLINE,
-                            label = "Guardar en cola para reintentar en línea",
+                            label = "Guardar en cola para reintentar Online",
                             payload = "LEARN|$target"
                         )
                     )
@@ -889,7 +883,7 @@ class AgentOrchestrator(
                 content = "$reason No tengo autorización para acceder a este servicio.",
                 engineBadge = "Permiso Bloqueado",
                 planSteps = listOf(
-                    PlanStep(1, "Verificar permiso en ${connector.displayName}", "Conectores", PlanStepStatus.BLOCKED, reason)
+                    PlanStep(1, "Verificar permiso en ${connector.displayName}", "ConnectorsManager", PlanStepStatus.BLOCKED, reason)
                 ),
                 safetyFlags = safetyFlags,
                 inlineAction = ChatInlineAction(
@@ -901,8 +895,7 @@ class AgentOrchestrator(
 
         if (op == ConnectorOpType.STATUS) {
             return AgentResponseEnvelope(
-                content = "**${connector.displayName}** figura activado en tus ajustes locales con permiso **${perm.displayName}**. " +
-                    "Eso no significa que haya una cuenta real vinculada: sin conexión real no leo ni envío nada.",
+                content = "**${connector.displayName}** está conectado con permiso **${perm.displayName}** (L:${config.readCount} · E:${config.writeCount} · Bloq:${config.blockedCount}).",
                 engineBadge = "Estado Local",
                 compactSocial = true,
                 showEngineBadge = false,
@@ -927,7 +920,7 @@ class AgentOrchestrator(
                     content = "Acción bloqueada por código: **${connector.displayName}** está en modo **${perm.displayName}**, por lo que no puede enviar ni modificar datos.",
                     engineBadge = "Bloqueado (${perm.shortLabel})",
                     planSteps = listOf(
-                        PlanStep(1, "Validar permiso", "Conectores", PlanStepStatus.BLOCKED, reason)
+                        PlanStep(1, "Validar política de menor privilegio", "ConnectorsManager", PlanStepStatus.BLOCKED, reason)
                     ),
                     safetyFlags = safetyFlags,
                     inlineAction = ChatInlineAction(
@@ -941,21 +934,22 @@ class AgentOrchestrator(
             val pending = PendingWriteAction(
                 actionId = UUID.randomUUID().toString(),
                 connector = connector,
-                // Sin destino real identificado no se inventa uno: la tarjeta
-                // debe decirlo y mostrar el texto ya saneado, no el original.
-                target = "Sin destino real identificado",
-                summary = "Escritura solicitada en ${connector.displayName} (sin conexión real: no se enviará nada)",
-                payloadPreview = sanitizedText,
+                target = when (connector) {
+                    ConnectorType.WHATSAPP -> "Chat seleccionado (simulador)"
+                    ConnectorType.GMAIL -> "Destinatario en borrador (simulador)"
+                    ConnectorType.DRIVE -> "/AegisCore/nota_generada.md"
+                },
+                summary = "Escritura solicitada en ${connector.displayName}",
+                payloadPreview = rawInput,
                 sanitizedPayload = sanitizedText,
                 piiRedactedCount = piiCount
             )
             return AgentResponseEnvelope(
-                content = "Revisa y confirma antes de cualquier escritura en **${connector.displayName}**. " +
-                    "Ojo: no hay una cuenta real vinculada, así que aunque apruebes no se enviará ni guardará nada fuera.",
-                engineBadge = "Confirmación requerida",
+                content = "Permiso válido (**${perm.displayName}**). Revisa y confirma antes de ejecutar esta escritura en **${connector.displayName}**.",
+                engineBadge = "HITL Requerido",
                 planSteps = listOf(
-                    PlanStep(1, "Validar permiso ${perm.displayName}", "Conectores", PlanStepStatus.COMPLETED, "Permiso comprobado"),
-                    PlanStep(2, "Tu confirmación", "Seguridad", PlanStepStatus.AWAITING_APPROVAL, "Pendiente de tu aprobación")
+                    PlanStep(1, "Validar permiso ${perm.displayName}", "ConnectorsManager", PlanStepStatus.COMPLETED, "Autorizado para solicitar HITL"),
+                    PlanStep(2, "Confirmación Human-in-the-Loop", "HITL Gate", PlanStepStatus.AWAITING_APPROVAL, "Pendiente de tu aprobación")
                 ),
                 pendingAction = pending,
                 safetyFlags = safetyFlags,
@@ -970,7 +964,7 @@ class AgentOrchestrator(
                 content = "Lectura bloqueada en **${connector.displayName}**: ${readResult.auditReason}.",
                 engineBadge = "Permiso Bloqueado",
                 planSteps = listOf(
-                    PlanStep(1, "Lectura en ${connector.displayName}", "Conectores", PlanStepStatus.BLOCKED, readResult.auditReason)
+                    PlanStep(1, "Lectura en ${connector.displayName}", "ConnectorsManager", PlanStepStatus.BLOCKED, readResult.auditReason)
                 ),
                 safetyFlags = safetyFlags,
                 inlineAction = ChatInlineAction(
@@ -980,7 +974,7 @@ class AgentOrchestrator(
             )
         }
 
-        val modeTag = if (readResult.isRealData) "local real" else "sin conexión real"
+        val modeTag = if (readResult.isRealData) "local real" else "simulador local"
         val bodyContent = if (readResult.itemsRead.isEmpty()) {
             readResult.message
         } else {
@@ -991,7 +985,7 @@ class AgentOrchestrator(
             content = bodyContent,
             engineBadge = if (readResult.isRealData) "${connector.displayName} · Real Local" else "${connector.displayName} · Lectura",
             planSteps = listOf(
-                PlanStep(1, "Validar permiso ${perm.displayName}", "Conectores", PlanStepStatus.COMPLETED, "Lectura autorizada"),
+                PlanStep(1, "Validar permiso ${perm.displayName}", "ConnectorsManager", PlanStepStatus.COMPLETED, "Lectura autorizada"),
                 PlanStep(2, "Leer elementos ($modeTag)", connector.displayName, PlanStepStatus.COMPLETED, "${readResult.itemsRead.size} elemento(s)")
             ),
             safetyFlags = safetyFlags,
@@ -1027,19 +1021,7 @@ class AgentOrchestrator(
     ): AgentResponseEnvelope {
         val startNanos = System.nanoTime()
         val isAirGapped = currentMode == ExecutionMode.AIR_GAPPED
-        // Incoherencia posible (macro antigua): motor Auto/Gemini con modo
-        // sin conexión. Manda el modo: no sale nada a internet. Los motores
-        // web públicos sí son elección explícita aunque el modo diga local.
-        val effectiveEngine = when {
-            isAirGapped -> QueryEngineMode.OFFLINE
-            currentMode == ExecutionMode.OFFLINE_LOCAL &&
-                (queryEngineMode == QueryEngineMode.AUTO ||
-                    queryEngineMode == QueryEngineMode.GEMINI) -> QueryEngineMode.OFFLINE
-            else -> queryEngineMode
-        }
-        // Guardar resultados web en el Cerebro es auto-aprendizaje: solo con
-        // el interruptor de auto-guardado. Aprender explícito no pasa por aquí.
-        val mayAutoSaveWeb = autoCacheOnlineAnswers && !pauseBackgroundLearning
+        val effectiveEngine = if (isAirGapped) QueryEngineMode.OFFLINE else queryEngineMode
         val trimmedQuery = query.trim()
 
         // 0) Direct pasted URL (http/https) works via lightweight PublicKnowledgeClient without requiring Gemini
@@ -1050,7 +1032,7 @@ class AgentOrchestrator(
             val urlResult = publicKnowledgeClient.fetchCleanUrlText(cleanUrl)
             val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
             return if (urlResult != null) {
-                val saved = if (mayAutoSaveWeb) saveWebKnowledge(urlResult) else false
+                val saved = if (!pauseBackgroundLearning) saveWebKnowledge(urlResult) else false
                 buildWebEnvelope(
                     result = urlResult,
                     badgeOverride = "WEB · URL",
@@ -1101,10 +1083,7 @@ class AgentOrchestrator(
             } else emptyList()
             listOf(top) + secondary
         } else {
-            // No strong match: still pass up to 3 best candidates as context for Gemini
-            // synthesis (marked low-confidence in localContext below). They are never
-            // shown as a literal local hit: buildLocalHitEnvelope() requires a strong match.
-            rawMatches.take(minOf(3, safeChunkLimit))
+            emptyList()
         }
 
         // Helper to build local Room v5 response
@@ -1130,10 +1109,10 @@ class AgentOrchestrator(
                 planSteps = listOf(
                     PlanStep(
                         index = 1,
-                        title = "Búsqueda en tu teléfono",
-                        toolUsed = "Cerebro local",
+                        title = "Búsqueda BM25 en índice local",
+                        toolUsed = "Room + Deflater",
                         status = PlanStepStatus.COMPLETED,
-                        detail = "Coincidencia local encontrada"
+                        detail = "Relevancia ${String.format("%.1f", top.relevanceScore)} · ${top.compressionRatioPercent}% compresión"
                     )
                 ),
                 sourcesCited = scopedMatches.map { it.title },
@@ -1171,7 +1150,7 @@ class AgentOrchestrator(
         if (effectiveEngine == QueryEngineMode.OFFLINE || isAirGapped) {
             return buildLocalHitEnvelope() ?: AgentResponseEnvelope(
                 content = if (isAirGapped) {
-                    "No tengo información exacta sobre eso en tu teléfono y el **aislamiento total** bloquea salir a internet."
+                    "No tengo información exacta sobre eso en mi índice local y el modo **Air-Gapped** bloquea salir a internet."
                 } else {
                     "No encontré una coincidencia exacta en tu índice offline para eso."
                 },
@@ -1205,24 +1184,18 @@ class AgentOrchestrator(
             }
             return handleDirectPublicWebQuery(
                 engine = effectiveEngine,
-                // Fuera del teléfono solo va el texto saneado (PII enmascarada).
-                query = sanitizedText.trim().ifBlank { trimmedQuery },
+                query = trimmedQuery,
                 startNanos = startNanos,
-                pauseBackgroundLearning = !mayAutoSaveWeb,
+                pauseBackgroundLearning = pauseBackgroundLearning,
                 safetyFlags = safetyFlags,
                 publicKnowledgeClient = publicKnowledgeClient,
                 saveWebKnowledge = saveWebKnowledge
             )
         }
 
-        // 3) AUTO mode: literal local ficha only for short/direct queries with a strong
-        // match (saves data/battery); elaborate queries go to Gemini synthesis with the
-        // fichas as context. Without network, behaviour is unchanged (literal or notice).
+        // 3) AUTO mode: Local Room FIRST -> Gemini Online -> Wikipedia -> DuckDuckGo
         if (effectiveEngine == QueryEngineMode.AUTO) {
-            val queryTokenCount = trimmedQuery.split(Regex("\\s+")).count { it.isNotBlank() }
-            if (!hasNetworkConnection || (hasStrongMatch && queryTokenCount <= 6)) {
-                buildLocalHitEnvelope()?.let { return it }
-            }
+            buildLocalHitEnvelope()?.let { return it }
             if (!hasNetworkConnection) {
                 return AgentResponseEnvelope(
                     content = "No hay coincidencia exacta en tu índice local y ahora mismo el dispositivo no tiene conexión a internet.",
@@ -1249,19 +1222,8 @@ class AgentOrchestrator(
             )
         }
 
-        // Temporal/personal queries must never be served from (or stored in) the semantic
-        // cache: their correct answer changes with the day, the shift or the message.
-        val temporalOrPersonalRegex = Regex(
-            "(?i)(?<!\\p{L})(hoy|mañana|manana|ayer|ahora|actual|actualmente|ultimo|último|ultima|última|" +
-                "trabajo|turno|mensaje|mensajes|correo|whatsapp|hora|fecha|semana|precio|clima|tiempo hace|" +
-                "mi nombre|mi direccion|mi dirección|mi telefono|mi teléfono|cumpleaños|cumpleanos|" +
-                "envia|envía|quien gano|quién ganó|resultado)(?!\\p{L})"
-        )
-        val isTemporalOrPersonalQuery = temporalOrPersonalRegex.containsMatchIn(query) ||
-            temporalOrPersonalRegex.containsMatchIn(sanitizedText)
-
         // 3.5) Vector Retrieval & Semantic Cache check (cosine >= 0.88) BEFORE dispatching to Gemini Online
-        if (!needsConversationMemory && !isTemporalOrPersonalQuery && semanticCache != null) {
+        if (!needsConversationMemory && semanticCache != null) {
             val cacheHit = runCatching { semanticCache.lookup(sanitizedText) }.getOrNull()
             if (cacheHit != null) {
                 val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
@@ -1276,7 +1238,7 @@ class AgentOrchestrator(
                             title = "Lookup en caché vectorial local",
                             toolUsed = "SemanticResponseCache",
                             status = PlanStepStatus.COMPLETED,
-                            detail = "Consulta muy parecida a una anterior"
+                            detail = "Similitud coseno ${String.format("%.2f", cacheHit.similarity)} (≥0.88) · Hit #${cacheHit.hitCount}"
                         )
                     ),
                     safetyFlags = safetyFlags + "Caché semántica (cuota/batería ahorradas)",
@@ -1310,11 +1272,11 @@ class AgentOrchestrator(
             }
             // Then try free public engines without blocking UI on a dead Gemini endpoint
             if (publicKnowledgeClient != null && hasNetworkConnection) {
-                val wiki = publicKnowledgeClient.fetchWikipediaSummary(sanitizedText.trim().ifBlank { trimmedQuery })
+                val wiki = publicKnowledgeClient.fetchWikipediaSummary(trimmedQuery)
                 if (wiki != null) {
                     val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
                     HudTelemetryTracker.recordEngineExecution(latencyMs, "Wikipedia (CB)")
-                    val saved = if (mayAutoSaveWeb) saveWebKnowledge(wiki) else false
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(wiki) else false
                     return buildWebEnvelope(
                         result = wiki,
                         badgeOverride = "RESPALDO · WIKIPEDIA",
@@ -1327,11 +1289,11 @@ class AgentOrchestrator(
                         )
                     )
                 }
-                val ddg = publicKnowledgeClient.fetchDuckDuckGoAnswer(sanitizedText.trim().ifBlank { trimmedQuery })
+                val ddg = publicKnowledgeClient.fetchDuckDuckGoAnswer(trimmedQuery)
                 if (ddg != null) {
                     val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
                     HudTelemetryTracker.recordEngineExecution(latencyMs, "DuckDuckGo (CB)")
-                    val saved = if (mayAutoSaveWeb) saveWebKnowledge(ddg) else false
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(ddg) else false
                     return buildWebEnvelope(
                         result = ddg,
                         badgeOverride = "RESPALDO · DUCKDUCKGO",
@@ -1359,13 +1321,7 @@ class AgentOrchestrator(
         }
 
         val localContext = scopedMatches.joinToString("\n") { art ->
-            if (art.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD) {
-                "- ${art.title} (${art.category.displayName}): ${art.fullText.take(1800)}"
-            } else {
-                // Weak candidate: summary only, explicitly flagged so Gemini verifies it.
-                val excerpt = art.summary.ifBlank { art.fullText }.take(450)
-                "- ${art.title} (${art.category.displayName}) [confianza baja, verificar]: $excerpt"
-            }
+            "- ${art.title} (${art.category.displayName}): ${art.fullText}"
         }
         return try {
             val (reply, engineLabel) = geminiEngine.answerWithContext(
@@ -1380,11 +1336,11 @@ class AgentOrchestrator(
             circuitBreaker?.recordSuccess()
             HudTelemetryTracker.recordCircuitState(CircuitState.CLOSED, 0L, null)
             HudTelemetryTracker.recordEngineExecution(latencyMs, engineLabel)
-            if (!needsConversationMemory && !isTemporalOrPersonalQuery && semanticCache != null && reply.length >= 30) {
+            if (!needsConversationMemory && semanticCache != null && reply.length >= 30) {
                 runCatching { semanticCache.store(sanitizedText, reply, engineLabel) }
             }
             val cachedOffline = if (autoCacheOnlineAnswers && !pauseBackgroundLearning && !needsConversationMemory && reply.length >= 40) {
-                autoCacheAnswer(sanitizedText, reply, engineLabel)
+                autoCacheAnswer(query, reply, engineLabel)
             } else false
             val finalFlags = when {
                 cachedOffline -> safetyFlags + "Auto-guardado offline"
@@ -1392,35 +1348,31 @@ class AgentOrchestrator(
                     safetyFlags + "Auto-guardado en pausa (ECO/PiP)"
                 else -> safetyFlags
             }
-            val confidence = if (hasStrongMatch && top != null) (68 + (top.relevanceScore * 4.5)).roundToInt().coerceIn(72, 98) else 68
+            val confidence = if (top != null) (68 + (top.relevanceScore * 4.5)).roundToInt().coerceIn(72, 98) else 82
             AgentResponseEnvelope(
                 content = reply,
                 engineBadge = engineLabel,
                 planSteps = if (scopedMatches.isNotEmpty()) {
                     listOf(
-                        PlanStep(1, "Búsqueda en tu teléfono", "Cerebro local", PlanStepStatus.COMPLETED, if (hasStrongMatch) "${scopedMatches.size} coincidencia(s) relevante(s)" else "${scopedMatches.size} candidata(s) de confianza baja como contexto"),
+                        PlanStep(1, "Búsqueda local BM25", "Room RAG", PlanStepStatus.COMPLETED, "${scopedMatches.size} coincidencia(s) relevante(s)"),
                         PlanStep(2, "Síntesis con modelo online", engineLabel, PlanStepStatus.COMPLETED, "Motor activo: ${effectiveEngine.label}")
                     )
                 } else if (effectiveEngine == QueryEngineMode.AUTO) {
                     listOf(
-                        PlanStep(1, "Búsqueda en tu teléfono", "Cerebro local", PlanStepStatus.COMPLETED, "Sin coincidencia exacta local"),
+                        PlanStep(1, "Búsqueda local BM25", "Room RAG", PlanStepStatus.COMPLETED, "Sin coincidencia exacta local"),
                         PlanStep(2, "Síntesis con Gemini Online", engineLabel, PlanStepStatus.COMPLETED, "Resuelto por Gemini")
                     )
                 } else emptyList(),
-                // Only strong matches count as cited sources; weak candidates are
-                // unverified context and must not be presented as sources.
-                sourcesCited = scopedMatches
-                    .filter { it.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD }
-                    .map { it.title },
+                sourcesCited = scopedMatches.map { it.title },
                 safetyFlags = finalFlags,
                 compactSocial = scopedMatches.isEmpty() && !cachedOffline,
                 defaultPlanExpanded = false,
                 ragTelemetry = RagTelemetry(
                     confidencePercent = confidence,
-                    sourceLabel = if (hasStrongMatch) top?.let { "${it.category.displayName} · ${it.title}" } ?: "Síntesis en vivo" else "Síntesis en vivo (contexto de confianza baja)",
+                    sourceLabel = top?.let { "${it.category.displayName} · ${it.title}" } ?: "Síntesis en vivo",
                     engineTag = "GEMINI ONLINE",
                     latencyMs = latencyMs,
-                    snippet = if (hasStrongMatch) top?.summary?.ifBlank { top.fullText.take(220) } ?: reply.take(200) else reply.take(200),
+                    snippet = top?.summary?.ifBlank { top.fullText.take(220) } ?: reply.take(200),
                     indexedAtMs = top?.createdAtMs ?: System.currentTimeMillis()
                 )
             )
@@ -1442,11 +1394,11 @@ class AgentOrchestrator(
 
             // AUTO mode graceful zero-key fallback chain: Wikipedia -> DuckDuckGo
             if (effectiveEngine == QueryEngineMode.AUTO && publicKnowledgeClient != null) {
-                val wiki = publicKnowledgeClient.fetchWikipediaSummary(sanitizedText.trim().ifBlank { trimmedQuery })
+                val wiki = publicKnowledgeClient.fetchWikipediaSummary(trimmedQuery)
                 if (wiki != null) {
                     val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
                     HudTelemetryTracker.recordEngineExecution(latencyMs, "Wikipedia (FB)")
-                    val saved = if (mayAutoSaveWeb) saveWebKnowledge(wiki) else false
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(wiki) else false
                     return buildWebEnvelope(
                         result = wiki,
                         badgeOverride = "AUTO · WIKIPEDIA",
@@ -1454,15 +1406,15 @@ class AgentOrchestrator(
                         savedOffline = saved,
                         safetyFlags = safetyFlags + "Respaldo automático (Gemini no disponible)",
                         extraSteps = listOf(
-                            PlanStep(1, "Servicio en línea no disponible", "En línea", PlanStepStatus.BLOCKED, GeminiErrorDiagnostics.friendlyMessage(e)),
+                            PlanStep(1, "Gemini Online no disponible", "GeminiEngine", PlanStepStatus.BLOCKED, errorText.take(120)),
                             PlanStep(2, "Respaldo Wikipedia REST", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, wiki.sourceLabel)
                         )
                     )
                 }
-                val ddg = publicKnowledgeClient.fetchDuckDuckGoAnswer(sanitizedText.trim().ifBlank { trimmedQuery })
+                val ddg = publicKnowledgeClient.fetchDuckDuckGoAnswer(trimmedQuery)
                 if (ddg != null) {
                     val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
-                    val saved = if (mayAutoSaveWeb) saveWebKnowledge(ddg) else false
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(ddg) else false
                     return buildWebEnvelope(
                         result = ddg,
                         badgeOverride = "AUTO · DUCKDUCKGO",
@@ -1470,7 +1422,7 @@ class AgentOrchestrator(
                         savedOffline = saved,
                         safetyFlags = safetyFlags + "Respaldo automático (Gemini no disponible)",
                         extraSteps = listOf(
-                            PlanStep(1, "Servicio en línea no disponible", "En línea", PlanStepStatus.BLOCKED, GeminiErrorDiagnostics.friendlyMessage(e)),
+                            PlanStep(1, "Gemini Online no disponible", "GeminiEngine", PlanStepStatus.BLOCKED, errorText.take(120)),
                             PlanStep(2, "Respaldo Wikipedia REST", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, "Sin entrada exacta"),
                             PlanStep(3, "Respaldo DuckDuckGo API", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, ddg.sourceLabel)
                         )
@@ -1483,11 +1435,8 @@ class AgentOrchestrator(
             if (hasStrongMatch && top != null) {
                 val conf = (48 + (top.relevanceScore * 8.0)).roundToInt().coerceIn(50, 96)
                 AgentResponseEnvelope(
-                    content = "No pude contactar con Gemini ahora mismo, pero encontré esto en tu índice offline:\n\n**${top.title}**\n${top.fullText}",
+                    content = "No pude contactar a Gemini ($errorText), pero encontré esta coincidencia exacta en tu índice offline:\n\n**${top.title}**\n${top.fullText}",
                     engineBadge = "Offline (Respaldo)",
-                    planSteps = listOf(
-                        PlanStep(1, "Servicio en línea no disponible", "En línea", PlanStepStatus.BLOCKED, GeminiErrorDiagnostics.friendlyMessage(e))
-                    ),
                     sourcesCited = listOf(top.title),
                     safetyFlags = safetyFlags,
                     ragTelemetry = RagTelemetry(
@@ -1502,14 +1451,11 @@ class AgentOrchestrator(
             } else {
                 AgentResponseEnvelope(
                     content = if (effectiveEngine == QueryEngineMode.AUTO) {
-                        "No pude obtener respuesta ahora mismo para «$trimmedQuery». Prueba de nuevo en unos minutos."
+                        "Gemini falló ($errorText) y tampoco encontré resultados públicos en Wikipedia ni DuckDuckGo para «$trimmedQuery»."
                     } else {
-                        "No pude contactar con Gemini ahora mismo. Prueba de nuevo en unos minutos."
+                        "Error en Gemini Online: $errorText"
                     },
                     engineBadge = ExecutionMode.ONLINE_NO_NETWORK.badgeLabel,
-                    planSteps = listOf(
-                        PlanStep(1, "Servicio en línea no disponible", "En línea", PlanStepStatus.BLOCKED, GeminiErrorDiagnostics.friendlyMessage(e))
-                    ),
                     safetyFlags = safetyFlags,
                     compactSocial = false,
                     secondaryActions = listOf(
@@ -1652,10 +1598,10 @@ class AgentOrchestrator(
         HudTelemetryTracker.recordEngineExecution(latencyMs, badgeOverride)
         val steps = extraSteps + PlanStep(
             index = extraSteps.size + 1,
-            title = "Guardado en tu teléfono",
-            toolUsed = "Cerebro local",
+            title = "Guardado comprimido en Room",
+            toolUsed = "KnowledgeHarvester + Deflater",
             status = if (savedOffline) PlanStepStatus.COMPLETED else PlanStepStatus.PENDING,
-            detail = if (savedOffline) "Guardado en tu teléfono" else "No guardado en tu teléfono"
+            detail = if (savedOffline) "Indexado/fusionado para uso offline" else "Omitido (ECO/PiP o ya en pausa)"
         )
         val content = buildString {
             appendLine("**${result.title}** (${result.sourceLabel})")

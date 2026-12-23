@@ -24,14 +24,14 @@ class UserTwinManager(
     private val userTwinDao: UserTwinDao,
     private val resourceGovernor: ResourceGovernor
 ) {
-    // Compartido entre instancias (ver EvolutionEngine).
+    private val mutex = Mutex()
 
     val profileFlow: Flow<UserTwinProfileUi> = userTwinDao.observeProfile().map { entity ->
         entity?.toUi() ?: UserTwinProfileUi()
     }
 
     suspend fun ensureInitialized() = withContext(resourceGovernor.ioDispatcher()) {
-        MUTEX.withLock {
+        mutex.withLock {
             if (userTwinDao.getProfileOnce() == null) {
                 userTwinDao.upsert(UserTwinProfileEntity())
             }
@@ -43,16 +43,12 @@ class UserTwinManager(
     }
 
     suspend fun saveProfile(profile: UserTwinProfileUi) = withContext(resourceGovernor.ioDispatcher()) {
-        MUTEX.withLock {
+        mutex.withLock {
             userTwinDao.upsert(
                 profile.copy(
                     preferredLanguage = profile.preferredLanguage.trim().ifBlank { "Español" }.take(32),
-                    interests = profile.interests
-                        .map { it.replace(",", " ").trim().take(64) }
-                        .filter { it.isNotBlank() }.distinct().take(18),
-                    activeProjects = profile.activeProjects
-                        .map { it.replace(",", " ").trim().take(64) }
-                        .filter { it.isNotBlank() }.distinct().take(12),
+                    interests = profile.interests.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(18),
+                    activeProjects = profile.activeProjects.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(12),
                     updatedAtMs = System.currentTimeMillis()
                 ).toEntity()
             )
@@ -60,7 +56,7 @@ class UserTwinManager(
     }
 
     suspend fun resetProfile() = withContext(resourceGovernor.ioDispatcher()) {
-        MUTEX.withLock {
+        mutex.withLock {
             userTwinDao.upsert(UserTwinProfileEntity(updatedAtMs = System.currentTimeMillis()))
         }
     }
@@ -71,11 +67,11 @@ class UserTwinManager(
      */
     suspend fun observeUserPrompt(prompt: String) = withContext(resourceGovernor.ioDispatcher()) {
         if (resourceGovernor.shouldPauseBackgroundTasks()) return@withContext
-        val clean = prompt.trim().take(2_000)
+        val clean = prompt.trim()
         if (clean.length < 6) return@withContext
         val norm = CompressionUtil.normalizeText(clean)
 
-        MUTEX.withLock {
+        mutex.withLock {
             val current = userTwinDao.getProfileOnce()?.toUi() ?: UserTwinProfileUi()
             var changed = false
             var style = current.stylePreference
@@ -84,32 +80,19 @@ class UserTwinManager(
             val interests = current.interests.toMutableList()
             val projects = current.activeProjects.toMutableList()
 
-            // Solo preferencias explícitas de estilo: mencionar «corto»,
-            // «completo» o «directo» hablando de otra cosa no debe cambiar
-            // el perfil guardado, y una negación manda sobre la mención.
-            val wantsConcise = Regex(
-                "\\b(prefiero|quiero|responde|respondeme|se|habla|escribe)\\b[^.]{0,24}\\b(breve|breves|corto|cortas|conciso|concisa|directo|directa|resumido)\\b" +
-                    "|\\b(en pocas palabras|al grano|respuestas cortas|respuestas breves)\\b"
-            ).containsMatchIn(norm) &&
-                !Regex("\\b(no|nunca)\\b[^.]{0,16}\\b(breve|corto|conciso|resumido)\\b").containsMatchIn(norm)
-            val wantsDetailed = Regex(
-                "\\b(prefiero|quiero|responde|respondeme|explica|explicame)\\b[^.]{0,24}\\b(detallado|detallada|completo|completa|paso a paso|con detalle)\\b" +
-                    "|\\b(profundiza|explica bien|respuestas detalladas)\\b"
-            ).containsMatchIn(norm) &&
-                !Regex("\\b(no|nunca)\\b[^.]{0,16}\\b(detallado|completo|paso a paso)\\b").containsMatchIn(norm)
-            if (wantsConcise) {
+            if (Regex("\\b(se breve|resumido|conciso|en pocas palabras|corto|directo)\\b").containsMatchIn(norm)) {
                 if (style != ResponseStylePref.CONCISO) {
                     style = ResponseStylePref.CONCISO
                     changed = true
                 }
-            } else if (wantsDetailed) {
+            } else if (Regex("\\b(detallado|paso a paso|profundiza|explica bien|completo)\\b").containsMatchIn(norm)) {
                 if (style != ResponseStylePref.DETALLADO) {
                     style = ResponseStylePref.DETALLADO
                     changed = true
                 }
             }
 
-            if (Regex("\\b(explica simple|para principiantes|sin tecnicismos|en lenguaje simple)\\b").containsMatchIn(norm)) {
+            if (Regex("\\b(explica simple|para principiantes|sin tecnicismos|facil)\\b").containsMatchIn(norm)) {
                 if (tone != TechnicalTonePref.SIMPLE) {
                     tone = TechnicalTonePref.SIMPLE
                     changed = true
@@ -121,16 +104,9 @@ class UserTwinManager(
                 }
             }
 
-            val projectMatch = Regex("(?i)(?:mi proyecto(?: se llama| es)?|estoy desarrollando|trabajando en (?:el|mi) proyecto)\\s+([\\p{L}0-9_\\- ]{3,32})").find(clean)
-            projectMatch?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', ',', ';')
-                ?.split(Regex("\\s+"))?.take(3)?.joinToString(" ")
-                ?.takeIf { proj ->
-                    proj.length >= 3 &&
-                        proj.substringBefore(' ').lowercase() !in
-                        setOf("la", "el", "una", "un", "mi", "los", "las", "en", "con")
-                }
-                ?.let { proj ->
-                if (projects.none { it.equals(proj, ignoreCase = true) }) {
+            val projectMatch = Regex("(?i)(?:mi proyecto|estoy desarrollando|trabajando en)\\s+([\\p{L}0-9_\\- ]{3,32})").find(clean)
+            projectMatch?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', ',', ';')?.let { proj ->
+                if (proj.length >= 3 && projects.none { it.equals(proj, ignoreCase = true) }) {
                     projects.add(0, proj)
                     changed = true
                 }
@@ -141,17 +117,8 @@ class UserTwinManager(
                 "ia", "inteligencia artificial", "ciberseguridad", "fisica", "historia",
                 "derecho", "salud", "idiomas", "arxiv", "python", "arquitectura"
             )
-            domainKeywords.firstOrNull { kw ->
-                Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(norm)
-            }?.let { kw ->
-                val pretty = when (kw) {
-                    "ia" -> "IA"
-                    "rag" -> "RAG"
-                    "fts5" -> "FTS5"
-                    "api" -> "API"
-                    "sql" -> "SQL"
-                    else -> kw.replaceFirstChar { it.uppercase() }
-                }
+            domainKeywords.firstOrNull { kw -> norm.contains(kw) }?.let { kw ->
+                val pretty = kw.replaceFirstChar { it.uppercase() }
                 if (interests.none { it.equals(pretty, ignoreCase = true) }) {
                     interests.add(0, pretty)
                     changed = true
@@ -178,7 +145,7 @@ class UserTwinManager(
      */
     suspend fun applyFeedbackSignal(positive: Boolean, replyContent: String) =
         withContext(resourceGovernor.ioDispatcher()) {
-            MUTEX.withLock {
+            mutex.withLock {
                 val current = userTwinDao.getProfileOnce()?.toUi() ?: UserTwinProfileUi()
                 val hasCode = replyContent.contains("```") || replyContent.contains("fun ")
                 val isShort = replyContent.length < 360
@@ -206,13 +173,7 @@ class UserTwinManager(
     suspend fun snapshotJson(): String = exportJson().toString()
 
     suspend fun restoreFromSnapshot(snapshotJson: String) = withContext(resourceGovernor.ioDispatcher()) {
-        try {
-            importJson(JSONObject(snapshotJson))
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            throw ce
-        } catch (_: Exception) {
-            // Snapshot corrupto: se conserva el perfil actual.
-        }
+        runCatching { importJson(JSONObject(snapshotJson)) }
     }
 
     suspend fun exportJson(): JSONObject = withContext(resourceGovernor.ioDispatcher()) {
@@ -234,10 +195,8 @@ class UserTwinManager(
             stylePreference = ResponseStylePref.fromString(obj.optString("stylePreference", "BALANCEADO")),
             tonePreference = TechnicalTonePref.fromString(obj.optString("tonePreference", "TECNICO")),
             preferredLanguage = obj.optString("preferredLanguage", "Español").ifBlank { "Español" }.take(32),
-            interests = (0 until minOf(interestsArr.length(), 64))
-                .mapNotNull { interestsArr.optString(it).trim().take(64).takeIf { s -> s.isNotBlank() } },
-            activeProjects = (0 until minOf(projectsArr.length(), 64))
-                .mapNotNull { projectsArr.optString(it).trim().take(64).takeIf { s -> s.isNotBlank() } },
+            interests = (0 until interestsArr.length()).mapNotNull { interestsArr.optString(it).trim().takeIf { s -> s.isNotBlank() } },
+            activeProjects = (0 until projectsArr.length()).mapNotNull { projectsArr.optString(it).trim().takeIf { s -> s.isNotBlank() } },
             preferredCodeBlocks = obj.optBoolean("preferredCodeBlocks", false),
             updatedAtMs = System.currentTimeMillis()
         )
@@ -245,18 +204,12 @@ class UserTwinManager(
     }
 
     companion object {
-        private val MUTEX = Mutex()
-
         private fun UserTwinProfileEntity.toUi() = UserTwinProfileUi(
             stylePreference = ResponseStylePref.fromString(stylePreference),
             tonePreference = TechnicalTonePref.fromString(tonePreference),
-            preferredLanguage = preferredLanguage.trim().take(32).ifBlank { "Español" },
-            interests = interestsCsv.take(4_000).split(",")
-                .map { it.trim().take(64) }.filter { it.isNotBlank() }
-                .distinct().take(18),
-            activeProjects = activeProjectsCsv.take(4_000).split(",")
-                .map { it.trim().take(64) }.filter { it.isNotBlank() }
-                .distinct().take(12),
+            preferredLanguage = preferredLanguage.ifBlank { "Español" },
+            interests = interestsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() },
+            activeProjects = activeProjectsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() },
             preferredCodeBlocks = preferredCodeBlocks,
             updatedAtMs = updatedAtMs
         )

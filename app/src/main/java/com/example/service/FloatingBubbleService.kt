@@ -30,34 +30,27 @@ class FloatingBubbleService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // startForeground() va primero SIEMPRE: si nos arrancaron con
-        // startForegroundService() y paramos sin llamarlo (sin permiso de overlay
-        // o acción STOP inmediata), Android mata la app con
-        // ForegroundServiceDidNotStartInTimeException.
-        ensureNotificationChannel()
-        val notification = buildNotification()
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
-        } catch (_: Exception) {
-            // Tipo/permiso no válido o arranque en segundo plano no permitido.
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
             _isRunning.value = false
             stopSelf()
             return START_NOT_STICKY
         }
 
-        if (intent?.action == ACTION_STOP || !Settings.canDrawOverlays(this)) {
-            _isRunning.value = false
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+        ensureNotificationChannel()
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
         }
 
         if (bubbleController == null) {
@@ -66,18 +59,12 @@ class FloatingBubbleService : Service() {
                 onCloseRequested = { stopSelf() }
             )
         }
-        val shown = bubbleController?.show() == true
-        _isRunning.value = shown
-        if (!shown) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        bubbleController?.show()
+        _isRunning.value = true
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         bubbleController?.dismiss()
         bubbleController = null
         _isRunning.value = false
@@ -113,29 +100,12 @@ class FloatingBubbleService : Service() {
         val closeIntent = Intent(this, FloatingBubbleService::class.java).apply {
             action = ACTION_STOP
         }
-        // getForegroundService (API 26+), no getService: este servicio es un
-        // foreground service y, con las restricciones de arranque en segundo
-        // plano de Android 12+, el PendingIntent de la acción «Cerrar» debe
-        // despacharse como arranque en primer plano para que el sistema lo
-        // entregue de forma fiable. onStartCommand ya llama a
-        // startForeground() antes de atender ACTION_STOP, así que se cumple
-        // el plazo que exige ese tipo de arranque. En API 24-25 (minSdk 24)
-        // getForegroundService no existe y se usa getService.
-        val closePi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            PendingIntent.getForegroundService(
-                this,
-                102,
-                closeIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-        } else {
-            PendingIntent.getService(
-                this,
-                102,
-                closeIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-        }
+        val closePi = PendingIntent.getService(
+            this,
+            102,
+            closeIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)

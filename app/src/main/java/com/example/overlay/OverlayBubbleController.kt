@@ -14,7 +14,6 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.text.InputFilter
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -35,13 +34,11 @@ import com.example.data.model.QueryEngineMode
 import com.example.data.repository.AegisRepository
 import com.example.domain.voice.VoiceSilenceMonitor
 import com.example.widget.AegisWidgetProvider
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -58,14 +55,7 @@ class OverlayBubbleController(
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val repo by lazy { AegisRepository(context.applicationContext) }
-    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-
-    private fun ensureScope(): CoroutineScope {
-        if (!scope.isActive) {
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        }
-        return scope
-    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var collapsedView: View? = null
     private var expandedView: View? = null
@@ -92,24 +82,19 @@ class OverlayBubbleController(
         }
     }
 
-    /** @return true si la burbuja quedó visible (o ya lo estaba). */
-    fun show(): Boolean {
-        if (collapsedView != null || expandedView != null) return true
-        ensureScope()
-        return showCollapsed()
+    fun show() {
+        if (collapsedView != null || expandedView != null) return
+        showCollapsed()
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun showCollapsed(): Boolean {
-        stopBubbleVoice()
+    private fun showCollapsed() {
         removeViewSafe(expandedView)
         expandedView = null
         isExpanded = false
 
         val orbSize = dp(58)
         val container = FrameLayout(context).apply {
-            contentDescription = "Abrir panel flotante Aegis Core"
-            isClickable = true
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#E6061014"))
@@ -184,15 +169,13 @@ class OverlayBubbleController(
                     if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
                         moved = true
                     }
-                    val metrics = context.resources.displayMetrics
-                    params.x = (initialX + dx).coerceIn(-orbSize / 2, metrics.widthPixels - orbSize / 2)
-                    params.y = (initialY + dy).coerceIn(0, (metrics.heightPixels - orbSize).coerceAtLeast(0))
+                    params.x = initialX + dx
+                    params.y = initialY + dy
                     updateViewSafe(container, params)
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (!moved && event.action == MotionEvent.ACTION_UP) {
-                        container.performClick()
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
                         expand()
                     } else {
                         val metrics = context.resources.displayMetrics
@@ -211,14 +194,7 @@ class OverlayBubbleController(
         }
 
         collapsedView = container
-        if (!addViewSafe(container, params)) {
-            // Permiso de overlay revocado: no dejar una vista fantasma ni el
-            // servicio creyendo que la burbuja sigue visible.
-            collapsedView = null
-            onCloseRequested()
-            return false
-        }
-        return true
+        addViewSafe(container, params)
     }
 
     private fun expand() {
@@ -228,7 +204,7 @@ class OverlayBubbleController(
         isExpanded = true
 
         val metrics = context.resources.displayMetrics
-        val panelWidth = (metrics.widthPixels - dp(24)).coerceIn(dp(200), dp(360))
+        val panelWidth = (metrics.widthPixels - dp(24)).coerceAtMost(dp(360))
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -313,17 +289,13 @@ class OverlayBubbleController(
         val chipsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        chipsRow.addView(makeQuickChip("Sin conexión") {
-            runCatching {
-                repo.prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
-                AegisWidgetProvider.refreshAll(context)
-                modeLabelView?.text = currentModeLabel()
-                responseTextView?.text = "Motor cambiado a modo sin conexión."
-            }.onFailure {
-                responseTextView?.text = "No pude cambiar el modo ahora mismo."
-            }
+        chipsRow.addView(makeQuickChip("Offline") {
+            repo.prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
+            AegisWidgetProvider.refreshAll(context)
+            modeLabelView?.text = currentModeLabel()
+            responseTextView?.text = "Motor cambiado a OFFLINE LOCAL."
         })
-        chipsRow.addView(makeQuickChip("En vivo") {
+        chipsRow.addView(makeQuickChip("Live") {
             openMainActivity(widgetAction = MainActivity.WIDGET_ACTION_LIVE)
         })
         chipsRow.addView(makeQuickChip("Evolucionar") {
@@ -352,7 +324,6 @@ class OverlayBubbleController(
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             imeOptions = EditorInfo.IME_ACTION_SEND
             maxLines = 2
-            filters = arrayOf(InputFilter.LengthFilter(4_000))
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = GradientDrawable().apply {
                 cornerRadius = dp(14).toFloat()
@@ -404,23 +375,9 @@ class OverlayBubbleController(
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
         }
-        root.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_OUTSIDE) {
-                hideKeyboard()
-                showCollapsed()
-                true
-            } else {
-                false
-            }
-        }
         expandedParams = params
         expandedView = root
-        if (!addViewSafe(root, params)) {
-            expandedView = null
-            isExpanded = false
-            onCloseRequested()
-            return
-        }
+        addViewSafe(root, params)
 
         editText.requestFocus()
         editText.postDelayed({
@@ -433,7 +390,7 @@ class OverlayBubbleController(
         if (isBusy) return
         isBusy = true
         responseTextView?.text = "Procesando…"
-        ensureScope().launch {
+        scope.launch {
             try {
                 val (reply, openLive) = repo.sendAgentPrompt(
                     rawText = rawText,
@@ -442,27 +399,25 @@ class OverlayBubbleController(
                         AegisWidgetProvider.refreshAll(context)
                     }
                 )
-                val clean = reply.replace("**", "").trim()
+                val clean = reply.replace("**", "").replace("_", "").trim()
                 responseTextView?.text = clean.ifBlank { "Listo." }
                 modeLabelView?.text = currentModeLabel()
                 if (openLive) {
                     openMainActivity(widgetAction = MainActivity.WIDGET_ACTION_LIVE)
                 }
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Exception) {
-                responseTextView?.text = "No pude completar eso. Inténtalo otra vez."
+                responseTextView?.text = "Error: ${e.localizedMessage ?: "no disponible"}."
             } finally {
                 isBusy = false
             }
         }
     }
 
-    private fun currentModeLabel(): String = runCatching {
+    private fun currentModeLabel(): String {
         val mode = repo.currentExecutionMode()
         val engine = repo.prefs.queryEngineMode.value
-        "${mode.badgeLabel} · ${engine.label}"
-    }.getOrDefault("Aegis Core")
+        return "${mode.badgeLabel} · ${engine.label}"
+    }
 
     private fun toggleBubbleVoice() {
         val hasMicPerm = ContextCompat.checkSelfPermission(
@@ -510,17 +465,7 @@ class OverlayBubbleController(
                         inputEditText?.setText("")
                         submitPrompt(pending)
                     } else {
-                        responseTextView?.text = when (error) {
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                                "Sin permiso de micrófono. Actívalo en Ajustes para dictar."
-                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                                "El reconocimiento de voz necesita conexión y ahora no hay. Escribe tu orden."
-                            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                                "No te escuché bien. Toca el micrófono e inténtalo otra vez."
-                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-                                "El micrófono está ocupado. Espera un momento e inténtalo otra vez."
-                            else -> "Voz cancelada. Toca el micrófono para reintentar."
-                        }
+                        responseTextView?.text = "Voz cancelada. Toca el micrófono para reintentar."
                     }
                 }
                 override fun onResults(results: Bundle?) {
@@ -562,7 +507,7 @@ class OverlayBubbleController(
             sr.startListening(intent)
             isListening = true
             silenceWatchJob?.cancel()
-            silenceWatchJob = ensureScope().launch {
+            silenceWatchJob = scope.launch {
                 while (isListening) {
                     delay(180L)
                     if (silenceMonitor.shouldAutoSubmit()) {
@@ -585,9 +530,7 @@ class OverlayBubbleController(
         isListening = false
         silenceWatchJob?.cancel()
         silenceWatchJob = null
-        // NO borrar lastPartialTranscript aquí: stopListening() entrega el
-        // resultado de forma asíncrona y onResults/onError lo usan de
-        // respaldo. Se limpia al empezar cada escucha.
+        lastPartialTranscript = ""
         runCatching { speechRecognizer?.stopListening() }
     }
 
@@ -598,14 +541,8 @@ class OverlayBubbleController(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_WIDGET_ACTION, widgetAction)
         }
-        val opened = runCatching { context.startActivity(intent) }.isSuccess
-        if (opened) {
-            showCollapsed()
-        } else {
-            // Arranque en segundo plano denegado: no minimizar en silencio
-            // fingiendo que la app se abrió.
-            responseTextView?.text = "No pude abrir la app desde la burbuja. Ábrela desde el icono de Aegis Core."
-        }
+        runCatching { context.startActivity(intent) }
+        showCollapsed()
     }
 
     private fun hideKeyboard() {
@@ -623,7 +560,7 @@ class OverlayBubbleController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
                 marginStart = dp(4)
             }
             background = GradientDrawable().apply {
@@ -662,7 +599,7 @@ class OverlayBubbleController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
                 marginStart = dp(4)
             }
             background = GradientDrawable().apply {
@@ -674,13 +611,11 @@ class OverlayBubbleController(
         }
     }
 
-    private fun addViewSafe(view: View, params: WindowManager.LayoutParams): Boolean {
-        return try {
+    private fun addViewSafe(view: View, params: WindowManager.LayoutParams) {
+        try {
             windowManager.addView(view, params)
-            true
         } catch (_: Exception) {
             // Permission revoked or invalid window token
-            false
         }
     }
 

@@ -77,27 +77,17 @@ class ResourcePreferences(context: Context) {
     }
 
     fun save(config: ResourceConfig) {
-        // Tope central: ningún llamador puede persistir hilos/historial/RAG
-        // fuera de rango aunque no pase por updateCustom().
-        val safe = config.copy(
-            maxWorkerThreads = config.maxWorkerThreads
-                .coerceIn(ResourceConfig.MIN_THREADS, minOf(ResourceConfig.MAX_THREADS, availableCores)),
-            maxHistoryMessages = config.maxHistoryMessages
-                .coerceIn(ResourceConfig.MIN_HISTORY, ResourceConfig.MAX_HISTORY),
-            maxRagChunks = config.maxRagChunks
-                .coerceIn(ResourceConfig.MIN_RAG_CHUNKS, ResourceConfig.MAX_RAG_CHUNKS)
-        )
         prefs.edit()
-            .putString(KEY_PROFILE, safe.profile.name)
-            .putInt(KEY_THREADS, safe.maxWorkerThreads)
-            .putInt(KEY_HISTORY, safe.maxHistoryMessages)
-            .putInt(KEY_RAG_CHUNKS, safe.maxRagChunks)
-            .putString(KEY_ORB_QUALITY, safe.orbQuality.name)
-            .putString(KEY_OUTPUT_BUDGET, safe.outputBudget.name)
-            .putBoolean(KEY_ALLOW_BG_PIP, safe.allowBackgroundTasksInPip)
-            .putBoolean(KEY_LOW_BATTERY_ECO, safe.lowBatteryAutoEco)
+            .putString(KEY_PROFILE, config.profile.name)
+            .putInt(KEY_THREADS, config.maxWorkerThreads)
+            .putInt(KEY_HISTORY, config.maxHistoryMessages)
+            .putInt(KEY_RAG_CHUNKS, config.maxRagChunks)
+            .putString(KEY_ORB_QUALITY, config.orbQuality.name)
+            .putString(KEY_OUTPUT_BUDGET, config.outputBudget.name)
+            .putBoolean(KEY_ALLOW_BG_PIP, config.allowBackgroundTasksInPip)
+            .putBoolean(KEY_LOW_BATTERY_ECO, config.lowBatteryAutoEco)
             .apply()
-        _config.value = safe
+        _config.value = config
     }
 
     companion object {

@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.StatFs
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.catch
 
 /**
@@ -19,7 +18,7 @@ data class DeviceStorageTelemetry(
 
 /**
  * Unified unlimited local storage layer (`infiniteBrainDB` native Android equivalent of IndexedDB).
- * Backed by Room / SQLite (`aegis_core_offline.db`) for virtually unlimited compressed knowledge entries,
+ * Backed by Room / SQLite (`aegis_core_offline.db` v5) for virtually unlimited compressed knowledge entries,
  * dynamic custom tools, user notes, episodic memory, delta sync queue, macros, and audit logs —
  * with a clean in-memory fallback if storage is restricted.
  */
@@ -88,8 +87,6 @@ class InfiniteBrainStore(
     suspend fun getAllCustomToolsOnce(): List<CustomToolEntity> {
         return try {
             customToolDao.getAllOnce()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memTools.value
@@ -99,8 +96,6 @@ class InfiniteBrainStore(
     suspend fun upsertCustomTool(entity: CustomToolEntity) {
         try {
             customToolDao.upsert(entity)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memTools.value = (memTools.value.filterNot { it.id == entity.id } + entity)
@@ -111,8 +106,6 @@ class InfiniteBrainStore(
     suspend fun incrementToolUsage(id: String) {
         try {
             customToolDao.incrementUsage(id)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memTools.value = memTools.value.map {
@@ -124,8 +117,6 @@ class InfiniteBrainStore(
     suspend fun deleteCustomTool(id: String) {
         try {
             customToolDao.deleteById(id)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memTools.value = memTools.value.filterNot { it.id == id }
@@ -135,8 +126,6 @@ class InfiniteBrainStore(
     suspend fun clearCustomTools() {
         try {
             customToolDao.clearAll()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memTools.value = emptyList()
@@ -146,8 +135,6 @@ class InfiniteBrainStore(
     suspend fun getAllNotesOnce(): List<LocalNoteEntity> {
         return try {
             localNoteDao.getAllOnce()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memNotes.value
@@ -157,8 +144,6 @@ class InfiniteBrainStore(
     suspend fun insertNote(entity: LocalNoteEntity) {
         try {
             localNoteDao.insert(entity)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             val nextId = (memNotes.value.maxOfOrNull { it.id } ?: 0L) + 1L
@@ -170,8 +155,6 @@ class InfiniteBrainStore(
     suspend fun getAllEpisodicOnce(): List<EpisodicMemoryEntity> {
         return try {
             episodicMemoryDao.getAllOnce()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memEpisodic.value
@@ -181,8 +164,6 @@ class InfiniteBrainStore(
     suspend fun insertEpisodic(entity: EpisodicMemoryEntity): Long {
         return try {
             episodicMemoryDao.insert(entity)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             val nextId = (memEpisodic.value.maxOfOrNull { it.id } ?: 0L) + 1L
@@ -194,8 +175,6 @@ class InfiniteBrainStore(
     suspend fun updateEpisodic(entity: EpisodicMemoryEntity) {
         try {
             episodicMemoryDao.update(entity)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memEpisodic.value = memEpisodic.value.map { if (it.id == entity.id) entity else it }
@@ -205,8 +184,6 @@ class InfiniteBrainStore(
     suspend fun deleteEpisodic(id: Long) {
         try {
             episodicMemoryDao.deleteById(id)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memEpisodic.value = memEpisodic.value.filterNot { it.id == id }
@@ -216,8 +193,6 @@ class InfiniteBrainStore(
     suspend fun clearEpisodic() {
         try {
             episodicMemoryDao.clearAll()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memEpisodic.value = emptyList()
@@ -228,8 +203,6 @@ class InfiniteBrainStore(
     suspend fun getPendingSyncOnce(): List<PendingSyncTaskEntity> {
         return try {
             pendingSyncDao.getPendingOnce()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memSync.value.filter { it.status == "PENDING" }
@@ -239,8 +212,6 @@ class InfiniteBrainStore(
     suspend fun getAllSyncOnce(): List<PendingSyncTaskEntity> {
         return try {
             pendingSyncDao.getAllOnce()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memSync.value
@@ -250,8 +221,6 @@ class InfiniteBrainStore(
     suspend fun enqueueSyncTask(entity: PendingSyncTaskEntity): Long {
         return try {
             pendingSyncDao.insert(entity)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             val nextId = (memSync.value.maxOfOrNull { it.id } ?: 0L) + 1L
@@ -263,8 +232,6 @@ class InfiniteBrainStore(
     suspend fun updateSyncTaskStatus(id: Long, status: String, resultSummary: String = "") {
         try {
             pendingSyncDao.updateStatus(id, status, resultSummary)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memSync.value = memSync.value.map {
@@ -276,8 +243,6 @@ class InfiniteBrainStore(
     suspend fun deleteSyncTask(id: Long) {
         try {
             pendingSyncDao.deleteById(id)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memSync.value = memSync.value.filterNot { it.id == id }
@@ -287,8 +252,6 @@ class InfiniteBrainStore(
     suspend fun clearDoneSyncTasks() {
         try {
             pendingSyncDao.clearDone()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memSync.value = memSync.value.filterNot { it.status == "DONE" }
@@ -298,8 +261,6 @@ class InfiniteBrainStore(
     suspend fun clearAllSyncTasks() {
         try {
             pendingSyncDao.clearAll()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memSync.value = emptyList()
@@ -310,8 +271,6 @@ class InfiniteBrainStore(
     suspend fun countMacros(): Int {
         return try {
             macroDao.count()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memMacros.value.size
@@ -321,8 +280,6 @@ class InfiniteBrainStore(
     suspend fun getAllMacrosOnce(): List<MacroEntity> {
         return try {
             macroDao.getAllOnce()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memMacros.value
@@ -332,8 +289,6 @@ class InfiniteBrainStore(
     suspend fun insertAllMacros(entities: List<MacroEntity>) {
         try {
             macroDao.insertAll(entities)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             val incoming = entities.associateBy { it.id }
@@ -344,8 +299,6 @@ class InfiniteBrainStore(
     suspend fun upsertMacro(entity: MacroEntity) {
         try {
             macroDao.upsert(entity)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memMacros.value = listOf(entity) + memMacros.value.filterNot { it.id == entity.id }
@@ -355,8 +308,6 @@ class InfiniteBrainStore(
     suspend fun deleteMacro(id: String) {
         try {
             macroDao.deleteById(id)
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memMacros.value = memMacros.value.filterNot { it.id == id }
@@ -366,8 +317,6 @@ class InfiniteBrainStore(
     suspend fun clearMacros() {
         try {
             macroDao.clearAll()
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (_: Exception) {
             fallbackActive.value = true
             memMacros.value = emptyList()
