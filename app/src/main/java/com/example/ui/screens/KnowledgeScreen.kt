@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
@@ -111,6 +113,7 @@ import com.example.ui.components.EvolutionStatusCard
 import com.example.ui.components.LocalUtilityHudCard
 import com.example.ui.components.MacrosModalBottomSheet
 import com.example.ui.components.StatusPill
+import com.example.ui.components.SynapseGraphDialog
 import com.example.ui.components.UserTwinCard
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.GraphiteElevated
@@ -193,6 +196,7 @@ fun KnowledgeScreen(
     val scope = rememberCoroutineScope()
     var showLearnSheet by remember { mutableStateOf(false) }
     var selectedArticle by remember { mutableStateOf<KnowledgeArticleUi?>(null) }
+    var showSynapseGraphFor by remember { mutableStateOf<KnowledgeArticleUi?>(null) }
     var activeCustomTool by remember { mutableStateOf<CustomToolDefinition?>(null) }
     var toolsSectionExpanded by remember { mutableStateOf(true) }
     var showEpisodicSheet by remember { mutableStateOf(false) }
@@ -243,6 +247,14 @@ fun KnowledgeScreen(
         }
     }
 
+    val listState = rememberLazyListState()
+    val showExpandedFab by remember {
+        androidx.compose.runtime.derivedStateOf {
+            !listState.isScrollInProgress &&
+                (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 80)
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -254,8 +266,9 @@ fun KnowledgeScreen(
             )
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 92.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 116.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
@@ -998,7 +1011,8 @@ fun KnowledgeScreen(
             }
         }
 
-        // Floating CTA: Aprender de Fuente (Online)
+        // Floating CTA: Aprender de Fuente (Online) — collapses cleanly to icon when scrolling
+        // so it NEVER covers "Trabajo en segundo plano" or "Aplicada:" cards.
         FloatingActionButton(
             onClick = {
                 onResetLearnState()
@@ -1006,22 +1020,26 @@ fun KnowledgeScreen(
             },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(16.dp)
+                .padding(end = 16.dp, bottom = 18.dp)
                 .testTag("open_learn_source_fab"),
             containerColor = AegisCyan,
             contentColor = VoidBlack
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 16.dp),
+                modifier = Modifier.padding(horizontal = if (showExpandedFab) 16.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (showExpandedFab) 8.dp else 0.dp)
             ) {
                 Icon(Icons.Rounded.CloudDownload, contentDescription = "Aprender de fuente online")
-                Text(
-                    text = "Aprender",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold
-                )
+                AnimatedVisibility(visible = showExpandedFab) {
+                    Text(
+                        text = "Aprender",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
     }
@@ -1277,13 +1295,49 @@ fun KnowledgeScreen(
                     }
                 }
                 Text(
-                    text = "Tamaño original: ${art.originalBytes} B → Comprimido Deflater: ${art.compressedBytes} B",
+                    text = "Tamaño original: ${art.originalBytes} B → Comprimido Deflater: ${art.compressedBytes} B · Relevancia: ${(art.confidenceScore * 100).toInt()}%",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
+                OutlinedButton(
+                    onClick = { showSynapseGraphFor = art },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_synapse_graph_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AegisCyan.copy(alpha = 0.65f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Hub,
+                        contentDescription = null,
+                        tint = AegisCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Ver grafo de sinapsis / Ajustar", color = AegisCyan)
+                }
                 Spacer(modifier = Modifier.height(18.dp))
             }
         }
+    }
+
+    showSynapseGraphFor?.let { graphArticle ->
+        SynapseGraphDialog(
+            article = graphArticle,
+            allArticles = articles,
+            synapses = synapses,
+            onDismiss = { showSynapseGraphFor = null },
+            onSelectRelated = { target ->
+                showSynapseGraphFor = target
+                selectedArticle = target
+            },
+            onArticleArchived = {
+                showSynapseGraphFor = null
+                selectedArticle = null
+            },
+            onNotify = onNotify
+        )
     }
 
     activeCustomTool?.let { tool ->

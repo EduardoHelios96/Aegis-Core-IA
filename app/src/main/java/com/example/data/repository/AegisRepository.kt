@@ -46,10 +46,12 @@ import com.example.data.model.MacroDefinitionUi
 import com.example.data.model.MessageSender
 import com.example.data.model.PendingCustomToolProposal
 import com.example.data.model.PendingPermissionChange
+import com.example.data.model.PendingPhoneAction
 import com.example.data.model.PendingSyncTaskUi
 import com.example.data.model.PendingWriteAction
 import com.example.data.model.PermissionMode
 import com.example.data.model.PermissionTargetKind
+import com.example.data.model.PhoneActionKind
 import com.example.data.model.PlanStep
 import com.example.data.model.PlanStepStatus
 import com.example.data.model.QueryEngineMode
@@ -63,7 +65,10 @@ import com.example.domain.ai.GeminiErrorDiagnostics
 import com.example.domain.ai.SynthesizedKnowledge
 import com.example.domain.connectors.ConnectorsManager
 import com.example.domain.device.DeviceControlBridge
+import com.example.domain.device.PhoneActionExecutor
 import com.example.domain.files.FileReaderEngine
+import com.example.service.FloatingBubbleService
+import com.example.widget.AegisWidgetProvider
 import com.example.domain.knowledge.CompressionUtil
 import com.example.domain.knowledge.KnowledgeEvolutionEngine
 import com.example.domain.knowledge.KnowledgeHarvester
@@ -177,8 +182,27 @@ class AegisRepository(private val context: Context) {
         constitution = aegisConstitution,
         resourceGovernor = resourceGovernor
     )
-    val connectorsManager = ConnectorsManager(connectorDao, auditLogDao, safetyEngine)
+    val cryptoAuditChain = com.example.domain.security.CryptoAuditChain(db.cryptoAuditDao())
+    val hybridVectorEngine = com.example.domain.vector.HybridVectorEngine(
+        context = context,
+        vectorDao = db.knowledgeVectorDao()
+    )
+    val contextPruner = com.example.domain.memory.ConversationContextPruner()
+    val semanticResponseCache = com.example.domain.vector.SemanticResponseCache(
+        cacheDao = db.semanticCacheDao(),
+        vectorEngine = hybridVectorEngine
+    )
+    val engineCircuitBreaker = com.example.domain.ai.EngineCircuitBreaker()
+    val connectorsManager = ConnectorsManager(
+        connectorDao = connectorDao,
+        auditLogDao = auditLogDao,
+        safetyEngine = safetyEngine,
+        whatsAppMessageDao = db.whatsAppMessageDao(),
+        isWhatsAppListenerEnabled = { com.example.service.WhatsAppNotificationListener.isEnabled(context) },
+        cryptoAuditChain = cryptoAuditChain
+    )
     val deviceControlBridge = DeviceControlBridge(connectorsManager)
+    val phoneActionExecutor = PhoneActionExecutor(context.applicationContext, connectorsManager)
     val fileReaderEngine = FileReaderEngine(context, safetyEngine)
     val knowledgeSeeder = KnowledgeSeeder(
         context = context,
@@ -252,6 +276,8 @@ class AegisRepository(private val context: Context) {
 
     private suspend fun awardXp(event: XpEvent, detail: String = "") {
         val levelUp = evolutionEngine.recordEvent(event, detail)
+        val latest = evolutionEngine.getStateOnce()
+        AegisWidgetProvider.syncEvolutionAndRefresh(context, latest.level, latest.stageName)
         if (levelUp != null) {
             _levelUpEvents.tryEmit(levelUp)
         }
@@ -381,12 +407,13 @@ class AegisRepository(private val context: Context) {
     }
 
     private fun applyModeCommand(command: ModeCommand): Pair<Boolean, String> {
-        return when (command) {
+        val res = when (command) {
             ModeCommand.ENABLE_AIR_GAPPED -> {
                 prefs.setAirGappedMode(true)
                 backgroundLearningPrefs.forceDisableForAirGap()
                 BackgroundEvolutionScheduler.cancelAll(context)
-                true to "Modo **Air-Gapped** activado. Todo tráfico online y el trabajo en segundo plano quedan bloqueados."
+                FloatingBubbleService.stop(context)
+                true to "Modo **Air-Gapped** activado. Todo tráfico online, la burbuja y las acciones del teléfono quedan bloqueados."
             }
             ModeCommand.DISABLE_AIR_GAPPED -> {
                 prefs.setAirGappedMode(false)
@@ -412,6 +439,12 @@ class AegisRepository(private val context: Context) {
                 true to "Listo, volvimos a **OFFLINE LOCAL**."
             }
         }
+        AegisWidgetProvider.syncModeAndRefresh(
+            context = context,
+            engineLabel = if (prefs.airGappedMode.value) "AIR-GAP" else prefs.queryEngineMode.value.label,
+            isAirGap = prefs.airGappedMode.value
+        )
+        return res
     }
 
     suspend fun initializeIfNeeded() = withContext(resourceGovernor.ioDispatcher()) {
@@ -424,9 +457,17 @@ class AegisRepository(private val context: Context) {
             infiniteBrainStore.insertAllMacros(MacrosEngine.defaultMacros().map(MacrosEngine::toEntity))
         }
         evolutionEngine.ensureInitialized()
+        val evo = evolutionEngine.getStateOnce()
+        AegisWidgetProvider.syncEvolutionAndRefresh(context, evo.level, evo.stageName)
+        AegisWidgetProvider.syncModeAndRefresh(
+            context = context,
+            engineLabel = if (prefs.airGappedMode.value) "AIR-GAP" else prefs.queryEngineMode.value.label,
+            isAirGap = prefs.airGappedMode.value
+        )
         userTwinManager.ensureInitialized()
         aegisConstitution.ensureSeeded()
         refreshConstitutionHeaderCache()
+        com.example.domain.vector.HudTelemetryTracker.setShowTelemetryBar(prefs.showTelemetryBar.value)
         if (chatDao.count() == 0) {
             insertWelcomeMessage()
         }
@@ -531,8 +572,8 @@ class AegisRepository(private val context: Context) {
                 }
             }
 
-            val ranked = all.map { entity ->
-                val score = CompressionUtil.scoreBm25(
+            val bm25Scores = all.associate { entity ->
+                entity.id to CompressionUtil.scoreBm25(
                     query = sanitizedQuery,
                     title = entity.title,
                     tagsCsv = entity.tagsCsv,
@@ -541,9 +582,38 @@ class AegisRepository(private val context: Context) {
                     totalDocs = all.size.coerceAtLeast(1),
                     docFrequencyProvider = { token -> dfCache[token] ?: 1 }
                 )
-                entity.toUi(relevanceScore = score)
-            }.filter { it.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD }
-                .sortedByDescending { it.relevanceScore }
+            }
+
+            // Hybrid ranking: fuse FTS5/BM25 lexical score with ONNX / Hash-128 cosine similarity via RRF
+            val hybridEntries = runCatching {
+                hybridVectorEngine.rankHybrid(
+                    query = sanitizedQuery,
+                    articles = all,
+                    bm25Scores = bm25Scores
+                ).associateBy { it.articleId }
+            }.getOrDefault(emptyMap())
+
+            val ranked = all.mapNotNull { entity ->
+                val bm25 = bm25Scores[entity.id] ?: 0.0
+                val hybrid = hybridEntries[entity.id]
+                val hasLexical = CompressionUtil.hasMinimumLocalMatch(
+                    query = sanitizedQuery,
+                    title = entity.title,
+                    tagsCsv = entity.tagsCsv,
+                    indexTokens = entity.searchTokens,
+                    summary = entity.summary,
+                    score = bm25
+                )
+                val strongSemantic = hybrid != null && hybrid.cosineSimilarity >= 0.48f && bm25 >= 1.2
+                if (!hasLexical && !strongSemantic) return@mapNotNull null
+
+                val combinedScore = if (hybrid != null) {
+                    bm25 + (hybrid.cosineSimilarity.coerceAtLeast(0f) * 2.4) + (hybrid.rrfScore * 20.0)
+                } else {
+                    bm25
+                }
+                entity.toUi(relevanceScore = combinedScore)
+            }.sortedByDescending { it.relevanceScore }
 
             if (allOverride == null && ranked.isNotEmpty() && ranked.first().id > 0L) {
                 runCatching { knowledgeDao.incrementAccessCount(ranked.first().id) }
@@ -649,7 +719,23 @@ class AegisRepository(private val context: Context) {
             hasNetworkConnection = isNetworkAvailable(),
             publicKnowledgeClient = publicKnowledgeClient,
             saveWebKnowledge = { webRes -> saveWebKnowledgeResult(webRes) },
-            runAutonomousEvolution = { handleAutonomousEvolutionFromChat() }
+            runAutonomousEvolution = { handleAutonomousEvolutionFromChat() },
+            executePhoneAction = { req ->
+                phoneActionExecutor.execute(
+                    request = req,
+                    phoneActionsEnabled = prefs.phoneActionsEnabled.value,
+                    airGappedMode = prefs.airGappedMode.value
+                )
+            },
+            getRecentConversationHistory = {
+                buildRecentConversationHistory(
+                    excludeLatestUserText = rawText.trim(),
+                    activeQuery = rawText.trim(),
+                    maxTokenBudget = (resCfg.outputBudget.maxContextChars / 14).coerceIn(180, 620)
+                )
+            },
+            semanticCache = semanticResponseCache,
+            circuitBreaker = engineCircuitBreaker
         )
 
         if (!response.alreadyInsertedInChat) {
@@ -676,6 +762,7 @@ class AegisRepository(private val context: Context) {
                         pendingPermissionChange = response.pendingPermissionChange,
                         harvestProgress = response.harvestProgress,
                         pendingToolProposal = response.pendingToolProposal,
+                        pendingPhoneAction = response.pendingPhoneAction,
                         ragTelemetry = response.ragTelemetry,
                         userFeedback = 0,
                         citedArticleIds = capturedArticleIds.toList()
@@ -718,6 +805,7 @@ class AegisRepository(private val context: Context) {
                 pendingPermissionChange = message.pendingPermissionChange,
                 harvestProgress = message.harvestProgress,
                 pendingToolProposal = message.pendingToolProposal,
+                pendingPhoneAction = message.pendingPhoneAction,
                 ragTelemetry = message.ragTelemetry,
                 userFeedback = clamped,
                 citedArticleIds = message.citedArticleIds
@@ -822,8 +910,12 @@ class AegisRepository(private val context: Context) {
 
     suspend fun approveEvolutionProposal(proposalId: String): Result<String> =
         withContext(resourceGovernor.ioDispatcher()) {
+            val existingKind = db.evolutionProposalDao().getById(proposalId)?.kind
             val res = selfReflectionEngine.approveProposal(proposalId)
             res.onSuccess { msg ->
+                if (existingKind == "MERGE_KNOWLEDGE") {
+                    awardXp(XpEvent.KNOWLEDGE_MERGED, msg.take(60))
+                }
                 connectorsManager.logAudit(
                     service = "Evolución Controlada",
                     operation = AuditOperation.SECURITY,
@@ -1257,6 +1349,113 @@ class AegisRepository(private val context: Context) {
                         )
                         lastSummary = "Resumen de Estado generado."
                     }
+                    MacroActionType.MORNING_BRIEFING -> {
+                        val cal = java.util.Calendar.getInstance().apply {
+                            set(java.util.Calendar.HOUR_OF_DAY, 0)
+                            set(java.util.Calendar.MINUTE, 0)
+                            set(java.util.Calendar.SECOND, 0)
+                            set(java.util.Calendar.MILLISECOND, 0)
+                        }
+                        val todayWhatsApp = db.whatsAppMessageDao().getSinceOnce(cal.timeInMillis, limit = 20)
+                        val bgCfg = backgroundLearningPrefs.current
+                        val twin = userTwinManager.getProfileOnce()
+                        val recInterest = twin.interests.firstOrNull()
+                            ?: twin.activeProjects.firstOrNull()
+                            ?: "Kotlin / Room FTS5"
+                        val waSummary = if (todayWhatsApp.isEmpty()) {
+                            "WhatsApp hoy: sin notificaciones capturadas."
+                        } else {
+                            val topSenders = todayWhatsApp.take(3).joinToString(", ") {
+                                it.sender.ifBlank { it.chatTitle.ifBlank { "Chat" } }.take(20)
+                            }
+                            "WhatsApp hoy: ${todayWhatsApp.size} aviso(s) ($topSenders)."
+                        }
+                        val bgSummary = if (bgCfg.backgroundLearningEnabled) {
+                            "Auto-aprendizaje: ON (${bgCfg.intervalHours}h · último: ${bgCfg.lastLearnedCount} ficha(s))."
+                        } else {
+                            "Auto-aprendizaje: OFF (puedes activarlo en Seguridad)."
+                        }
+                        val bullets = listOf(
+                            waSummary,
+                            bgSummary,
+                            "Recomendación User Twin: profundizar en «$recInterest».",
+                            "Estado térmico: ${com.example.domain.perf.ThermalGuard.evaluate(context).thermalLabel}"
+                        )
+                        chatDao.insert(
+                            ChatMessageEntity(
+                                sender = MessageSender.AGENT.name,
+                                content = "Briefing matutino listo (**${macro.name}**). Aquí tienes el pulso real de hoy:",
+                                engineBadge = "MACRO · BRIEFING",
+                                timestampMs = System.currentTimeMillis(),
+                                planStepsJson = "",
+                                sourcesCitedCsv = "",
+                                pendingActionJson = "",
+                                safetyFlagsCsv = "",
+                                uiMetaJson = encodeUiMeta(
+                                    showBadge = true,
+                                    defaultPlanExpanded = false,
+                                    compactSocial = false,
+                                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Ver Cerebro"),
+                                    learnedCard = null,
+                                    utilityCard = LocalUtilityCardSummary(
+                                        toolKind = "MACRO",
+                                        title = "Briefing Matutino",
+                                        primaryValue = "${todayWhatsApp.size} WA · ${if (bgCfg.backgroundLearningEnabled) "Auto ON" else "Auto OFF"}",
+                                        subtitle = "Resumen local del día",
+                                        bullets = bullets
+                                    )
+                                )
+                            )
+                        )
+                        lastSummary = "Briefing Matutino generado."
+                    }
+                    MacroActionType.FOCUS_MODE_OFFLINE -> {
+                        prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
+                        prefs.setPreferOnlineGemini(false)
+                        backgroundLearningPrefs.setEnabled(false)
+                        BackgroundEvolutionScheduler.cancelAll(context)
+                        val twin = userTwinManager.getProfileOnce()
+                        userTwinManager.saveProfile(
+                            twin.copy(
+                                stylePreference = com.example.data.model.ResponseStylePref.CONCISO,
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                        )
+                        AegisWidgetProvider.syncModeAndRefresh(context, "OFFLINE", isAirGap = prefs.airGappedMode.value)
+                        onModeChanged()
+                        chatDao.insert(
+                            ChatMessageEntity(
+                                sender = MessageSender.AGENT.name,
+                                content = "Modo **Enfoque Offline** activado (**${macro.name}**): motor fijado en **OFFLINE**, sondeo en segundo plano pausado y respuestas en estilo **Conciso**.",
+                                engineBadge = "MACRO · ENFOQUE",
+                                timestampMs = System.currentTimeMillis(),
+                                planStepsJson = "",
+                                sourcesCitedCsv = "",
+                                pendingActionJson = "",
+                                safetyFlagsCsv = "",
+                                uiMetaJson = encodeUiMeta(
+                                    showBadge = true,
+                                    defaultPlanExpanded = false,
+                                    compactSocial = false,
+                                    inlineAction = null,
+                                    learnedCard = null,
+                                    utilityCard = LocalUtilityCardSummary(
+                                        toolKind = "MACRO",
+                                        title = "Modo Enfoque Offline",
+                                        primaryValue = "OFFLINE · CONCISO",
+                                        subtitle = "Sin distracciones ni red",
+                                        bullets = listOf(
+                                            "Motor de consulta: OFFLINE LOCAL",
+                                            "Auto-aprendizaje en segundo plano: Pausado",
+                                            "Verbosidad User Twin: Conciso",
+                                            "Conectores y caché FTS5 siguen disponibles localmente."
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        lastSummary = "Modo Enfoque Offline activado."
+                    }
                     MacroActionType.RUN_SECURITY_AUDIT -> {
                         val writeEnabled = ConnectorType.entries.filter {
                             val c = connectorsManager.getConfig(it)
@@ -1269,17 +1468,25 @@ class AegisRepository(private val context: Context) {
                         if (prefs.backgroundWakeWordEnabled.value) activeHw.add("Wake Word")
                         if (prefs.toolForgeEnabled.value) activeHw.add("ToolForge")
 
+                        val cbSnap = engineCircuitBreaker.snapshot()
+                        val storage = infiniteBrainStore.getRealDeviceStorageTelemetry()
+                        val dbKb = (storage.dbFileBytes / 1024L).coerceAtLeast(1L)
+                        val cacheHitPct = com.example.domain.vector.HudTelemetryTracker.state.value.cacheHitPercent
+                        val pendingProposals = db.evolutionProposalDao().getAllOnce().count { it.status == "PENDING" }
+
                         val riskLevel = when {
                             writeEnabled.isNotEmpty() || activeHw.size >= 3 -> "ATENCIÓN"
-                            activeHw.isNotEmpty() -> "MODERADO"
+                            activeHw.isNotEmpty() || cbSnap.state == com.example.domain.ai.CircuitState.OPEN -> "MODERADO"
                             else -> "BLINDADO"
                         }
                         val bullets = listOf(
                             "Air-Gapped: ${if (prefs.airGappedMode.value) "ON (aislado)" else "OFF"}",
+                            "Circuit Breaker: ${cbSnap.state.name} (${cbSnap.consecutiveFailures} fallos${if (cbSnap.remainingOpenSeconds > 0) " · ${cbSnap.remainingOpenSeconds}s" else ""})",
+                            "Base Room FTS5: $dbKb KB · Caché hits: $cacheHitPct%",
+                            "Propuestas pendientes en Cerebro: $pendingProposals",
                             "Escritura activa en conectores: ${if (writeEnabled.isEmpty()) "Ninguno" else writeEnabled.joinToString(", ")}",
                             "Hardware/control ON: ${if (activeHw.isEmpty()) "Todo en OFF" else activeHw.joinToString(", ")}",
-                            "Anti-Prompt Injection: ${if (prefs.strictPromptShield.value) "Estricto ON" else "Estándar"}",
-                            "Redacción PII: ${if (prefs.piiRedactionEnabled.value) "ON" else "OFF"}"
+                            "Anti-Prompt Injection: ${if (prefs.strictPromptShield.value) "Estricto ON" else "Estándar"} · PII: ${if (prefs.piiRedactionEnabled.value) "ON" else "OFF"}"
                         )
                         chatDao.insert(
                             ChatMessageEntity(
@@ -1301,7 +1508,7 @@ class AegisRepository(private val context: Context) {
                                         toolKind = "MACRO",
                                         title = "Auditoría de Seguridad",
                                         primaryValue = riskLevel,
-                                        subtitle = if (activeHw.isEmpty() && writeEnabled.isEmpty()) "Menor privilegio OK" else "Permisos activos detectados",
+                                        subtitle = "CB ${cbSnap.state.name} · ${dbKb} KB · $pendingProposals pend.",
                                         bullets = bullets
                                     )
                                 )
@@ -1327,11 +1534,14 @@ class AegisRepository(private val context: Context) {
         prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
         backgroundLearningPrefs.forceDisableForAirGap()
         BackgroundEvolutionScheduler.cancelAll(context)
+        FloatingBubbleService.stop(context)
         prefs.setCameraAccessEnabled(false)
         prefs.setScreenReadEnabled(false)
         prefs.setAccessibilityControlEnabled(false)
         prefs.setBackgroundWakeWordEnabled(false)
         prefs.setToolForgeEnabled(false)
+        prefs.setPhoneActionsEnabled(false)
+        AegisWidgetProvider.syncModeAndRefresh(context, "AIR-GAP", isAirGap = true)
 
         for (type in ConnectorType.entries) {
             connectorsManager.setConnected(type, false)
@@ -1343,13 +1553,13 @@ class AegisRepository(private val context: Context) {
             operation = AuditOperation.SECURITY,
             decision = AuditDecision.BLOCKED,
             reason = "Botón de pánico activado: aislamiento completo",
-            detail = "Online OFF · Cámara/Pantalla/Accesibilidad/WakeWord/ToolForge OFF · WhatsApp/Gmail/Drive desconectados (NONE)"
+            detail = "Online OFF · Burbuja OFF · Cámara/Pantalla/Accesibilidad/WakeWord/ToolForge/AccionesTeléfono OFF · Conectores NONE"
         )
 
         chatDao.insert(
             ChatMessageEntity(
                 sender = MessageSender.SYSTEM_SECURITY.name,
-                content = "**AIR-GAP TOTAL ACTIVADO.** Red online bloqueada, Cámara/Pantalla/Accesibilidad/Wake Word/ToolForge en **OFF**, y todos los conectores (**WhatsApp, Gmail, Drive**) desconectados con permiso **Ninguno**.",
+                content = "**AIR-GAP TOTAL ACTIVADO.** Red online bloqueada, Burbuja flotante cerrada, Cámara/Pantalla/Accesibilidad/Wake Word/ToolForge/**Acciones del teléfono** en **OFF**, y todos los conectores (**WhatsApp, Gmail, Drive**) desconectados con permiso **Ninguno**.",
                 engineBadge = "AIR-GAP TOTAL",
                 timestampMs = System.currentTimeMillis(),
                 planStepsJson = "",
@@ -1823,6 +2033,61 @@ class AegisRepository(private val context: Context) {
                 )
             )
         }
+    }
+
+    suspend fun resolvePhoneAction(message: ChatMessageUi, approve: Boolean): Result<String> = withContext(Dispatchers.IO) {
+        val pending = message.pendingPhoneAction ?: return@withContext Result.failure(IllegalStateException("Sin acción pendiente."))
+        val updatedPending = pending.copy(resolved = true, approved = approve)
+        val updatedMeta = encodeUiMeta(
+            showBadge = message.showEngineBadge,
+            defaultPlanExpanded = message.defaultPlanExpanded,
+            compactSocial = message.compactSocial,
+            inlineAction = message.inlineAction,
+            learnedCard = message.learnedCard,
+            attachedFile = message.attachedFile,
+            secondaryActions = message.secondaryActions,
+            capabilitiesCard = message.capabilitiesCard,
+            utilityCard = message.utilityCard,
+            pendingPermissionChange = message.pendingPermissionChange,
+            harvestProgress = message.harvestProgress,
+            pendingToolProposal = message.pendingToolProposal,
+            pendingPhoneAction = updatedPending,
+            ragTelemetry = message.ragTelemetry,
+            userFeedback = message.userFeedback,
+            citedArticleIds = message.citedArticleIds
+        )
+        chatDao.updateUiMetaJson(message.id, updatedMeta)
+
+        if (!approve) {
+            connectorsManager.logAudit(
+                service = "Acciones Teléfono",
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Cancelado por el usuario",
+                detail = "${pending.kind.displayName}: ${pending.recipient}"
+            )
+            return@withContext Result.success("Acción ${pending.kind.displayName} cancelada.")
+        }
+
+        val launchRes = phoneActionExecutor.launchConfirmedAction(pending)
+        launchRes.onSuccess { msg ->
+            connectorsManager.logAudit(
+                service = "Acciones Teléfono",
+                operation = AuditOperation.WRITE,
+                decision = AuditDecision.ALLOWED,
+                reason = "Confirmado explícitamente por el usuario",
+                detail = msg
+            )
+        }.onFailure { err ->
+            connectorsManager.logAudit(
+                service = "Acciones Teléfono",
+                operation = AuditOperation.WRITE,
+                decision = AuditDecision.BLOCKED,
+                reason = "No se pudo lanzar app del sistema",
+                detail = err.localizedMessage ?: "error"
+            )
+        }
+        launchRes
     }
 
     suspend fun resolvePermissionChange(message: ChatMessageUi, approve: Boolean) = withContext(Dispatchers.IO) {
@@ -2356,6 +2621,12 @@ class AegisRepository(private val context: Context) {
         infiniteBrainStore.clearAllSyncTasks()
         infiniteBrainStore.clearMacros()
         chatDao.clearAll()
+        db.whatsAppMessageDao().clearAll()
+        db.knowledgeVectorDao().clearAll()
+        db.semanticCacheDao().clearAll()
+        db.cryptoAuditDao().clearAll()
+        contextPruner.clear()
+        semanticResponseCache.clearMemory()
         auditLogDao.clearAll()
         seedKnowledgeInternal()
         prefs.setSeedKnowledgeVersion(0)
@@ -2369,6 +2640,51 @@ class AegisRepository(private val context: Context) {
             reason = "Memoria local purgada y reinicializada",
             detail = "Paquete enciclopédico semilla y macros restaurados."
         )
+    }
+
+    private suspend fun buildRecentConversationHistory(
+        excludeLatestUserText: String,
+        activeQuery: String = "",
+        maxTokenBudget: Int = 420
+    ): String {
+        val recentDesc = chatDao.getRecentMessagesOnce(limit = 24)
+        if (recentDesc.isEmpty()) return ""
+        val filteredDesc = if (
+            recentDesc.first().sender == MessageSender.USER.name &&
+            recentDesc.first().content.trim() == excludeLatestUserText
+        ) {
+            recentDesc.drop(1)
+        } else {
+            recentDesc
+        }
+        val turns = filteredDesc
+            .reversed()
+            .filter { it.content.isNotBlank() }
+            .map { msg ->
+                val role = if (msg.sender == MessageSender.USER.name) "Usuario" else "Aegis Core"
+                com.example.domain.memory.ConversationTurn(
+                    id = msg.id,
+                    role = role,
+                    content = msg.content,
+                    timestampMs = msg.timestampMs
+                )
+            }
+        val personaHint = runCatching { userTwinManager.getProfileOnce().formatForPrompt() }.getOrDefault("")
+        val pruned = contextPruner.prune(
+            chronologicalTurns = turns,
+            activeQuery = activeQuery,
+            personaHint = personaHint,
+            maxTokenBudget = maxTokenBudget
+        )
+        if (pruned.evictedTurns.size >= 2 && !resourceGovernor.shouldPauseBackgroundTasks()) {
+            val chip = com.example.domain.memory.ConversationSummarizer.summarizeEvictedTurns(pruned.evictedTurns)
+            if (chip != null) {
+                runCatching {
+                    com.example.domain.memory.ConversationSummarizer.persistChipIfNew(knowledgeDao, chip)
+                }
+            }
+        }
+        return pruned.formattedHistory
     }
 
     private fun KnowledgeArticleEntity.toUi(relevanceScore: Double = 0.0): KnowledgeArticleUi {
@@ -2419,6 +2735,7 @@ class AegisRepository(private val context: Context) {
             pendingPermissionChange = meta.pendingPermissionChange,
             harvestProgress = meta.harvestProgress,
             pendingToolProposal = meta.pendingToolProposal,
+            pendingPhoneAction = meta.pendingPhoneAction,
             ragTelemetry = meta.ragTelemetry,
             userFeedback = meta.userFeedback,
             citedArticleIds = meta.citedArticleIds
@@ -2438,6 +2755,7 @@ class AegisRepository(private val context: Context) {
         val pendingPermissionChange: PendingPermissionChange? = null,
         val harvestProgress: HarvestProgressSummary? = null,
         val pendingToolProposal: PendingCustomToolProposal? = null,
+        val pendingPhoneAction: PendingPhoneAction? = null,
         val ragTelemetry: RagTelemetry? = null,
         val userFeedback: Int = 0,
         val citedArticleIds: List<Long> = emptyList()
@@ -2456,6 +2774,7 @@ class AegisRepository(private val context: Context) {
         pendingPermissionChange: PendingPermissionChange? = null,
         harvestProgress: HarvestProgressSummary? = null,
         pendingToolProposal: PendingCustomToolProposal? = null,
+        pendingPhoneAction: PendingPhoneAction? = null,
         ragTelemetry: RagTelemetry? = null,
         userFeedback: Int = 0,
         citedArticleIds: List<Long> = emptyList()
@@ -2583,6 +2902,21 @@ class AegisRepository(private val context: Context) {
                     .put("rs", pendingToolProposal.resolved)
                     .put("ap", pendingToolProposal.approved)
                     .put("def", ToolForgeEngine.toJson(pendingToolProposal.tool))
+            )
+        }
+        if (pendingPhoneAction != null) {
+            o.put(
+                "pa",
+                JSONObject()
+                    .put("id", pendingPhoneAction.actionId)
+                    .put("k", pendingPhoneAction.kind.name)
+                    .put("rc", pendingPhoneAction.recipient)
+                    .put("su", pendingPhoneAction.subject)
+                    .put("bd", pendingPhoneAction.body)
+                    .put("sm", pendingPhoneAction.summary)
+                    .put("wa", pendingPhoneAction.warning)
+                    .put("rs", pendingPhoneAction.resolved)
+                    .put("ap", pendingPhoneAction.approved)
             )
         }
         if (ragTelemetry != null) {
@@ -2745,6 +3079,21 @@ class AegisRepository(private val context: Context) {
             val citedIds = if (caArr != null) {
                 (0 until caArr.length()).mapNotNull { idx -> caArr.optLong(idx, -1L).takeIf { it > 0L } }
             } else emptyList()
+            val paObj = o.optJSONObject("pa")
+            val phonePending = if (paObj != null) {
+                PendingPhoneAction(
+                    actionId = paObj.optString("id"),
+                    kind = runCatching { PhoneActionKind.valueOf(paObj.optString("k")) }
+                        .getOrDefault(PhoneActionKind.PREPARE_DIAL),
+                    recipient = paObj.optString("rc"),
+                    subject = paObj.optString("su"),
+                    body = paObj.optString("bd"),
+                    summary = paObj.optString("sm"),
+                    warning = paObj.optString("wa"),
+                    resolved = paObj.optBoolean("rs", false),
+                    approved = paObj.optBoolean("ap", false)
+                )
+            } else null
             UiMeta(
                 showBadge = o.optBoolean("sb", true),
                 defaultPlanExpanded = o.optBoolean("dp", false),
@@ -2758,6 +3107,7 @@ class AegisRepository(private val context: Context) {
                 pendingPermissionChange = pendingPerm,
                 harvestProgress = harvestProg,
                 pendingToolProposal = toolProposal,
+                pendingPhoneAction = phonePending,
                 ragTelemetry = ragTel,
                 userFeedback = o.optInt("uf", 0),
                 citedArticleIds = citedIds

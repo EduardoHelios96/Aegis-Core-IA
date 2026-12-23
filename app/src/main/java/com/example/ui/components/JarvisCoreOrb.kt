@@ -61,15 +61,18 @@ fun JarvisCoreOrb(
     evolutionLevel: Int = 1,
     modifier: Modifier = Modifier
 ) {
-    val safeLevel = evolutionLevel.coerceIn(1, 5)
+    val safeLevel = evolutionLevel.coerceAtLeast(1)
+    val rankOrder = com.example.data.model.EvolutionStage.forLevel(safeLevel).rankOrder
     val targetPrimary = when {
         state == OrbState.LISTENING -> Color(0xFF00FFE1)
         state == OrbState.THINKING -> NeuralEmerald
         state == OrbState.SPEAKING -> Color(0xFF28FFE8)
         state == OrbState.EXECUTING -> GuardAmber
         state == OrbState.ERROR -> ThreatCrimson
-        safeLevel >= 5 -> Color(0xFF5CFCE8)
-        safeLevel >= 4 -> Color(0xFF2AF7DF)
+        rankOrder >= 7 -> Color(0xFFA2FFF4) // Singularidad
+        rankOrder >= 6 -> Color(0xFF5CFCE8) // Soberano
+        rankOrder >= 5 -> Color(0xFF2AF7DF) // Arquitecto
+        rankOrder >= 4 -> Color(0xFF1CECD8) // Estratega
         else -> AegisCyan
     }
     val primary by animateColorAsState(
@@ -169,7 +172,7 @@ fun JarvisCoreOrb(
                 brush = Brush.radialGradient(
                     colors = listOf(
                         primary.copy(alpha = (if (quality == OrbQuality.HIGH) 0.32f else 0.18f) * pulse),
-                        DeepTeal.copy(alpha = (0.10f + safeLevel * 0.02f) * pulse),
+                        DeepTeal.copy(alpha = (0.10f + rankOrder * 0.025f).coerceAtMost(0.30f) * pulse),
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
@@ -207,7 +210,7 @@ fun JarvisCoreOrb(
             val arcRect = Size(rOuter * 1.88f, rOuter * 1.88f)
             val topLeft = Offset(cx - rOuter * 0.94f, cy - rOuter * 0.94f)
             val strokeW = (minDim * 0.030f).coerceAtLeast(1.4f)
-            val outerArcs = if (safeLevel >= 4) {
+            val outerArcs = if (rankOrder >= 4) {
                 listOf(0f to 58f, 90f to 58f, 180f to 58f, 270f to 58f)
             } else {
                 listOf(0f to 68f, 118f to 76f, 240f to 62f)
@@ -223,9 +226,9 @@ fun JarvisCoreOrb(
                     style = Stroke(width = strokeW, cap = StrokeCap.Round)
                 )
             }
-            // Synaptic orbital nodes unlocked at Level 2+ (skipped when STATIC for zero clutter)
-            if (safeLevel >= 2 && !quality.isStatic) {
-                val nodeCount = (safeLevel).coerceAtMost(5)
+            // Synaptic orbital nodes unlocked at Rank 2+ (skipped when STATIC for zero clutter)
+            if (rankOrder >= 2 && !quality.isStatic) {
+                val nodeCount = rankOrder.coerceAtMost(7)
                 val nodeR = rOuter * 0.94f
                 for (n in 0 until nodeCount) {
                     val a = Math.toRadians((360.0 / nodeCount) * n)
@@ -247,7 +250,7 @@ fun JarvisCoreOrb(
             center = Offset(cx, cy),
             style = Stroke(width = (minDim * 0.012f).coerceAtLeast(0.9f))
         )
-        if (safeLevel >= 3) {
+        if (rankOrder >= 3) {
             drawCircle(
                 color = primary.copy(alpha = 0.28f),
                 radius = rMid * 0.78f,
@@ -290,16 +293,17 @@ fun JarvisCoreOrb(
             center = Offset(cx, cy)
         )
 
-        // 7) Evolutionary core geometry (Hexagon L1-2 -> Octagon L3 -> Star lattice L4-5)
+        // 7) Evolutionary core geometry (Hexagon R1-2 -> Octagon R3 -> Star lattice R4-7)
         val sides = when {
-            safeLevel >= 4 -> 8
-            safeLevel >= 3 -> 8
+            rankOrder >= 7 -> 12
+            rankOrder >= 4 -> 8
+            rankOrder >= 3 -> 8
             else -> 6
         }
         val polyR = rInner * 0.64f * pulse
         val polyPath = Path().apply {
             for (i in 0 until sides) {
-                val r = if (safeLevel >= 4 && i % 2 == 1) polyR * 0.55f else polyR
+                val r = if (rankOrder >= 4 && i % 2 == 1) polyR * 0.55f else polyR
                 val a = Math.toRadians(((360.0 / sides) * i) - 90.0)
                 val x = cx + (r * cos(a)).toFloat()
                 val y = cy + (r * sin(a)).toFloat()
@@ -309,7 +313,7 @@ fun JarvisCoreOrb(
         }
         drawPath(
             path = polyPath,
-            color = if (safeLevel >= 5) Color.White.copy(alpha = 0.65f) else Color(0xFF03090C).copy(alpha = 0.45f),
+            color = if (rankOrder >= 6) Color.White.copy(alpha = 0.68f) else Color(0xFF03090C).copy(alpha = 0.45f),
             style = Stroke(width = (minDim * 0.015f).coerceAtLeast(0.8f))
         )
 

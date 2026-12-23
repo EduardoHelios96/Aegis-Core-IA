@@ -26,11 +26,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +41,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -56,6 +60,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.model.PendingPhoneAction
+import com.example.data.model.PhoneActionKind
 import com.example.data.model.RagTelemetry
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.DeepTeal
@@ -367,3 +373,109 @@ fun RagCitationTelemetryBar(
         }
     }
 }
+
+/**
+ * Mandatory explicit confirmation card before opening dialer (ACTION_DIAL) or SMS/email drafts (ACTION_SENDTO).
+ * Never executes a call or message automatically.
+ */
+@Composable
+fun PhoneActionConfirmationCard(
+    action: PendingPhoneAction,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val accent = when {
+        action.resolved && action.approved -> NeuralEmerald
+        action.resolved && !action.approved -> TextSecondary
+        else -> GuardAmber
+    }
+    val icon = when (action.kind) {
+        PhoneActionKind.PREPARE_DIAL -> Icons.Rounded.Call
+        PhoneActionKind.PREPARE_SMS -> Icons.Rounded.Sms
+        PhoneActionKind.PREPARE_EMAIL -> Icons.Rounded.Email
+        else -> Icons.Rounded.Info
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("phone_action_confirm_card"),
+        shape = RoundedCornerShape(12.dp),
+        color = accent.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f))
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                Text(
+                    text = action.kind.displayName.uppercase(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accent,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = action.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary
+            )
+            if (action.body.isNotBlank()) {
+                Text(
+                    text = "Texto: «${action.body}»",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+            }
+            Text(
+                text = action.warning,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+
+            if (action.resolved) {
+                Text(
+                    text = if (action.approved) "Confirmado y abierto en la app del sistema." else "Cancelado por el usuario.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accent,
+                    fontWeight = FontWeight.Bold
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onConfirm,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("phone_action_confirm_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AegisCyan,
+                            contentColor = VoidBlack
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Confirmar", fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onCancel,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("phone_action_cancel_button"),
+                        border = BorderStroke(1.dp, StructuralBorder),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Cancelar", color = TextSecondary, maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+}
+

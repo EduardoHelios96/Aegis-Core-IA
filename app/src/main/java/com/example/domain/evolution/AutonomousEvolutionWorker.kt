@@ -25,6 +25,7 @@ import com.example.data.model.ResourceProfile
 import com.example.data.model.XpEvent
 import com.example.data.repository.AegisRepository
 import com.example.domain.ai.SynthesizedKnowledge
+import com.example.domain.perf.ThermalGuard
 import com.example.domain.web.WebKnowledgeResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -53,8 +54,9 @@ object AutonomousEvolutionRunner {
 
     const val CHANNEL_ID = "aegis_autonomous_evolution"
     private const val NOTIFICATION_ID = 4107
-    private const val REQUEST_PAUSE_MS = 650L
-    private const val MAX_GOALS_PER_CYCLE = 3
+    private const val REQUEST_PAUSE_MS = 850L
+    private const val MAX_GOALS_PER_CYCLE = 2
+    private const val MAX_GOALS_STRICT_BATTERY = 1
 
     suspend fun runCycle(
         context: Context,
@@ -99,6 +101,15 @@ object AutonomousEvolutionRunner {
                 summary = "Omitido: Gobernador de Recursos en modo ECO."
             )
         }
+        val thermalStatus = ThermalGuard.evaluate(appContext)
+        if (!isManualOverride && thermalStatus.shouldThrottleBackground) {
+            return AutonomousEvolutionOutcome(
+                executed = false,
+                skippedReason = thermalStatus.reason,
+                summary = "Pospuesto por Guardia Térmica: ${thermalStatus.reason}",
+                shouldRetry = true
+            )
+        }
         if (!repo.isNetworkAvailable()) {
             return AutonomousEvolutionOutcome(
                 executed = false,
@@ -115,12 +126,17 @@ object AutonomousEvolutionRunner {
             val recentEntities = db.chatDao().getRecentMessagesOnce(limit = 40)
             val userTwin = repo.userTwinManager.getProfileOnce()
 
+            val batteryAwareCap = if (effConfig.batteryPercent in 1..35 && !effConfig.isCharging) {
+                MAX_GOALS_STRICT_BATTERY
+            } else {
+                MAX_GOALS_PER_CYCLE
+            }
             val goals = LearningAgendaPlanner.planGoals(
                 articles = articles,
                 recentMessagesNewestFirst = recentEntities,
                 userTwin = userTwin,
                 focusTopics = bgConfig.autoFocusTopics,
-                maxGoals = MAX_GOALS_PER_CYCLE
+                maxGoals = batteryAwareCap
             )
 
             if (goals.isEmpty()) {
@@ -132,7 +148,9 @@ object AutonomousEvolutionRunner {
 
             var added = 0
             var merged = 0
+            var errorCount = 0
             val learnedTitles = mutableListOf<String>()
+            val sourcesUsed = linkedSetOf<String>()
             val allowGeminiRefinement = !prefs.airGappedMode.value &&
                 prefs.preferOnlineGemini.value &&
                 (queryMode == QueryEngineMode.AUTO || queryMode == QueryEngineMode.GEMINI)
@@ -146,26 +164,47 @@ object AutonomousEvolutionRunner {
                     break
                 }
 
-                val webResult = fetchForGoal(repo, goal)
+                // Free public sources are ALWAYS queried first before optional Gemini refinement
+                val webResult = runCatching { fetchForGoal(repo, goal) }
+                    .onFailure { errorCount++ }
+                    .getOrNull()
                 if (webResult != null) {
-                    val synthesized = buildSynthesizedKnowledge(
-                        repo = repo,
-                        goal = goal,
-                        webResult = webResult,
-                        allowGeminiRefinement = allowGeminiRefinement,
-                        maxOutputTokens = resourceGovernor.effectiveConfig.value.outputBudget.maxOutputTokens.coerceAtMost(768)
-                    )
-                    val upsert = repo.knowledgeHarvester.upsertDeduplicated(
-                        synthesized = synthesized,
-                        sourceLabel = "Auto-Evolución · ${webResult.sourceLabel}",
-                        sourceUrl = webResult.sourceUrl,
-                        sourceType = KnowledgeSourceType.URL,
-                        confidenceScore = 0.85f
-                    )
-                    upsert.onSuccess { res ->
-                        if (res.merged) merged++ else added++
-                        learnedTitles.add(if (res.merged) "${res.title} (fusionada)" else res.title)
+                    val primarySource = webResult.sourceLabel.substringBefore(" ").ifBlank { "Web" }
+                    // Fast lexical/title similarity guard to avoid storing exact duplicates
+                    val currentSnapshot = db.knowledgeDao().getAllArticlesOnce()
+                    val incomingTokens = com.example.domain.knowledge.CompressionUtil.tokenize(webResult.title).toSet()
+                    val isNearIdentical = incomingTokens.size >= 2 && currentSnapshot.any { existing ->
+                        val exTokens = com.example.domain.knowledge.CompressionUtil.tokenize(existing.title).toSet()
+                        val union = incomingTokens.union(exTokens).size
+                        union > 0 && incomingTokens.intersect(exTokens).size.toDouble() / union.toDouble() >= 0.90 &&
+                            existing.confidenceScore >= 0.86f
                     }
+                    if (!isNearIdentical) {
+                        val synthesized = buildSynthesizedKnowledge(
+                            repo = repo,
+                            goal = goal,
+                            webResult = webResult,
+                            allowGeminiRefinement = allowGeminiRefinement &&
+                                (webResult.body.length < 280), // Save Gemini quota when free source is already rich
+                            maxOutputTokens = resourceGovernor.effectiveConfig.value.outputBudget.maxOutputTokens.coerceAtMost(768)
+                        )
+                        val upsert = repo.knowledgeHarvester.upsertDeduplicated(
+                            synthesized = synthesized,
+                            sourceLabel = "Auto-Evolución · ${webResult.sourceLabel}",
+                            sourceUrl = webResult.sourceUrl,
+                            sourceType = KnowledgeSourceType.URL,
+                            confidenceScore = 0.85f
+                        )
+                        upsert.onSuccess { res ->
+                            sourcesUsed.add(primarySource)
+                            if (res.merged) merged++ else added++
+                            learnedTitles.add(if (res.merged) "${res.title} (fusionada)" else res.title)
+                        }.onFailure {
+                            errorCount++
+                        }
+                    }
+                } else {
+                    errorCount++
                 }
 
                 if (index < goals.lastIndex) {
@@ -198,12 +237,17 @@ object AutonomousEvolutionRunner {
             val xpGained = (xpAfter - xpBefore).coerceAtLeast(0)
             val now = System.currentTimeMillis()
             val summary = buildString {
-                if (added + merged > 0) {
-                    append("+$added nueva(s), $merged fusionada(s)")
+                if (added > 0 || merged > 0) {
+                    val srcLabel = sourcesUsed.joinToString("/").ifBlank { "fuente pública" }
+                    if (added > 0) append("+$added ficha${if (added == 1) "" else "s"} de $srcLabel")
+                    if (merged > 0) {
+                        if (isNotEmpty()) append(", ")
+                        append("$merged fusionada${if (merged == 1) "" else "s"}")
+                    }
+                    append(", $errorCount error${if (errorCount == 1) "" else "es"}")
                     if (xpGained > 0) append(" · +$xpGained XP")
-                    append(" · ${report.synapsesCreated} sinapsis")
                 } else {
-                    append("Sin fichas nuevas · ${report.synapsesCreated} sinapsis revisadas")
+                    append("Sin fichas nuevas, $errorCount error${if (errorCount == 1) "" else "es"} · ${report.synapsesCreated} sinapsis revisadas")
                 }
                 if (report.proposalsCreated > 0) {
                     append(" · ${report.proposalsCreated} propuesta(s) pendiente(s)")
@@ -411,3 +455,6 @@ class AutonomousEvolutionWorker(
         private const val MAX_RETRIES = 2
     }
 }
+
+typealias AutonomousLearningWorker = AutonomousEvolutionWorker
+

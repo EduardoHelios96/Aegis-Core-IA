@@ -2,8 +2,10 @@ package com.example
 
 import android.Manifest
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -71,6 +73,7 @@ import com.example.ui.screens.ConnectorsScreen
 import com.example.ui.screens.KnowledgeScreen
 import com.example.ui.screens.LiveModeOverlay
 import com.example.ui.screens.SecurityScreen
+import com.example.service.FloatingBubbleService
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.AegisTheme
 import com.example.ui.theme.ObsidianSurface
@@ -83,12 +86,16 @@ class MainActivity : ComponentActivity() {
 
     private var isInPipMode by mutableStateOf(false)
     private var isLiveModeActiveForPip: Boolean = false
+    private var pendingWidgetAction by mutableStateOf<Pair<Long, String>?>(null)
+    private var pendingSharedImageUri by mutableStateOf<Pair<Long, Uri>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure Firebase App Check with launch intent before any UI or ViewModels
         configureAppCheck(this, intent)
+        captureWidgetIntent(intent)
+        captureSharedImageIntent(intent)
 
         // STEP 2: Full-bleed AMOLED J.A.R.V.I.S. Turquesa edge-to-edge chrome
         enableEdgeToEdge(
@@ -100,6 +107,10 @@ class MainActivity : ComponentActivity() {
             AegisTheme {
                 AegisCoreApp(
                     isInPipMode = isInPipMode,
+                    pendingWidgetAction = pendingWidgetAction,
+                    onConsumeWidgetAction = { pendingWidgetAction = null },
+                    pendingSharedImageUri = pendingSharedImageUri,
+                    onConsumeSharedImageUri = { pendingSharedImageUri = null },
                     onLiveModeChanged = { active ->
                         isLiveModeActiveForPip = active
                         syncAutoPipParams(active)
@@ -110,6 +121,43 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureWidgetIntent(intent)
+        captureSharedImageIntent(intent)
+    }
+
+    private fun captureWidgetIntent(intent: Intent?) {
+        val action = intent?.getStringExtra(EXTRA_WIDGET_ACTION) ?: return
+        pendingWidgetAction = System.currentTimeMillis() to action
+        intent.removeExtra(EXTRA_WIDGET_ACTION)
+    }
+
+    private fun captureSharedImageIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val mime = intent.type.orEmpty()
+        if (!mime.startsWith("image/", ignoreCase = true)) return
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        if (uri != null) {
+            pendingSharedImageUri = System.currentTimeMillis() to uri
+            intent.removeExtra(Intent.EXTRA_STREAM)
+        }
+    }
+
+    companion object {
+        const val EXTRA_WIDGET_ACTION = "extra_widget_action"
+        const val WIDGET_ACTION_ASK = "ASK"
+        const val WIDGET_ACTION_LIVE = "LIVE"
+        const val WIDGET_ACTION_EVOLVE = "EVOLVE"
+        const val WIDGET_ACTION_VOICE = "VOICE"
     }
 
     private fun isPipSupported(): Boolean {
@@ -182,6 +230,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AegisCoreApp(
     isInPipMode: Boolean,
+    pendingWidgetAction: Pair<Long, String>?,
+    onConsumeWidgetAction: () -> Unit,
+    pendingSharedImageUri: Pair<Long, Uri>?,
+    onConsumeSharedImageUri: () -> Unit,
     onLiveModeChanged: (Boolean) -> Unit,
     onEnterPipRequested: () -> Boolean,
     viewModel: AegisViewModel = viewModel()
@@ -236,6 +288,35 @@ private fun AegisCoreApp(
     val isBgEvolving by viewModel.isBackgroundEvolutionRunning.collectAsStateWithLifecycle()
     val isFgEvolving by viewModel.isForegroundEvolving.collectAsStateWithLifecycle()
     val isEvolutionRunning = isBgEvolving || isFgEvolving
+    val isBubbleRunning by FloatingBubbleService.isRunning.collectAsStateWithLifecycle()
+
+    LaunchedEffect(pendingWidgetAction) {
+        val action = pendingWidgetAction?.second ?: return@LaunchedEffect
+        when (action) {
+            MainActivity.WIDGET_ACTION_ASK -> {
+                viewModel.selectTab(AppTab.AGENT)
+            }
+            MainActivity.WIDGET_ACTION_LIVE -> {
+                viewModel.selectTab(AppTab.AGENT)
+                viewModel.openLiveMode()
+            }
+            MainActivity.WIDGET_ACTION_EVOLVE -> {
+                viewModel.selectTab(AppTab.AGENT)
+                viewModel.sendMessage("evoluciona", speakInLive = false)
+            }
+            MainActivity.WIDGET_ACTION_VOICE -> {
+                viewModel.selectTab(AppTab.AGENT)
+                viewModel.openLiveMode()
+            }
+        }
+        onConsumeWidgetAction()
+    }
+
+    LaunchedEffect(pendingSharedImageUri) {
+        if (pendingSharedImageUri != null) {
+            viewModel.selectTab(AppTab.AGENT)
+        }
+    }
 
     LaunchedEffect(isLiveModeOpen) {
         onLiveModeChanged(isLiveModeOpen)
@@ -397,11 +478,15 @@ private fun AegisCoreApp(
                                 onResolveHitl = viewModel::resolveHitl,
                                 onResolvePermissionChange = viewModel::resolvePermissionChange,
                                 onResolveToolProposal = viewModel::resolveToolProposal,
+                                onResolvePhoneAction = viewModel::resolvePhoneAction,
                                 onInlineAction = viewModel::handleInlineAction,
                                 onNavigateTab = viewModel::selectTab,
                                 onNotify = viewModel::showNotice,
                                 evolutionLevel = evolutionState.level,
-                                onMessageFeedback = viewModel::submitMessageFeedback
+                                isBubbleActive = isBubbleRunning,
+                                onMessageFeedback = viewModel::submitMessageFeedback,
+                                sharedImageUri = pendingSharedImageUri,
+                                onConsumeSharedImage = onConsumeSharedImageUri
                             )
                             AppTab.KNOWLEDGE -> KnowledgeScreen(
                                 stats = knowledgeStats,
@@ -497,6 +582,7 @@ private fun AegisCoreApp(
                                 onToggleAccessibilityPerm = viewModel::setAccessibilityPermission,
                                 onToggleWakeWordPerm = viewModel::setBackgroundWakeWordPermission,
                                 onToggleToolForgePerm = viewModel::setToolForgePermission,
+                                onTogglePhoneActionsPerm = viewModel::setPhoneActionsPermission,
                                 onUpdateWakeWord = viewModel::setWakeWord,
                                 onRunSafetyTest = viewModel::runSafetyTest,
                                 onExportJson = viewModel::exportMemoryJson,

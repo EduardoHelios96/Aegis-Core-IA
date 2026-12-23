@@ -8,13 +8,16 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface KnowledgeDao {
-    @Query("SELECT * FROM knowledge_articles ORDER BY isSeed ASC, createdAtMs DESC")
+    @Query("SELECT * FROM knowledge_articles WHERE mergedIntoId = 0 ORDER BY isSeed ASC, createdAtMs DESC")
     fun observeAllArticles(): Flow<List<KnowledgeArticleEntity>>
 
-    @Query("SELECT * FROM knowledge_articles")
+    @Query("SELECT * FROM knowledge_articles WHERE mergedIntoId = 0")
     suspend fun getAllArticlesOnce(): List<KnowledgeArticleEntity>
 
-    @Query("SELECT COUNT(*) FROM knowledge_articles")
+    @Query("SELECT * FROM knowledge_articles")
+    suspend fun getAllIncludingArchivedOnce(): List<KnowledgeArticleEntity>
+
+    @Query("SELECT COUNT(*) FROM knowledge_articles WHERE mergedIntoId = 0")
     suspend fun count(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -303,4 +306,87 @@ interface EvolutionProposalDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface WhatsAppMessageDao {
+    @Query("SELECT * FROM whatsapp_messages ORDER BY timestampMs DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 50): Flow<List<WhatsAppMessageEntity>>
+
+    @Query("SELECT * FROM whatsapp_messages WHERE timestampMs >= :sinceMs ORDER BY timestampMs DESC LIMIT :limit")
+    suspend fun getSinceOnce(sinceMs: Long, limit: Int = 40): List<WhatsAppMessageEntity>
+
+    @Query("SELECT COUNT(*) FROM whatsapp_messages WHERE timestampMs >= :sinceMs")
+    suspend fun countSince(sinceMs: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(entity: WhatsAppMessageEntity): Long
+
+    @Query("DELETE FROM whatsapp_messages WHERE timestampMs < :olderThanMs")
+    suspend fun pruneOlderThan(olderThanMs: Long)
+
+    @Query("DELETE FROM whatsapp_messages")
+    suspend fun clearAll()
+}
+
+@Dao
+interface CryptoAuditDao {
+    @Query("SELECT * FROM crypto_audit_chain ORDER BY sequenceIndex ASC")
+    suspend fun getAllAscOnce(): List<CryptoAuditEntryEntity>
+
+    @Query("SELECT * FROM crypto_audit_chain ORDER BY sequenceIndex DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 40): Flow<List<CryptoAuditEntryEntity>>
+
+    @Query("SELECT * FROM crypto_audit_chain ORDER BY sequenceIndex DESC LIMIT 1")
+    suspend fun getLatestOnce(): CryptoAuditEntryEntity?
+
+    @Query("SELECT COUNT(*) FROM crypto_audit_chain")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insert(entry: CryptoAuditEntryEntity): Long
+
+    @Query("DELETE FROM crypto_audit_chain")
+    suspend fun clearAll()
+}
+
+@Dao
+interface KnowledgeVectorDao {
+    @Query("SELECT * FROM knowledge_vectors")
+    suspend fun getAllOnce(): List<KnowledgeVectorEntity>
+
+    @Query("SELECT * FROM knowledge_vectors WHERE articleId = :articleId LIMIT 1")
+    suspend fun getByArticleId(articleId: Long): KnowledgeVectorEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: KnowledgeVectorEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<KnowledgeVectorEntity>)
+
+    @Query("DELETE FROM knowledge_vectors WHERE articleId = :articleId")
+    suspend fun deleteByArticleId(articleId: Long)
+
+    @Query("DELETE FROM knowledge_vectors")
+    suspend fun clearAll()
+}
+
+@Dao
+interface SemanticCacheDao {
+    @Query("SELECT * FROM semantic_response_cache WHERE modelId = :modelId AND (expiresAtMs = 0 OR expiresAtMs > :nowMs) ORDER BY lastHitAtMs DESC LIMIT :limit")
+    suspend fun getActiveOnce(modelId: String, nowMs: Long, limit: Int = 120): List<SemanticCacheEntryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: SemanticCacheEntryEntity): Long
+
+    @Query("UPDATE semantic_response_cache SET hitCount = hitCount + 1, lastHitAtMs = :nowMs WHERE id = :id")
+    suspend fun recordHit(id: Long, nowMs: Long)
+
+    @Query("DELETE FROM semantic_response_cache WHERE expiresAtMs > 0 AND expiresAtMs <= :nowMs")
+    suspend fun deleteExpired(nowMs: Long)
+
+    @Query("DELETE FROM semantic_response_cache WHERE id NOT IN (SELECT id FROM semantic_response_cache ORDER BY lastHitAtMs DESC LIMIT :keepCount)")
+    suspend fun pruneExcess(keepCount: Int = 120)
+
+    @Query("DELETE FROM semantic_response_cache")
+    suspend fun clearAll()
+}
 

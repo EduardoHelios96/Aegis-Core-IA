@@ -57,14 +57,31 @@ class PreferencesManager(context: Context) {
     private val _toolForgeEnabled = MutableStateFlow(prefs.getBoolean(KEY_TOOL_FORGE, false))
     val toolForgeEnabled: StateFlow<Boolean> = _toolForgeEnabled.asStateFlow()
 
+    // Explicit safe device actions permission (apps, torch, alarms, settings, dial/SMS prep) — STRICTLY OFF by default!
+    private val _phoneActionsEnabled = MutableStateFlow(prefs.getBoolean(KEY_PHONE_ACTIONS, false))
+    val phoneActionsEnabled: StateFlow<Boolean> = _phoneActionsEnabled.asStateFlow()
+
     private val _seedKnowledgeVersion = MutableStateFlow(prefs.getInt(KEY_SEED_VERSION, 0))
     val seedKnowledgeVersion: StateFlow<Int> = _seedKnowledgeVersion.asStateFlow()
+
+    private val _showTelemetryBar = MutableStateFlow(prefs.getBoolean(KEY_SHOW_TELEMETRY_BAR, true))
+    val showTelemetryBar: StateFlow<Boolean> = _showTelemetryBar.asStateFlow()
+
+    private val _ttsEnabled = MutableStateFlow(prefs.getBoolean(KEY_TTS_ENABLED, true))
+    val ttsEnabled: StateFlow<Boolean> = _ttsEnabled.asStateFlow()
+
+    private val _ttsSpeechRate = MutableStateFlow(prefs.getFloat(KEY_TTS_RATE, 1.0f))
+    val ttsSpeechRate: StateFlow<Float> = _ttsSpeechRate.asStateFlow()
+
+    private val _ttsPitch = MutableStateFlow(prefs.getFloat(KEY_TTS_PITCH, 1.0f))
+    val ttsPitch: StateFlow<Float> = _ttsPitch.asStateFlow()
 
     fun setAirGappedMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AIR_GAPPED, enabled).apply()
         _airGappedMode.value = enabled
         if (enabled) {
             setPreferOnlineGemini(false)
+            setPhoneActionsEnabled(false)
             prefs.edit().putString(KEY_QUERY_ENGINE_MODE, QueryEngineMode.OFFLINE.name).apply()
             _queryEngineMode.value = QueryEngineMode.OFFLINE
         }
@@ -133,9 +150,37 @@ class PreferencesManager(context: Context) {
         _toolForgeEnabled.value = enabled
     }
 
+    fun setPhoneActionsEnabled(enabled: Boolean) {
+        val effective = if (_airGappedMode.value) false else enabled
+        prefs.edit().putBoolean(KEY_PHONE_ACTIONS, effective).apply()
+        _phoneActionsEnabled.value = effective
+    }
+
     fun setSeedKnowledgeVersion(version: Int) {
         prefs.edit().putInt(KEY_SEED_VERSION, version).apply()
         _seedKnowledgeVersion.value = version
+    }
+
+    fun setShowTelemetryBar(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_TELEMETRY_BAR, enabled).apply()
+        _showTelemetryBar.value = enabled
+    }
+
+    fun setTtsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TTS_ENABLED, enabled).apply()
+        _ttsEnabled.value = enabled
+    }
+
+    fun setTtsSpeechRate(rate: Float) {
+        val clamped = rate.coerceIn(0.6f, 1.8f)
+        prefs.edit().putFloat(KEY_TTS_RATE, clamped).apply()
+        _ttsSpeechRate.value = clamped
+    }
+
+    fun setTtsPitch(pitch: Float) {
+        val clamped = pitch.coerceIn(0.6f, 1.6f)
+        prefs.edit().putFloat(KEY_TTS_PITCH, clamped).apply()
+        _ttsPitch.value = clamped
     }
 
     companion object {
@@ -150,7 +195,12 @@ class PreferencesManager(context: Context) {
         private const val KEY_WAKE_WORD = "custom_wake_word"
         private const val KEY_AUTO_CACHE_ONLINE = "auto_cache_online_answers"
         private const val KEY_TOOL_FORGE = "perm_tool_forge_enabled"
+        private const val KEY_PHONE_ACTIONS = "perm_phone_actions_enabled"
         private const val KEY_SEED_VERSION = "seed_knowledge_version"
         private const val KEY_QUERY_ENGINE_MODE = "query_engine_mode"
+        private const val KEY_SHOW_TELEMETRY_BAR = "show_hud_telemetry_bar"
+        private const val KEY_TTS_ENABLED = "tts_enabled"
+        private const val KEY_TTS_RATE = "tts_speech_rate"
+        private const val KEY_TTS_PITCH = "tts_pitch"
     }
 }

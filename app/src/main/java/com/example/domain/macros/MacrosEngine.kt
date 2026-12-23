@@ -15,24 +15,23 @@ object MacrosEngine {
 
     fun defaultMacros(nowMs: Long = System.currentTimeMillis()): List<MacroDefinitionUi> = listOf(
         MacroDefinitionUi(
-            id = "macro_study_mode",
-            name = "Modo Estudio",
-            description = "Pasa a Offline local y muestra tus notas y glosario rápido.",
-            iconKey = "SCHOOL",
+            id = "macro_morning_briefing",
+            name = "Briefing Matutino",
+            description = "Resume WhatsApp reales de hoy, estado de auto-aprendizaje y 1 recomendación del User Twin.",
+            iconKey = "DASHBOARD",
             steps = listOf(
-                MacroStep(MacroActionType.SET_OFFLINE),
-                MacroStep(MacroActionType.SHOW_NOTES_GLOSSARY)
+                MacroStep(MacroActionType.MORNING_BRIEFING)
             ),
             isBuiltIn = true,
             updatedAtMs = nowMs
         ),
         MacroDefinitionUi(
-            id = "macro_status_summary",
-            name = "Resumen de Estado",
-            description = "Reúne estado del Cerebro, herramientas, recuerdos, cola sync y permisos en 1 tarjeta HUD.",
-            iconKey = "DASHBOARD",
+            id = "macro_focus_offline",
+            name = "Modo Enfoque Offline",
+            description = "Cambia el motor a Offline, pausa polling de red y reduce la verbosidad.",
+            iconKey = "SCHOOL",
             steps = listOf(
-                MacroStep(MacroActionType.SHOW_STATUS_SUMMARY)
+                MacroStep(MacroActionType.FOCUS_MODE_OFFLINE)
             ),
             isBuiltIn = true,
             updatedAtMs = nowMs
@@ -40,7 +39,7 @@ object MacrosEngine {
         MacroDefinitionUi(
             id = "macro_quick_audit",
             name = "Auditoría Rápida",
-            description = "Comprueba permisos de escritura, cámara, pantalla, accesibilidad, wake word y ToolForge.",
+            description = "Verifica Circuit Breaker, tamaño de BD/caché, propuestas pendientes y permisos.",
             iconKey = "SHIELD",
             steps = listOf(
                 MacroStep(MacroActionType.RUN_SECURITY_AUDIT)

@@ -3,16 +3,19 @@ package com.example.domain.web
 import com.example.data.model.KnowledgeCategory
 import com.example.domain.perf.ResourceGovernor
 import com.example.domain.security.SafetyEngine
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
@@ -243,7 +246,33 @@ class PublicKnowledgeClient(
 
     private data class HttpResponse(val code: Int, val body: String)
 
-    private fun httpGet(urlString: String, accept: String): HttpResponse {
+    private suspend fun httpGet(urlString: String, accept: String): HttpResponse {
+        var backoffMs = INITIAL_RETRY_BACKOFF_MS
+        var lastError: Throwable? = null
+        for (attempt in 0..MAX_TRANSIENT_RETRIES) {
+            try {
+                val res = httpGetOnce(urlString, accept)
+                if (res.code in TRANSIENT_HTTP_CODES && attempt < MAX_TRANSIENT_RETRIES) {
+                    delay(backoffMs.coerceAtMost(MAX_RETRY_BACKOFF_MS))
+                    backoffMs = (backoffMs * 2L).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+                    continue
+                }
+                return res
+            } catch (e: Throwable) {
+                lastError = e
+                val isTransient = e is SocketTimeoutException ||
+                    (e is IOException && (e.message.orEmpty().contains("timeout", true) ||
+                        e.message.orEmpty().contains("reset", true) ||
+                        e.message.orEmpty().contains("eof", true)))
+                if (!isTransient || attempt >= MAX_TRANSIENT_RETRIES) throw e
+                delay(backoffMs.coerceAtMost(MAX_RETRY_BACKOFF_MS))
+                backoffMs = (backoffMs * 2L).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+            }
+        }
+        throw lastError ?: IOException("Error transitorio de red tras reintentos.")
+    }
+
+    private fun httpGetOnce(urlString: String, accept: String): HttpResponse {
         var connection: HttpURLConnection? = null
         return try {
             val url = URL(urlString)
@@ -305,6 +334,10 @@ class PublicKnowledgeClient(
         const val READ_TIMEOUT_MS = 10_000
         const val USER_AGENT = "AegisCore/1.0"
         private const val MAX_RESPONSE_BYTES = 512 * 1024 // 512 KB cap to protect mobile RAM
+        private const val MAX_TRANSIENT_RETRIES = 2
+        private const val INITIAL_RETRY_BACKOFF_MS = 1_000L
+        private const val MAX_RETRY_BACKOFF_MS = 4_000L
+        private val TRANSIENT_HTTP_CODES = setOf(429, 502, 503, 504)
 
         data class GithubRepoSpec(val owner: String, val repo: String)
 

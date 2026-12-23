@@ -4,7 +4,11 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.Settings
+import android.os.Bundle
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
@@ -43,6 +47,7 @@ import androidx.compose.material.icons.rounded.AirplanemodeActive
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Compress
@@ -54,9 +59,14 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.ThumbDown
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -68,24 +78,31 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.AppTab
 import com.example.data.model.AttachedFileSummary
 import com.example.data.model.ChatInlineAction
@@ -97,17 +114,35 @@ import com.example.data.model.MacroDefinitionUi
 import com.example.data.model.MessageSender
 import com.example.data.model.QueryEngineMode
 import com.example.data.model.ResourceProfile
+import com.example.data.local.AegisDatabase
+import com.example.data.local.KnowledgeArticleEntity
+import com.example.data.local.PreferencesManager
+import com.example.domain.ai.CircuitState
 import com.example.domain.knowledge.CompressionUtil
+import com.example.domain.ocr.OcrExtractionResult
+import com.example.domain.ocr.OcrIngestionEngine
+import com.example.domain.perf.ThermalGuard
+import com.example.domain.vector.HudTelemetryTracker
+import com.example.domain.voice.AegisVoiceSynthesizer
+import com.example.domain.voice.VoiceSilenceMonitor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import com.example.ui.components.AegisOrbView
+import com.example.ui.components.AgentState
 import com.example.ui.components.CapabilitiesHudCard
 import com.example.ui.components.DeltaSyncBanner
 import com.example.ui.components.ExecutionPlanCard
 import com.example.ui.components.HarvestProgressHudCard
 import com.example.ui.components.HitlApprovalCard
+import com.example.ui.components.HudTelemetryBar
 import com.example.ui.components.JarvisCoreOrb
 import com.example.ui.components.LocalUtilityHudCard
 import com.example.ui.components.MacrosModalBottomSheet
+import com.example.service.FloatingBubbleService
 import com.example.ui.components.OrbState
 import com.example.ui.components.PermissionEscalationCard
+import com.example.ui.components.PhoneActionConfirmationCard
 import com.example.ui.components.RagCitationTelemetryBar
 import com.example.ui.components.StatusPill
 import com.example.ui.components.ToolProposalPreviewCard
@@ -163,17 +198,110 @@ fun AgentScreen(
     onResolveHitl: (ChatMessageUi, Boolean) -> Unit,
     onResolvePermissionChange: (ChatMessageUi, Boolean) -> Unit,
     onResolveToolProposal: (ChatMessageUi, Boolean) -> Unit,
+    onResolvePhoneAction: (ChatMessageUi, Boolean) -> Unit = { _, _ -> },
     onInlineAction: (ChatInlineAction, AttachedFileSummary?) -> Unit,
     onNavigateTab: (AppTab) -> Unit,
     onNotify: (String) -> Unit,
     evolutionLevel: Int = 1,
-    onMessageFeedback: (ChatMessageUi, Int) -> Unit = { _, _ -> }
+    isBubbleActive: Boolean = false,
+    onMessageFeedback: (ChatMessageUi, Int) -> Unit = { _, _ -> },
+    sharedImageUri: Pair<Long, Uri>? = null,
+    onConsumeSharedImage: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val telemetry by HudTelemetryTracker.state.collectAsStateWithLifecycle()
+    val showTelemetryBar by HudTelemetryTracker.showTelemetryBar.collectAsStateWithLifecycle()
+    val localPrefs = remember(context) { PreferencesManager(context) }
+    val ttsEnabled by localPrefs.ttsEnabled.collectAsStateWithLifecycle()
+    val ttsRate by localPrefs.ttsSpeechRate.collectAsStateWithLifecycle()
+    val ttsPitch by localPrefs.ttsPitch.collectAsStateWithLifecycle()
+    val thermalStatus = remember(context, isBusy) { ThermalGuard.evaluate(context) }
+
+    val ocrEngine = remember(context) { OcrIngestionEngine(context) }
+    DisposableEffect(ocrEngine) {
+        onDispose { ocrEngine.close() }
+    }
+    var pendingOcrResult by remember { mutableStateOf<OcrExtractionResult?>(null) }
+    var isOcrProcessing by remember { mutableStateOf(false) }
+
+    val voiceSynth = remember(context) {
+        AegisVoiceSynthesizer(
+            context = context,
+            initialRate = ttsRate,
+            initialPitch = ttsPitch
+        )
+    }
+    val isTtsSpeaking by voiceSynth.isSpeaking.collectAsStateWithLifecycle()
+    val ttsAmplitude by voiceSynth.speechAmplitude.collectAsStateWithLifecycle()
+    LaunchedEffect(ttsRate, ttsPitch) {
+        voiceSynth.updateVoiceProfile(ttsRate, ttsPitch)
+    }
+    DisposableEffect(voiceSynth) {
+        onDispose { voiceSynth.release() }
+    }
+
+    val runOfflineOcr: (Uri) -> Unit = { uri ->
+        isOcrProcessing = true
+        onNotify("Extrayendo texto con ML Kit OCR offline…")
+        scope.launch {
+            val res = ocrEngine.extractTextFromImage(
+                uri = uri,
+                strictShield = localPrefs.strictPromptShield.value
+            )
+            isOcrProcessing = false
+            res.onSuccess { extraction ->
+                if (extraction.injectionBlocked) {
+                    onNotify("OCR bloqueado por escudo de seguridad: ${extraction.safetyReason}")
+                } else {
+                    pendingOcrResult = extraction
+                }
+            }.onFailure { err ->
+                onNotify("OCR no pudo leer la imagen: ${err.localizedMessage ?: "sin texto"}")
+            }
+        }
+    }
+
+    LaunchedEffect(sharedImageUri) {
+        val pair = sharedImageUri ?: return@LaunchedEffect
+        onConsumeSharedImage()
+        runOfflineOcr(pair.second)
+    }
+
+    LaunchedEffect(Unit) {
+        HudTelemetryTracker.setShowTelemetryBar(localPrefs.showTelemetryBar.value)
+    }
+
+    // Subtle haptic pulse when semantic cache delivers an instant hit
+    LaunchedEffect(telemetry.lastCacheHitTimestampMs) {
+        if (telemetry.lastCacheHitTimestampMs > 0L) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
     var inputText by remember { mutableStateOf("") }
     var showOrbMenu by remember { mutableStateOf(false) }
     var showMacrosSheet by remember { mutableStateOf(false) }
+    var showOverlayPermDialog by remember { mutableStateOf(false) }
+    var isVoiceListening by remember { mutableStateOf(false) }
+    var liveMicLevel by remember { mutableFloatStateOf(0f) }
+    var liveVoiceTranscript by remember { mutableStateOf("") }
+    val silenceMonitor = remember { VoiceSilenceMonitor(silenceDurationMs = 1_500L) }
+    val toggleBubbleMode = {
+        if (executionMode == ExecutionMode.AIR_GAPPED && !isBubbleActive) {
+            onNotify("Desactiva el modo Air-Gapped en Seguridad para activar la Burbuja.")
+        } else if (isBubbleActive) {
+            FloatingBubbleService.stop(context)
+            onNotify("Burbuja flotante cerrada.")
+        } else if (!Settings.canDrawOverlays(context)) {
+            showOverlayPermDialog = true
+        } else {
+            val ok = FloatingBubbleService.start(context)
+            onNotify(if (ok) "Burbuja flotante activada." else "No se pudo iniciar la burbuja flotante.")
+        }
+    }
     val listState = rememberLazyListState()
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val displayedMessages = remember(messages, maxHistoryMessages) {
@@ -181,11 +309,17 @@ fun AgentScreen(
     }
     val hiddenHistoryCount = (messages.size - displayedMessages.size).coerceAtLeast(0)
 
-    // Zero-permission Android SAF file picker (supports txt, md, csv, json, html, pdf, docx, xlsx, images)
+    // Zero-permission Android SAF file picker (images route to offline ML Kit OCR; docs go to offline extractor)
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) onAttachFile(uri)
+        if (uri != null) {
+            if (ocrEngine.isImageUri(uri)) {
+                runOfflineOcr(uri)
+            } else {
+                onAttachFile(uri)
+            }
+        }
     }
 
     val speechLauncher = rememberLauncherForActivityResult(
@@ -195,11 +329,12 @@ fun AgentScreen(
             ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             ?.firstOrNull()
         if (!spoken.isNullOrBlank()) {
-            inputText = spoken
+            inputText = ""
+            onSendMessage(spoken)
         }
     }
 
-    val launchVoice = {
+    val launchLegacyVoice = {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale("es", "ES").toLanguageTag())
@@ -212,12 +347,142 @@ fun AgentScreen(
         }
     }
 
+    val speechRecognizer = remember(context) {
+        if (runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)) {
+            runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        } else null
+    }
+
+    DisposableEffect(speechRecognizer) {
+        if (speechRecognizer != null) {
+            speechRecognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isVoiceListening = true
+                    silenceMonitor.reset()
+                }
+                override fun onBeginningOfSpeech() {
+                    isVoiceListening = true
+                }
+                override fun onRmsChanged(rmsdB: Float) {
+                    val level = silenceMonitor.onRmsDb(rmsdB)
+                    liveMicLevel = level
+                }
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
+                    liveMicLevel = 0f
+                }
+                override fun onError(error: Int) {
+                    isVoiceListening = false
+                    liveMicLevel = 0f
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        val pending = liveVoiceTranscript.trim()
+                        if (pending.isNotEmpty()) {
+                            liveVoiceTranscript = ""
+                            inputText = ""
+                            onSendMessage(pending)
+                        }
+                    } else {
+                        onNotify("Voz cancelada o no disponible; puedes usar el teclado.")
+                    }
+                }
+                override fun onResults(results: Bundle?) {
+                    isVoiceListening = false
+                    liveMicLevel = 0f
+                    val text = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                        .ifBlank { liveVoiceTranscript.trim() }
+                    liveVoiceTranscript = ""
+                    if (text.isNotEmpty()) {
+                        inputText = ""
+                        onSendMessage(text)
+                    }
+                }
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (partial.isNotEmpty()) {
+                        liveVoiceTranscript = partial
+                        inputText = partial
+                        silenceMonitor.onSpeechTextReceived()
+                    }
+                }
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+        onDispose {
+            runCatching { speechRecognizer?.cancel() }
+            runCatching { speechRecognizer?.destroy() }
+        }
+    }
+
+    // Auto-submit timer when ~1.5s of silence passes after detected speech (VAD)
+    LaunchedEffect(isVoiceListening) {
+        while (isVoiceListening) {
+            kotlinx.coroutines.delay(180L)
+            if (silenceMonitor.shouldAutoSubmit()) {
+                runCatching { speechRecognizer?.stopListening() }
+                val pending = liveVoiceTranscript.trim()
+                isVoiceListening = false
+                liveMicLevel = 0f
+                if (pending.isNotEmpty()) {
+                    liveVoiceTranscript = ""
+                    inputText = ""
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSendMessage(pending)
+                }
+            }
+        }
+    }
+
+    val launchVoice = {
+        if (speechRecognizer != null) {
+            if (isVoiceListening) {
+                runCatching { speechRecognizer.stopListening() }
+                isVoiceListening = false
+                liveMicLevel = 0f
+            } else {
+                liveVoiceTranscript = ""
+                silenceMonitor.reset()
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale("es", "ES").toLanguageTag())
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                }
+                val started = runCatching {
+                    speechRecognizer.startListening(intent)
+                    isVoiceListening = true
+                    true
+                }.getOrDefault(false)
+                if (!started) launchLegacyVoice()
+            }
+        } else {
+            launchLegacyVoice()
+        }
+    }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) launchVoice()
         else onNotify("Permiso de micrófono denegado. Puedes escribir tu orden directamente.")
     }
+
+    val reactiveAgentState = when {
+        isVoiceListening || orbState == OrbState.LISTENING -> AgentState.LISTENING
+        isTtsSpeaking -> AgentState.SPEAKING
+        isBusy && executionMode == ExecutionMode.ONLINE_GEMINI && telemetry.circuitState != CircuitState.OPEN -> AgentState.THINKING_CLOUD
+        isBusy -> AgentState.THINKING_LOCAL
+        telemetry.circuitState == CircuitState.OPEN -> AgentState.ERROR_DEGRADED
+        else -> AgentState.IDLE
+    }
+    val orbLevel = if (isTtsSpeaking) ttsAmplitude else liveMicLevel
 
     LaunchedEffect(displayedMessages.size, hiddenHistoryCount, imeBottomPx) {
         if (displayedMessages.isNotEmpty()) {
@@ -330,14 +595,23 @@ fun AgentScreen(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .clip(CircleShape)
-                                    .clickable { showOrbMenu = true }
+                                    .clickable {
+                                        if (isTtsSpeaking) {
+                                            voiceSynth.bargeInStop()
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        showOrbMenu = true
+                                    }
                                     .testTag("orb_quick_menu_trigger"),
                                 contentAlignment = Alignment.Center
                             ) {
-                                JarvisCoreOrb(
-                                    size = 40.dp,
-                                    state = if (isBusy) OrbState.THINKING else orbState,
-                                    evolutionLevel = evolutionLevel
+                                AegisOrbView(
+                                    state = reactiveAgentState,
+                                    micLevel = orbLevel,
+                                    size = 42.dp,
+                                    animationsEnabled = activeProfile != ResourceProfile.ECO && !thermalStatus.shouldReduceAnimations,
+                                    evolutionLevel = evolutionLevel,
+                                    modifier = Modifier.testTag("aegis_reactive_orb")
                                 )
                             }
                             DropdownMenu(
@@ -384,6 +658,22 @@ fun AgentScreen(
                                     }
                                 )
                                 DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (isBubbleActive) "Cerrar Burbuja" else "Modo Burbuja",
+                                            color = TextPrimary
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.BubbleChart, contentDescription = null, tint = AegisCyan)
+                                    },
+                                    onClick = {
+                                        showOrbMenu = false
+                                        toggleBubbleMode()
+                                    },
+                                    modifier = Modifier.testTag("orb_menu_bubble_mode")
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Ver Seguridad", color = TextPrimary) },
                                     leadingIcon = {
                                         Icon(Icons.Rounded.Security, contentDescription = null, tint = TextSecondary)
@@ -420,6 +710,25 @@ fun AgentScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        // Floating Bubble Overlay Trigger (Modo Burbuja)
+                        IconButton(
+                            onClick = toggleBubbleMode,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (isBubbleActive) AegisCyan.copy(alpha = 0.28f)
+                                    else AegisCyan.copy(alpha = 0.12f)
+                                )
+                                .testTag("toggle_bubble_mode_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BubbleChart,
+                                contentDescription = if (isBubbleActive) "Cerrar Modo Burbuja" else "Activar Modo Burbuja",
+                                tint = if (isBubbleActive) NeuralEmerald else AegisCyan,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
                         // Dedicated Live Mode HUD Trigger
                         IconButton(
                             onClick = onOpenLiveMode,
@@ -558,6 +867,13 @@ fun AgentScreen(
                 }
             }
 
+            // Optional compact HUD Telemetry strip (toggleable from Seguridad)
+            HudTelemetryBar(
+                telemetry = telemetry,
+                visible = showTelemetryBar,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+
             // Delta Sync Queue Banner (visible when Online + queued tasks pending or syncing)
             if ((executionMode == ExecutionMode.ONLINE_GEMINI && pendingSyncCount > 0 && !deltaBannerDismissed) || isDeltaSyncing) {
                 DeltaSyncBanner(
@@ -633,12 +949,15 @@ fun AgentScreen(
                         }
                     }
                 }
+                val latestAgentMsgId = displayedMessages.lastOrNull { it.sender == MessageSender.AGENT }?.id
                 items(displayedMessages, key = { it.id }) { msg ->
+                    val canSpeakThis = ttsEnabled && msg.sender == MessageSender.AGENT && msg.id == latestAgentMsgId
                     ChatMessageBubble(
                         message = msg,
                         onResolveHitl = onResolveHitl,
                         onResolvePermissionChange = onResolvePermissionChange,
                         onResolveToolProposal = onResolveToolProposal,
+                        onResolvePhoneAction = onResolvePhoneAction,
                         onInlineAction = { action ->
                             if (action.type == InlineActionType.OPEN_MACROS) {
                                 showMacrosSheet = true
@@ -646,7 +965,13 @@ fun AgentScreen(
                                 onInlineAction(action, msg.attachedFile)
                             }
                         },
-                        onFeedback = { fb -> onMessageFeedback(msg, fb) }
+                        onFeedback = { fb -> onMessageFeedback(msg, fb) },
+                        showSpeakButton = canSpeakThis,
+                        isSpeaking = isTtsSpeaking && canSpeakThis,
+                        onToggleSpeak = {
+                            if (isTtsSpeaking) voiceSynth.bargeInStop()
+                            else voiceSynth.speak(msg.content)
+                        }
                     )
                 }
                 if (isBusy) {
@@ -780,6 +1105,11 @@ fun AgentScreen(
 
                     IconButton(
                         onClick = {
+                            // Barge-in inmediato: detiene TTS al instante si el usuario activa el micrófono
+                            if (isTtsSpeaking) {
+                                voiceSynth.bargeInStop()
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
                             val granted = ContextCompat.checkSelfPermission(
                                 context,
                                 Manifest.permission.RECORD_AUDIO
@@ -789,13 +1119,13 @@ fun AgentScreen(
                         },
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(GraphiteElevated)
+                            .background(if (isVoiceListening) NeuralEmerald.copy(alpha = 0.28f) else GraphiteElevated)
                             .testTag("voice_input_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Mic,
-                            contentDescription = "Dictado por voz",
-                            tint = modeColor,
+                            contentDescription = if (isVoiceListening) "Detener escucha" else "Dictado por voz",
+                            tint = if (isVoiceListening) NeuralEmerald else modeColor,
                             modifier = Modifier.size(19.dp)
                         )
                     }
@@ -869,6 +1199,156 @@ fun AgentScreen(
             onDismiss = { showMacrosSheet = false }
         )
     }
+
+    if (showOverlayPermDialog) {
+        AlertDialog(
+            onDismissRequest = { showOverlayPermDialog = false },
+            containerColor = ObsidianSurface,
+            title = { Text("Permiso de Burbuja Flotante", color = TextPrimary) },
+            text = {
+                Text(
+                    "Para mostrar la burbuja interactiva de Aegis Core sobre otras apps (como WhatsApp o el navegador), habilita «Mostrar sobre otras aplicaciones» en los ajustes del sistema.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showOverlayPermDialog = false
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        runCatching { context.startActivity(intent) }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AegisCyan, contentColor = VoidBlack)
+                ) {
+                    Text("Abrir Ajustes")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOverlayPermDialog = false }) {
+                    Text("Cancelar", color = TextSecondary)
+                }
+            }
+        )
+    }
+
+    if (isOcrProcessing) {
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = ObsidianSurface,
+            title = { Text("Procesando imagen OCR…", color = TextPrimary) },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), color = AegisCyan, strokeWidth = 2.dp)
+                    Text("Analizando texto localmente con ML Kit (100% offline).", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    pendingOcrResult?.let { ocr ->
+        AlertDialog(
+            onDismissRequest = { pendingOcrResult = null },
+            containerColor = ObsidianSurface,
+            title = { Text("OCR Offline · ${ocr.fileName}", color = AegisCyan) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "${ocr.blockCount} bloque(s) detectado(s)${if (ocr.piiRedactedCount > 0) " · ${ocr.piiRedactedCount} dato(s) PII redactado(s)" else ""}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NeuralEmerald
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = GraphiteElevated,
+                        border = BorderStroke(0.6.dp, StructuralBorder)
+                    ) {
+                        Text(
+                            text = ocr.extractedText.take(600),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                            maxLines = 9,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val prompt = "Resume y analiza el siguiente texto extraído por OCR offline de «${ocr.fileName}»:\n\n${ocr.extractedText.take(2_500)}"
+                        pendingOcrResult = null
+                        onSendMessage(prompt)
+                    },
+                    modifier = Modifier.testTag("ocr_summarize_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = AegisCyan, contentColor = VoidBlack)
+                ) {
+                    Text("Resumir / preguntar")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            val title = "OCR: ${ocr.fileName.substringBeforeLast('.').ifBlank { "Captura" }.take(60)}"
+                            val body = ocr.extractedText
+                            val summary = body.replace(Regex("\\s+"), " ").take(220)
+                            pendingOcrResult = null
+                            scope.launch {
+                                val ok = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        val bundle = CompressionUtil.compress(body)
+                                        val tokens = CompressionUtil.buildIndexString(
+                                            title = title,
+                                            summary = summary,
+                                            body = body,
+                                            tags = listOf("ocr", "captura", "mlkit")
+                                        )
+                                        val db = AegisDatabase.getInstance(context)
+                                        db.knowledgeDao().insert(
+                                            KnowledgeArticleEntity(
+                                                title = title,
+                                                category = "TECNOLOGIA",
+                                                summary = summary,
+                                                compressedPayloadBase64 = bundle.base64Data,
+                                                searchTokens = tokens,
+                                                tagsCsv = "ocr,captura,mlkit",
+                                                sourceLabel = "ML Kit OCR Offline",
+                                                sourceUrl = "local://ocr/${System.currentTimeMillis()}",
+                                                originalBytes = bundle.originalBytes,
+                                                compressedBytes = bundle.compressedBytes,
+                                                compressionRatioPercent = bundle.ratioPercent,
+                                                createdAtMs = System.currentTimeMillis(),
+                                                isSeed = false,
+                                                sourceType = "OCR_LOCAL",
+                                                confidenceScore = 0.88f
+                                            )
+                                        )
+                                    }
+                                }.isSuccess
+                                onNotify(
+                                    if (ok) "Ficha OCR guardada en Cerebro FTS5."
+                                    else "No se pudo guardar la ficha OCR."
+                                )
+                            }
+                        },
+                        modifier = Modifier.testTag("ocr_save_fts5_button")
+                    ) {
+                        Text("Guardar en Cerebro", color = NeuralEmerald)
+                    }
+                    TextButton(onClick = { pendingOcrResult = null }) {
+                        Text("Cerrar", color = TextSecondary)
+                    }
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -877,8 +1357,12 @@ private fun ChatMessageBubble(
     onResolveHitl: (ChatMessageUi, Boolean) -> Unit,
     onResolvePermissionChange: (ChatMessageUi, Boolean) -> Unit,
     onResolveToolProposal: (ChatMessageUi, Boolean) -> Unit,
+    onResolvePhoneAction: (ChatMessageUi, Boolean) -> Unit = { _, _ -> },
     onInlineAction: (ChatInlineAction) -> Unit,
-    onFeedback: (Int) -> Unit = {}
+    onFeedback: (Int) -> Unit = {},
+    showSpeakButton: Boolean = false,
+    isSpeaking: Boolean = false,
+    onToggleSpeak: () -> Unit = {}
 ) {
     val isUser = message.sender == MessageSender.USER
     val isSecurity = message.sender == MessageSender.SYSTEM_SECURITY
@@ -907,6 +1391,7 @@ private fun ChatMessageBubble(
             message.utilityCard != null ||
             message.harvestProgress != null ||
             message.pendingToolProposal != null ||
+            message.pendingPhoneAction != null ||
             message.pendingAction != null ||
             message.pendingPermissionChange != null ||
             message.inlineAction != null ||
@@ -948,20 +1433,39 @@ private fun ChatMessageBubble(
                         else -> NeuralEmerald
                     }
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(
-                            imageVector = if (isSecurity) Icons.Rounded.Shield else Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = badgeAccent,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        StatusPill(
-                            label = message.engineBadge,
-                            accent = badgeAccent,
-                            showDot = false
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isSecurity) Icons.Rounded.Shield else Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = badgeAccent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            StatusPill(
+                                label = message.engineBadge,
+                                accent = badgeAccent,
+                                showDot = false
+                            )
+                        }
+                        if (showSpeakButton) {
+                            IconButton(
+                                onClick = onToggleSpeak,
+                                modifier = Modifier.testTag("tts_speak_latest_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isSpeaking) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
+                                    contentDescription = if (isSpeaking) "Detener voz" else "Leer respuesta",
+                                    tint = if (isSpeaking) GuardAmber else AegisCyan,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1048,6 +1552,18 @@ private fun ChatMessageBubble(
                         proposal = proposal,
                         onApprove = { onResolveToolProposal(message, true) },
                         onReject = { onResolveToolProposal(message, false) }
+                    )
+                }
+
+                message.pendingPhoneAction?.let { phonePending ->
+                    val cardHaptic = LocalHapticFeedback.current
+                    PhoneActionConfirmationCard(
+                        action = phonePending,
+                        onConfirm = {
+                            cardHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onResolvePhoneAction(message, true)
+                        },
+                        onCancel = { onResolvePhoneAction(message, false) }
                     )
                 }
 

@@ -22,9 +22,13 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         UserTwinProfileEntity::class,
         AegisConstitutionRuleEntity::class,
         KnowledgeSynapseEntity::class,
-        EvolutionProposalEntity::class
+        EvolutionProposalEntity::class,
+        WhatsAppMessageEntity::class,
+        CryptoAuditEntryEntity::class,
+        KnowledgeVectorEntity::class,
+        SemanticCacheEntryEntity::class
     ],
-    version = 7,
+    version = 10,
     exportSchema = false
 )
 abstract class AegisDatabase : RoomDatabase() {
@@ -42,6 +46,10 @@ abstract class AegisDatabase : RoomDatabase() {
     abstract fun constitutionDao(): ConstitutionDao
     abstract fun synapseDao(): SynapseDao
     abstract fun evolutionProposalDao(): EvolutionProposalDao
+    abstract fun whatsAppMessageDao(): WhatsAppMessageDao
+    abstract fun cryptoAuditDao(): CryptoAuditDao
+    abstract fun knowledgeVectorDao(): KnowledgeVectorDao
+    abstract fun semanticCacheDao(): SemanticCacheDao
 
     companion object {
         @Volatile
@@ -211,13 +219,101 @@ abstract class AegisDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN mergedIntoId INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE knowledge_articles ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS whatsapp_messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        sender TEXT NOT NULL,
+                        chatTitle TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        packageName TEXT NOT NULL,
+                        timestampMs INTEGER NOT NULL,
+                        dedupKey TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_whatsapp_messages_dedupKey ON whatsapp_messages(dedupKey)")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS crypto_audit_chain (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        sequenceIndex INTEGER NOT NULL,
+                        timestampMs INTEGER NOT NULL,
+                        service TEXT NOT NULL,
+                        operation TEXT NOT NULL,
+                        decision TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        detail TEXT NOT NULL,
+                        ruleDigest TEXT NOT NULL,
+                        prevHash TEXT NOT NULL,
+                        entryHash TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_crypto_audit_chain_sequenceIndex ON crypto_audit_chain(sequenceIndex)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS knowledge_vectors (
+                        articleId INTEGER PRIMARY KEY NOT NULL,
+                        modelId TEXT NOT NULL,
+                        vectorBase64 TEXT NOT NULL,
+                        dimension INTEGER NOT NULL,
+                        updatedAtMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS semantic_response_cache (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        queryHash TEXT NOT NULL,
+                        normalizedQuery TEXT NOT NULL,
+                        responseText TEXT NOT NULL,
+                        engineBadge TEXT NOT NULL,
+                        modelId TEXT NOT NULL,
+                        vectorBase64 TEXT NOT NULL,
+                        dimension INTEGER NOT NULL,
+                        hitCount INTEGER NOT NULL DEFAULT 0,
+                        createdAtMs INTEGER NOT NULL,
+                        lastHitAtMs INTEGER NOT NULL,
+                        expiresAtMs INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_semantic_response_cache_queryHash ON semantic_response_cache(queryHash)")
+            }
+        }
+
         fun getInstance(context: Context): AegisDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AegisDatabase::class.java,
                     "aegis_core_offline.db"
-                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                ).addMigrations(
+                    MIGRATION_2_3,
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6,
+                    MIGRATION_6_7,
+                    MIGRATION_7_8,
+                    MIGRATION_8_9,
+                    MIGRATION_9_10
+                )
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }

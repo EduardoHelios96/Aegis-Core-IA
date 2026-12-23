@@ -111,6 +111,30 @@ data class PendingWriteAction(
     val approved: Boolean = false
 )
 
+enum class PhoneActionKind(val displayName: String) {
+    OPEN_APP("Abrir app"),
+    TOGGLE_TORCH("Linterna"),
+    SET_ALARM("Alarma"),
+    SET_TIMER("Temporizador"),
+    OPEN_SETTINGS("Ajustes"),
+    ADJUST_VOLUME("Volumen"),
+    PREPARE_DIAL("Preparar llamada"),
+    PREPARE_SMS("Preparar SMS"),
+    PREPARE_EMAIL("Preparar correo")
+}
+
+data class PendingPhoneAction(
+    val actionId: String,
+    val kind: PhoneActionKind,
+    val recipient: String,
+    val subject: String = "",
+    val body: String = "",
+    val summary: String,
+    val warning: String,
+    val resolved: Boolean = false,
+    val approved: Boolean = false
+)
+
 enum class MessageSender {
     USER,
     AGENT,
@@ -253,6 +277,7 @@ data class DevicePermissionsState(
     val accessibilityControl: Boolean = false,
     val backgroundWakeWord: Boolean = false,
     val toolForgeEnabled: Boolean = false,
+    val phoneActionsEnabled: Boolean = false,
     val wakeWord: String = "Oye Aegis"
 )
 
@@ -325,6 +350,7 @@ data class ChatMessageUi(
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
     val pendingToolProposal: PendingCustomToolProposal? = null,
+    val pendingPhoneAction: PendingPhoneAction? = null,
     val ragTelemetry: RagTelemetry? = null,
     val userFeedback: Int = 0, // 0 = none, 1 = thumbs up, -1 = thumbs down
     val citedArticleIds: List<Long> = emptyList()
@@ -334,7 +360,8 @@ enum class KnowledgeSourceType(val displayName: String) {
     SEED("Base"),
     GEMINI_ONLINE("Online"),
     URL("URL"),
-    USER_NOTE("Nota");
+    USER_NOTE("Nota"),
+    CONVERSATION("Chip Chat");
 
     companion object {
         fun fromString(raw: String): KnowledgeSourceType {
@@ -504,6 +531,8 @@ enum class MacroActionType(val displayName: String) {
     SHOW_NOTES_GLOSSARY("Notas y Glosario"),
     SHOW_STATUS_SUMMARY("Resumen de Estado"),
     RUN_SECURITY_AUDIT("Auditoría de Seguridad"),
+    MORNING_BRIEFING("Briefing Matutino"),
+    FOCUS_MODE_OFFLINE("Modo Enfoque Offline"),
     SEND_PROMPT("Enviar orden al chat");
 
     companion object {

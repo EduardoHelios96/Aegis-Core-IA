@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -56,6 +57,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -123,10 +126,13 @@ fun EvolutionStatusCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = evolutionState.stageName,
+                            text = evolutionState.displayRankLabel,
                             style = MaterialTheme.typography.titleMedium,
                             color = AegisCyan,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         StatusPill(
                             label = "${evolutionState.xpTotal} XP",
@@ -134,10 +140,14 @@ fun EvolutionStatusCard(
                             showDot = false
                         )
                     }
+                    val nextInfo = buildString {
+                        append("Nv. ${evolutionState.level + 1}: faltan ${evolutionState.xpRemainingForNextLevel} XP")
+                        evolutionState.nextStage?.let {
+                            append(" · Rango ${it.title} (Nv. ${it.minLevel})")
+                        } ?: append(" · Prestigio continuo")
+                    }
                     Text(
-                        text = evolutionState.nextStage?.let {
-                            "Próxima: ${it.stageName} (faltan ${evolutionState.xpRemainingForNext} XP)"
-                        } ?: "Etapa máxima alcanzada · ${evolutionState.stage.geometryHint}",
+                        text = nextInfo,
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary,
                         maxLines = 1,
@@ -253,13 +263,17 @@ fun EvolutionStatusCard(
                     fontWeight = FontWeight.Bold
                 )
                 pendingProposals.forEach { prop ->
+                    val haptic = LocalHapticFeedback.current
                     Surface(
+                        modifier = Modifier.animateContentSize(),
                         shape = RoundedCornerShape(12.dp),
                         color = GuardAmber.copy(alpha = 0.08f),
                         border = BorderStroke(1.dp, GuardAmber.copy(alpha = 0.45f))
                     ) {
                         Column(
-                            modifier = Modifier.padding(11.dp),
+                            modifier = Modifier
+                                .animateContentSize()
+                                .padding(11.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Row(
@@ -285,7 +299,10 @@ fun EvolutionStatusCard(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Button(
-                                    onClick = { onApproveProposal(prop.id) },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onApproveProposal(prop.id)
+                                    },
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)

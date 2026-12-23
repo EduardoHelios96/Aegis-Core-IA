@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "knowledge_articles")
@@ -23,7 +24,9 @@ data class KnowledgeArticleEntity(
     val confidenceScore: Float = if (isSeed) 0.92f else 0.85f,
     val accessCount: Int = 0,
     val version: Int = 1,
-    val updatedAtMs: Long = createdAtMs
+    val updatedAtMs: Long = createdAtMs,
+    val mergedIntoId: Long = 0L,
+    val reviewed: Boolean = false
 )
 
 @Entity(tableName = "connector_configs")
@@ -175,4 +178,63 @@ data class EvolutionProposalEntity(
     val resolvedAtMs: Long = 0L
 )
 
+@Entity(
+    tableName = "whatsapp_messages",
+    indices = [Index(value = ["dedupKey"], unique = true)]
+)
+data class WhatsAppMessageEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sender: String,
+    val chatTitle: String,
+    val body: String,
+    val packageName: String,
+    val timestampMs: Long,
+    val dedupKey: String
+)
+
+@Entity(
+    tableName = "crypto_audit_chain",
+    indices = [Index(value = ["sequenceIndex"], unique = true)]
+)
+data class CryptoAuditEntryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sequenceIndex: Long,
+    val timestampMs: Long,
+    val service: String,
+    val operation: String,
+    val decision: String,
+    val reason: String,
+    val detail: String,
+    val ruleDigest: String,
+    val prevHash: String,
+    val entryHash: String
+)
+
+@Entity(tableName = "knowledge_vectors")
+data class KnowledgeVectorEntity(
+    @PrimaryKey val articleId: Long,
+    val modelId: String,
+    val vectorBase64: String,
+    val dimension: Int,
+    val updatedAtMs: Long
+)
+
+@Entity(
+    tableName = "semantic_response_cache",
+    indices = [Index(value = ["queryHash"], unique = true)]
+)
+data class SemanticCacheEntryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val queryHash: String,
+    val normalizedQuery: String,
+    val responseText: String,
+    val engineBadge: String,
+    val modelId: String,
+    val vectorBase64: String,
+    val dimension: Int,
+    val hitCount: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val lastHitAtMs: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = 0L
+)
 

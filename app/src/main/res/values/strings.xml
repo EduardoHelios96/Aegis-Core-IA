@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">Aegis Core</string>
+    <string name="widget_label">Aegis Core HUD</string>
+    <string name="widget_description">Acceso rápido a Escribir, Modo Live y Evolucionar con nivel y motor activo.</string>
+    <string name="bubble_notif_channel_name">Burbuja Aegis Core</string>
+    <string name="bubble_notif_title">Aegis Core · Burbuja activa</string>
+    <string name="bubble_notif_text">Toca el orbe flotante para consultar sobre cualquier app.</string>
+    <string name="bubble_notif_close">Cerrar burbuja</string>
 </resources>

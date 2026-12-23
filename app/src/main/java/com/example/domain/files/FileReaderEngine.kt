@@ -8,6 +8,7 @@ import android.provider.OpenableColumns
 import com.example.data.model.AttachedFileSummary
 import com.example.domain.security.SafetyEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,6 +16,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
@@ -57,35 +60,71 @@ class FileReaderEngine(
                     .header("Accept", "text/html,text/plain,application/json;q=0.9,*/*;q=0.5")
                     .build()
 
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("HTTP ${response.code} (${response.message}) al descargar la URL.")
+                val extracted = executeWithExponentialBackoff(maxRetries = 2) {
+                    httpClient.newCall(request).execute().use { response ->
+                        if (response.code in TRANSIENT_HTTP_CODES) {
+                            throw IOException("HTTP ${response.code} transitorio al consultar la URL.")
+                        }
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("HTTP ${response.code} (${response.message}) al descargar la URL.")
+                        }
+                        val body = response.body ?: throw IllegalStateException("La URL devolvió un cuerpo vacío.")
+                        val contentType = body.contentType()?.toString().orEmpty().lowercase()
+                        val bytes = body.byteStream().use { stream ->
+                            readBytesCapped(stream, maxBytes = 1024 * 1024)
+                        }
+                        val raw = String(bytes, StandardCharsets.UTF_8)
+                        val text = when {
+                            contentType.contains("html") || raw.contains("<html", ignoreCase = true) -> stripHtml(raw)
+                            else -> raw.replace(Regex("\\s+"), " ").trim()
+                        }
+                        if (text.isBlank()) {
+                            throw IllegalStateException("No se encontró texto legible en la URL.")
+                        }
+                        text
                     }
-                    val body = response.body ?: throw IllegalStateException("La URL devolvió un cuerpo vacío.")
-                    val contentType = body.contentType()?.toString().orEmpty().lowercase()
-                    val bytes = body.byteStream().use { stream ->
-                        readBytesCapped(stream, maxBytes = 1024 * 1024)
-                    }
-                    val raw = String(bytes, StandardCharsets.UTF_8)
-                    val extracted = when {
-                        contentType.contains("html") || raw.contains("<html", ignoreCase = true) -> stripHtml(raw)
-                        else -> raw.replace(Regex("\\s+"), " ").trim()
-                    }
-                    if (extracted.isBlank()) {
-                        throw IllegalStateException("No se encontró texto legible en la URL.")
-                    }
-                    val safety = safetyEngine.evaluateInput(
-                        rawText = extracted.take(6500),
-                        strictShield = strictShield,
-                        redactPii = true
-                    )
-                    if (!safety.isAllowed) {
-                        throw IllegalStateException("Contenido externo bloqueado por SafetyEngine: ${safety.reason}")
-                    }
-                    safety.sanitizedText.ifBlank { extracted.take(6000) }
                 }
+                val safety = safetyEngine.evaluateInput(
+                    rawText = extracted.take(6500),
+                    strictShield = strictShield,
+                    redactPii = true
+                )
+                if (!safety.isAllowed) {
+                    throw IllegalStateException("Contenido externo bloqueado por SafetyEngine: ${safety.reason}")
+                }
+                safety.sanitizedText.ifBlank { extracted.take(6000) }
             }
         }
+
+    private suspend fun <T> executeWithExponentialBackoff(
+        maxRetries: Int = 2,
+        initialDelayMs: Long = 1000L,
+        maxDelayMs: Long = 4000L,
+        block: () -> T
+    ): T {
+        var lastError: Throwable? = null
+        var backoffMs = initialDelayMs
+        for (attempt in 0..maxRetries) {
+            try {
+                return block()
+            } catch (e: Throwable) {
+                lastError = e
+                val isTransient = e is SocketTimeoutException ||
+                    (e is IOException && (e.message.orEmpty().contains("transitorio", true) ||
+                        e.message.orEmpty().contains("timeout", true) ||
+                        e.message.orEmpty().contains("reset", true) ||
+                        e.message.orEmpty().contains("eof", true)))
+                if (!isTransient || attempt >= maxRetries) throw e
+                delay(backoffMs.coerceAtMost(maxDelayMs))
+                backoffMs = (backoffMs * 2L).coerceAtMost(maxDelayMs)
+            }
+        }
+        throw lastError ?: IOException("Error de red tras reintentos.")
+    }
+
+    private companion object {
+        val TRANSIENT_HTTP_CODES = setOf(429, 502, 503, 504)
+    }
 
     suspend fun readUriOffline(uri: Uri, strictShield: Boolean = true): Result<AttachedFileSummary> =
         withContext(Dispatchers.IO) {

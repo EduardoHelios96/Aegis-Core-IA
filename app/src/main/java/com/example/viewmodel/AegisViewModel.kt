@@ -43,7 +43,9 @@ import com.example.data.repository.AegisRepository
 import com.example.domain.evolution.BackgroundEvolutionScheduler
 import com.example.domain.knowledge.CompressionUtil
 import com.example.domain.knowledge.KnowledgeEvolutionEngine
+import com.example.service.FloatingBubbleService
 import com.example.ui.components.OrbState
+import com.example.widget.AegisWidgetProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -123,16 +125,20 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         combine(
             repo.prefs.backgroundWakeWordEnabled,
             repo.prefs.toolForgeEnabled,
+            repo.prefs.phoneActionsEnabled,
             repo.prefs.wakeWord
-        ) { bgVoice, toolForge, wake -> Triple(bgVoice, toolForge, wake) }
-    ) { (cam, screen, acc), (bgVoice, toolForge, wake) ->
+        ) { bgVoice, toolForge, phoneActions, wake ->
+            listOf<Any>(bgVoice, toolForge, phoneActions, wake)
+        }
+    ) { (cam, screen, acc), extras ->
         DevicePermissionsState(
             cameraAccess = cam,
             screenRead = screen,
             accessibilityControl = acc,
-            backgroundWakeWord = bgVoice,
-            toolForgeEnabled = toolForge,
-            wakeWord = wake
+            backgroundWakeWord = extras[0] as Boolean,
+            toolForgeEnabled = extras[1] as Boolean,
+            phoneActionsEnabled = extras[2] as Boolean,
+            wakeWord = extras[3] as String
         )
     }.stateIn(
         scope = viewModelScope,
@@ -618,6 +624,30 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setPhoneActionsPermission(enabled: Boolean) {
+        if (enabled && airGappedMode.value) {
+            _statusToast.value = "Desactiva primero el modo Air-Gapped en Seguridad."
+            return
+        }
+        repo.prefs.setPhoneActionsEnabled(enabled)
+        _statusToast.value = if (enabled) {
+            "Acciones del teléfono activadas (llamadas/SMS/correo piden confirmación)."
+        } else {
+            "Acciones del teléfono desactivadas."
+        }
+    }
+
+    fun resolvePhoneAction(message: ChatMessageUi, approve: Boolean) {
+        viewModelScope.launch {
+            val res = repo.resolvePhoneAction(message, approve)
+            res.onSuccess { msg ->
+                _statusToast.value = msg
+            }.onFailure { err ->
+                _statusToast.value = err.localizedMessage ?: "No se pudo ejecutar la acción."
+            }
+        }
+    }
+
     fun resolveToolProposal(message: ChatMessageUi, approve: Boolean) {
         viewModelScope.launch {
             val res = repo.resolveToolProposal(message, approve)
@@ -742,11 +772,17 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         repo.prefs.setAirGappedMode(enabled)
         if (enabled) {
             repo.backgroundLearningPrefs.forceDisableForAirGap()
+            FloatingBubbleService.stop(getApplication())
         }
         repo.syncBackgroundEvolutionSchedule()
+        AegisWidgetProvider.syncModeAndRefresh(
+            context = getApplication(),
+            engineLabel = if (enabled) "AIR-GAP" else repo.prefs.queryEngineMode.value.label,
+            isAirGap = enabled
+        )
         _isNetworkConnected.value = repo.isNetworkAvailable()
         _statusToast.value = if (enabled) {
-            "Modo Air-Gapped activado: red y auto-evolución bloqueadas."
+            "Modo Air-Gapped activado: red, burbuja y acciones bloqueadas."
         } else {
             "Modo Air-Gapped desactivado: modo Online disponible."
         }
@@ -759,6 +795,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         repo.prefs.setQueryEngineMode(mode)
+        AegisWidgetProvider.syncModeAndRefresh(
+            context = getApplication(),
+            engineLabel = mode.label,
+            isAirGap = airGappedMode.value
+        )
         if (mode == QueryEngineMode.AUTO || mode == QueryEngineMode.GEMINI) {
             _deltaBannerDismissed.value = false
         }
@@ -787,6 +828,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             repo.prefs.setQueryEngineMode(QueryEngineMode.OFFLINE)
         }
+        AegisWidgetProvider.syncModeAndRefresh(
+            context = getApplication(),
+            engineLabel = repo.prefs.queryEngineMode.value.label,
+            isAirGap = airGappedMode.value
+        )
         _statusToast.value = when {
             enabled && _isNetworkConnected.value -> "Modo ONLINE · ${repo.prefs.queryEngineMode.value.label} activo."
             enabled && !_isNetworkConnected.value -> "Online activado (sin red detectada ahora)."

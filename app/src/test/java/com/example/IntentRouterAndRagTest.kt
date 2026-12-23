@@ -553,8 +553,8 @@ class IntentRouterAndRagTest {
         val defaults = com.example.domain.macros.MacrosEngine.defaultMacros()
         assertEquals(3, defaults.size)
         val names = defaults.map { it.name }
-        assertTrue("Expected Modo Estudio in $names", names.any { it.contains("Modo Estudio", ignoreCase = true) })
-        assertTrue("Expected Resumen de Estado in $names", names.any { it.contains("Resumen de Estado", ignoreCase = true) })
+        assertTrue("Expected Briefing Matutino in $names", names.any { it.contains("Briefing Matutino", ignoreCase = true) })
+        assertTrue("Expected Modo Enfoque Offline in $names", names.any { it.contains("Modo Enfoque Offline", ignoreCase = true) })
         assertTrue("Expected Auditoría Rápida in $names", names.any { it.contains("Auditoría Rápida", ignoreCase = true) })
         assertTrue("All default macros must have at least one step", defaults.all { it.steps.isNotEmpty() })
     }
@@ -694,12 +694,20 @@ class IntentRouterAndRagTest {
 
     @Test
     fun evolutionConstitutionAndSynapsesWorkCorrectly() {
-        // Evolution stages & XP progression
-        assertEquals(com.example.data.model.EvolutionStage.NUCLEO, com.example.data.model.EvolutionStage.forXp(0))
-        assertEquals(com.example.data.model.EvolutionStage.COGNITIVO, com.example.data.model.EvolutionStage.forXp(100))
-        assertEquals(com.example.data.model.EvolutionStage.ANALISTA, com.example.data.model.EvolutionStage.forXp(250))
-        assertEquals(com.example.data.model.EvolutionStage.TACTICO, com.example.data.model.EvolutionStage.forXp(500))
-        assertEquals(com.example.data.model.EvolutionStage.SOBERANO, com.example.data.model.EvolutionStage.forXp(950))
+        // Evolution 7 ranks & continuous exponential formula: 100 * level^2
+        assertEquals(1, com.example.data.model.EvolutionStage.levelForXp(0))
+        assertEquals(com.example.data.model.EvolutionStage.INICIADO, com.example.data.model.EvolutionStage.forXp(0))
+        assertEquals(com.example.data.model.EvolutionStage.ANALISTA, com.example.data.model.EvolutionStage.forLevel(3))
+        assertEquals(com.example.data.model.EvolutionStage.TACTICO, com.example.data.model.EvolutionStage.forLevel(5))
+        assertEquals(com.example.data.model.EvolutionStage.ESTRATEGA, com.example.data.model.EvolutionStage.forLevel(8))
+        assertEquals(com.example.data.model.EvolutionStage.ARQUITECTO, com.example.data.model.EvolutionStage.forLevel(13))
+        assertEquals(com.example.data.model.EvolutionStage.SOBERANO, com.example.data.model.EvolutionStage.forLevel(21))
+        assertEquals(com.example.data.model.EvolutionStage.SINGULARIDAD, com.example.data.model.EvolutionStage.forLevel(36))
+        assertEquals(100L, com.example.data.model.EvolutionStage.xpRequiredForNextLevel(1))
+        assertEquals(400L, com.example.data.model.EvolutionStage.xpRequiredForNextLevel(2))
+        assertEquals(2500L, com.example.data.model.EvolutionStage.xpRequiredForNextLevel(5))
+        assertEquals(1, com.example.data.model.EvolutionStage.prestigeForLevel(101))
+        assertEquals(1, com.example.data.model.EvolutionStage.sublevelInPrestige(101))
 
         // Immutable Constitution preamble starts at top with all 4 core rules
         val header = com.example.domain.evolution.AegisConstitution.DEFAULT_HEADER
@@ -831,6 +839,499 @@ class IntentRouterAndRagTest {
         assertEquals("Protocolo QUIC HTTP3", goals[1].topic)
         assertEquals("Compresión zlib en Kotlin", goals[2].topic)
     }
+
+    @Test
+    fun phoneActionsRouteAndRequireConfirmationForCommunication() {
+        // Torch on/off
+        val torchOn = IntentRouter.route("enciende la linterna")
+        assertEquals(IntentType.DEVICE_CONTROL, torchOn.type)
+        assertEquals(com.example.data.model.PhoneActionKind.TOGGLE_TORCH, torchOn.deviceAction?.phoneAction?.kind)
+        assertEquals(true, torchOn.deviceAction?.phoneAction?.enableFlag)
+
+        val torchOff = IntentRouter.route("apaga la linterna")
+        assertEquals(com.example.data.model.PhoneActionKind.TOGGLE_TORCH, torchOff.deviceAction?.phoneAction?.kind)
+        assertEquals(false, torchOff.deviceAction?.phoneAction?.enableFlag)
+
+        // Open installed app by name (Spotify)
+        val spotify = IntentRouter.route("abre Spotify")
+        assertEquals(IntentType.DEVICE_CONTROL, spotify.type)
+        assertEquals(com.example.data.model.PhoneActionKind.OPEN_APP, spotify.deviceAction?.phoneAction?.kind)
+        assertEquals("Spotify", spotify.deviceAction?.phoneAction?.target)
+
+        // Alarm & timer
+        val alarm = IntentRouter.route("pon una alarma a las 7:30")
+        assertEquals(com.example.data.model.PhoneActionKind.SET_ALARM, alarm.deviceAction?.phoneAction?.kind)
+        assertEquals(7, alarm.deviceAction?.phoneAction?.hour)
+        assertEquals(30, alarm.deviceAction?.phoneAction?.minute)
+
+        val timer = IntentRouter.route("pon un temporizador de 5 minutos")
+        assertEquals(com.example.data.model.PhoneActionKind.SET_TIMER, timer.deviceAction?.phoneAction?.kind)
+        assertEquals(300, timer.deviceAction?.phoneAction?.durationSeconds)
+
+        // Settings
+        val wifiSettings = IntentRouter.route("abre ajustes de wifi")
+        assertEquals(com.example.data.model.PhoneActionKind.OPEN_SETTINGS, wifiSettings.deviceAction?.phoneAction?.kind)
+        assertEquals("wifi", wifiSettings.deviceAction?.phoneAction?.target)
+
+        // Dial & SMS MUST prepare safe confirmation intents (ACTION_DIAL / ACTION_SENDTO)
+        val dial = IntentRouter.route("llama a mamá")
+        assertEquals(com.example.data.model.PhoneActionKind.PREPARE_DIAL, dial.deviceAction?.phoneAction?.kind)
+        assertEquals("mama", dial.deviceAction?.phoneAction?.target)
+
+        val sms = IntentRouter.route("envía un SMS a Juan diciendo ya voy")
+        assertEquals(com.example.data.model.PhoneActionKind.PREPARE_SMS, sms.deviceAction?.phoneAction?.kind)
+        assertEquals("Juan", sms.deviceAction?.phoneAction?.target)
+        assertEquals("ya voy", sms.deviceAction?.phoneAction?.body)
+
+        val email = IntentRouter.route("envía un correo a ana@mail.com asunto Saludo diciendo Hola Ana")
+        assertEquals(com.example.data.model.PhoneActionKind.PREPARE_EMAIL, email.deviceAction?.phoneAction?.kind)
+        assertEquals("ana@mail.com", email.deviceAction?.phoneAction?.target)
+        assertEquals("Saludo", email.deviceAction?.phoneAction?.subject)
+        assertEquals("Hola Ana", email.deviceAction?.phoneAction?.body)
+
+        // Ensure WhatsApp connector write is NOT hijacked
+        val wsp = IntentRouter.route("Envía un mensaje por WhatsApp diciendo hola")
+        assertEquals(IntentType.CONNECTOR_ACTION, wsp.type)
+        assertEquals(ConnectorType.WHATSAPP, wsp.connectorType)
+    }
+
+    @Test
+    fun jsonSanitizerAndMergeIdempotencyWorkCorrectly() {
+        val fenced = "Aquí tienes el JSON:\n```json\n{\"title\":\"Room FTS5\",\"summary\":\"Índice local\"}\n```\nFin."
+        val cleaned = com.example.domain.ai.GeminiJsonSanitizer.cleanJsonPayload(fenced)
+        assertTrue(cleaned.startsWith("{"))
+        assertTrue(cleaned.endsWith("}"))
+        assertTrue(cleaned.contains("\"Room FTS5\""))
+
+        val degraded = com.example.domain.ai.GeminiJsonSanitizer.buildDegradedKnowledge(
+            rawText = "```json\nResumen plano sobre RAG local en Android sin cierre",
+            sourceOrTopic = "RAG local",
+            preferredCategory = null,
+            engineLabel = "Gemini"
+        )
+        assertTrue(degraded.title.contains("RAG local"))
+        assertTrue(degraded.engineUsed.contains("Texto"))
+
+        val mergedBody = com.example.domain.evolution.SelfReflectionEngine.mergeUniqueParagraphs(
+            primaryBody = "Línea base.\nDetalle compartido.",
+            secondaryBody = "Detalle compartido.\nPárrafo único nuevo.",
+            secondaryTitle = "Nota Secundaria"
+        )
+        assertTrue(mergedBody.contains("Línea base."))
+        assertTrue(mergedBody.contains("Párrafo único nuevo."))
+        assertEquals(1, mergedBody.split("Detalle compartido.").size - 1)
+
+        val prop = com.example.data.local.EvolutionProposalEntity(
+            id = "p1",
+            title = "Fusionar",
+            rationale = "Test",
+            kind = com.example.data.model.ProposalKind.MERGE_KNOWLEDGE.name,
+            payloadJson = "{\"articleA\":1,\"articleB\":2}",
+            status = com.example.data.model.ProposalStatus.APPROVED.name
+        )
+        val syn = com.example.data.local.KnowledgeSynapseEntity(
+            id = "3_4",
+            sourceArticleId = 3L,
+            targetArticleId = 4L,
+            strength = 0.90f,
+            reasonLabel = "Relación fuerte"
+        )
+        val excluded = com.example.domain.evolution.SelfReflectionEngine.extractExcludedMergePairs(
+            proposals = listOf(prop),
+            synapses = listOf(syn)
+        )
+        assertTrue(excluded.contains("1_2"))
+        assertTrue(excluded.contains("3_4"))
+    }
+
+    @Test
+    fun identityFollowUpStopwordsAndWhatsAppHelpersWorkCorrectly() {
+        // Identity questions NEVER route to FTS5
+        val askName = IntentRouter.route("¿Cuál es tu nombre?")
+        assertEquals(IntentType.GREETING_SOCIAL, askName.type)
+        assertTrue(askName.socialReply.orEmpty().contains("Aegis Core"))
+
+        val askWho = IntentRouter.route("cómo te llamas")
+        assertEquals(IntentType.GREETING_SOCIAL, askWho.type)
+
+        // Short referential follow-ups set needsConversationMemory = true
+        val summary = IntentRouter.route("dame el resumen")
+        assertEquals(IntentType.ENCYCLOPEDIA_QUERY, summary.type)
+        assertTrue(summary.needsConversationMemory)
+
+        val explain = IntentRouter.route("explícalo mejor")
+        assertTrue(explain.needsConversationMemory)
+
+        // Expanded Spanish stopwords prevent noisy queries
+        val noisyTokens = CompressionUtil.tokenize("¿y cuál es tu nombre dame el resumen?")
+        assertTrue(noisyTokens.isEmpty())
+
+        // Minimum local match rejects weak 1-word body-only collisions on multi-token queries
+        assertFalse(
+            CompressionUtil.hasMinimumLocalMatch(
+                query = "arquitectura cuántica desconocida",
+                title = "Historia de Roma",
+                tagsCsv = "historia,roma",
+                indexTokens = "arquitectura imperio romano",
+                summary = "Resumen del imperio",
+                score = 3.0
+            )
+        )
+        assertTrue(
+            CompressionUtil.hasMinimumLocalMatch(
+                query = "Room FTS5 Android",
+                title = "Arquitectura Room FTS5",
+                tagsCsv = "room,fts5,android",
+                indexTokens = "room fts5 android rag",
+                summary = "Motor local",
+                score = 6.5
+            )
+        )
+
+        // WhatsApp notification listener filters summary headers and deduplicates reliably
+        assertFalse(com.example.service.WhatsAppNotificationListener.isUsefulBody("3 mensajes nuevos"))
+        assertFalse(com.example.service.WhatsAppNotificationListener.isUsefulBody("Buscando nuevos mensajes…"))
+        assertTrue(com.example.service.WhatsAppNotificationListener.isUsefulBody("Nos vemos a las 5pm"))
+        val k1 = com.example.service.WhatsAppNotificationListener.buildDedupKey("com.whatsapp", "Juan", "Juan", "Hola", 150_000L)
+        val k2 = com.example.service.WhatsAppNotificationListener.buildDedupKey("com.whatsapp", "Juan", "Juan", "Hola", 155_000L)
+        assertEquals(k1, k2)
+    }
+
+    @Test
+    fun hybridVectorEngineCosineAndRrfWorkCorrectly() {
+        val vA = com.example.domain.vector.HybridVectorEngine.computeHashedEmbedding("Arquitectura RAG local con Room FTS5")
+        val vB = com.example.domain.vector.HybridVectorEngine.computeHashedEmbedding("Búsqueda RAG en Room con índice FTS5")
+        val vC = com.example.domain.vector.HybridVectorEngine.computeHashedEmbedding("Receta tradicional de paella valenciana")
+
+        val simRelated = com.example.domain.vector.HybridVectorEngine.cosineSimilarity(vA, vB)
+        val simUnrelated = com.example.domain.vector.HybridVectorEngine.cosineSimilarity(vA, vC)
+        assertTrue(simRelated > simUnrelated)
+        assertTrue(simRelated > 0.35f)
+
+        val fused = com.example.domain.vector.HybridVectorEngine.fuseReciprocalRank(
+            bm25Scores = mapOf(1L to 7.2, 2L to 2.0, 3L to 0.0),
+            cosineSimilarities = mapOf(1L to 0.65f, 2L to 0.30f, 3L to 0.02f)
+        )
+        assertEquals(1L, fused.first().articleId)
+        assertTrue(fused.first().rrfScore > fused.last().rrfScore)
+    }
+
+    @Test
+    fun cryptoAuditChainVerifiesIntegrityAndDetectsTampering() {
+        val hash1 = com.example.domain.security.CryptoAuditChain.computeEntryHash(
+            sequenceIndex = 1L,
+            timestampMs = 1_000L,
+            service = "SafetyEngine",
+            operation = "SECURITY",
+            decision = "ALLOWED",
+            reason = "Init",
+            detail = "Genesis check",
+            ruleDigest = com.example.domain.security.CryptoAuditChain.DEFAULT_GOVERNANCE_DIGEST,
+            prevHash = com.example.domain.security.CryptoAuditChain.GENESIS_HASH
+        )
+        val b1 = com.example.data.local.CryptoAuditEntryEntity(
+            id = 1L,
+            sequenceIndex = 1L,
+            timestampMs = 1_000L,
+            service = "SafetyEngine",
+            operation = "SECURITY",
+            decision = "ALLOWED",
+            reason = "Init",
+            detail = "Genesis check",
+            ruleDigest = com.example.domain.security.CryptoAuditChain.DEFAULT_GOVERNANCE_DIGEST,
+            prevHash = com.example.domain.security.CryptoAuditChain.GENESIS_HASH,
+            entryHash = hash1
+        )
+        val hash2 = com.example.domain.security.CryptoAuditChain.computeEntryHash(
+            sequenceIndex = 2L,
+            timestampMs = 2_000L,
+            service = "Connectors",
+            operation = "WRITE",
+            decision = "BLOCKED",
+            reason = "READ_ONLY",
+            detail = "Blocked write",
+            ruleDigest = com.example.domain.security.CryptoAuditChain.DEFAULT_GOVERNANCE_DIGEST,
+            prevHash = hash1
+        )
+        val b2 = b1.copy(
+            id = 2L,
+            sequenceIndex = 2L,
+            timestampMs = 2_000L,
+            service = "Connectors",
+            operation = "WRITE",
+            decision = "BLOCKED",
+            reason = "READ_ONLY",
+            detail = "Blocked write",
+            prevHash = hash1,
+            entryHash = hash2
+        )
+
+        val valid = com.example.domain.security.CryptoAuditChain.verifyChain(listOf(b1, b2))
+        assertTrue(valid.isValid)
+        assertEquals(2, valid.totalEntries)
+
+        val tampered = com.example.domain.security.CryptoAuditChain.verifyChain(
+            listOf(b1.copy(detail = "Modified!"), b2)
+        )
+        assertFalse(tampered.isValid)
+        assertEquals(1L, tampered.brokenAtSequence)
+    }
+
+    @Test
+    fun episodicMemoryGraphPrioritizesTwinAndPrunesStaleContext() {
+        val now = 1_750_000_000_000L
+        val oldMs = now - (120L * 24L * 60L * 60L * 1000L)
+        val memories = listOf(
+            com.example.data.model.EpisodicMemoryUi(
+                id = 1L,
+                keyLabel = "Proyecto",
+                factText = "Estoy construyendo una app Kotlin con Room FTS5 y RAG",
+                category = com.example.data.model.EpisodicCategory.PROYECTO,
+                updatedAtMs = now - 3600_000L
+            ),
+            com.example.data.model.EpisodicMemoryUi(
+                id = 2L,
+                keyLabel = "Contexto viejo",
+                factText = "Ayer compré café frío en la esquina",
+                category = com.example.data.model.EpisodicCategory.CONTEXTO,
+                updatedAtMs = oldMs
+            ),
+            com.example.data.model.EpisodicMemoryUi(
+                id = 3L,
+                keyLabel = "Estilo",
+                factText = "Prefiero respuestas concisas con ejemplos en Kotlin",
+                category = com.example.data.model.EpisodicCategory.PREFERENCIA,
+                updatedAtMs = now - 86_400_000L
+            )
+        )
+        val ctx = com.example.domain.memory.EpisodicMemoryGraph.buildAdaptiveContext(
+            memories = memories,
+            prompt = "¿Cómo optimizo Room?",
+            userTwinTags = setOf("Kotlin", "Room", "RAG"),
+            nowMs = now,
+            maxItems = 3,
+            maxChars = 400
+        )
+        assertTrue(ctx.promptText.contains("Room FTS5"))
+        assertTrue(ctx.promptText.contains("Kotlin"))
+        assertFalse(ctx.promptText.contains("café frío"))
+        assertTrue(ctx.prunedStaleCount >= 1)
+        assertTrue(ctx.activeEdges >= 1)
+    }
+
+    @Test
+    fun contextPrunerSummarizerAndSemanticCacheWorkCorrectly() = kotlinx.coroutines.test.runTest {
+        // 1) LRU sliding window pins core intent & persona parameters while evicting stale noise
+        val pruner = com.example.domain.memory.ConversationContextPruner(defaultMaxTokenBudget = 160)
+        val turns = listOf(
+            com.example.domain.memory.ConversationTurn(
+                id = 1L,
+                role = "Usuario",
+                content = "Prefiero arquitectura Kotlin Offline-First para mi proyecto Aegis Core.",
+                timestampMs = 1_000L
+            ),
+            com.example.domain.memory.ConversationTurn(
+                id = 2L,
+                role = "Aegis Core",
+                content = "Entendido, mantendré respuestas técnicas sobre arquitectura Kotlin Offline-First.",
+                timestampMs = 2_000L
+            ),
+            com.example.domain.memory.ConversationTurn(
+                id = 3L,
+                role = "Usuario",
+                content = "Estuvimos hablando de un menú de restaurante italiano con pasta y pizza artesanal para cenar el sábado.",
+                timestampMs = 3_000L
+            ),
+            com.example.domain.memory.ConversationTurn(
+                id = 4L,
+                role = "Aegis Core",
+                content = "El restaurante italiano ofrece lasagna, ravioles caseros y focaccia recién horneada con aceite de oliva.",
+                timestampMs = 4_000L
+            ),
+            com.example.domain.memory.ConversationTurn(
+                id = 5L,
+                role = "Usuario",
+                content = "¿Cómo integro Room FTS5 con búsqueda híbrida?",
+                timestampMs = 5_000L
+            )
+        )
+        val pruned = pruner.prune(
+            chronologicalTurns = turns,
+            activeQuery = "Room FTS5 arquitectura Kotlin",
+            personaHint = "Perfil técnico Android",
+            maxTokenBudget = 85
+        )
+        assertTrue(pruned.retainedTurns.any { it.id == 1L && it.isPinnedCore })
+        assertTrue(pruned.retainedTurns.any { it.id == 5L })
+        assertTrue(pruned.evictedTurns.isNotEmpty())
+        assertTrue(pruned.formattedHistory.contains("Persona activa"))
+
+        // 2) Summarizer compresses evicted turns into a structured knowledge chip
+        val chip = com.example.domain.memory.ConversationSummarizer.summarizeEvictedTurns(
+            listOf(turns[2], turns[3])
+        )
+        assertNotNull(chip)
+        assertTrue(chip!!.title.startsWith("Chip Conversación:"))
+        assertTrue(chip.sourceUrl.startsWith("local://chat_chip/"))
+        assertTrue(chip.tags.contains("chat-chip"))
+
+        // 3) Semantic cache returns hit on cosine >= 0.88 and skips unrelated queries
+        val cache = com.example.domain.vector.SemanticResponseCache(
+            cacheDao = null,
+            vectorEngine = null,
+            similarityThreshold = 0.88f
+        )
+        val stored = cache.store(
+            rawQuery = "¿Cómo optimizar consultas en Room FTS5 en Android?",
+            responseText = "Usa índices virtuales FTS5, proyecciones mínimas y consultas en Dispatchers.IO.",
+            engineBadge = "Gemini Online"
+        )
+        assertTrue(stored)
+
+        val hit = cache.lookup("como optimizar consultas en room fts5 en android")
+        assertNotNull(hit)
+        assertTrue(hit!!.similarity >= 0.88f)
+        assertEquals(1, hit.hitCount)
+
+        val miss = cache.lookup("cuál es la distancia promedio entre la Tierra y Marte")
+        org.junit.Assert.assertNull(miss)
+    }
+
+    @Test
+    fun engineCircuitBreaker_opensAfterThreeFailuresAndRecoversAfterCooldown() {
+        val breaker = com.example.domain.ai.EngineCircuitBreaker(
+            failureThreshold = 3,
+            openDurationMs = 60_000L
+        )
+        assertTrue(breaker.allowRequest(nowMs = 1_000L))
+        assertEquals(com.example.domain.ai.CircuitState.CLOSED, breaker.currentState(1_000L))
+
+        breaker.recordFailure("HTTP 429 quota", nowMs = 1_000L)
+        breaker.recordFailure("timeout", nowMs = 2_000L)
+        assertTrue(breaker.allowRequest(nowMs = 2_500L))
+
+        val opened = breaker.recordFailure("network error", nowMs = 3_000L)
+        assertEquals(com.example.domain.ai.CircuitState.OPEN, opened)
+        assertFalse(breaker.allowRequest(nowMs = 10_000L))
+        assertTrue(breaker.remainingOpenSeconds(nowMs = 10_000L) in 52L..54L)
+
+        // After 60 seconds cooldown, transitions to HALF_OPEN and permits probe
+        assertTrue(breaker.allowRequest(nowMs = 63_000L))
+        assertEquals(com.example.domain.ai.CircuitState.HALF_OPEN, breaker.currentState(63_000L))
+
+        // Successful probe closes circuit cleanly
+        breaker.recordSuccess()
+        assertEquals(com.example.domain.ai.CircuitState.CLOSED, breaker.currentState(63_100L))
+        assertTrue(breaker.allowRequest(nowMs = 63_200L))
+    }
+
+    @Test
+    fun voiceSilenceMonitor_autoSubmitsAfterSilenceFollowingSpeechPeak() {
+        val vad = com.example.domain.voice.VoiceSilenceMonitor(
+            speechThreshold = 0.28f,
+            silenceThreshold = 0.16f,
+            silenceDurationMs = 1_500L
+        )
+        // Silence before any speech must NOT trigger auto-submit
+        vad.onNormalizedLevel(0.05f, nowMs = 0L)
+        assertFalse(vad.shouldAutoSubmit(nowMs = 2_000L))
+
+        // Speech detected resets silence timer
+        val mic = vad.onRmsDb(6.0f, nowMs = 2_100L)
+        assertTrue(mic >= 0.5f)
+        assertTrue(vad.isSpeechActive())
+
+        // Drops into silence at t = 2_500
+        vad.onNormalizedLevel(0.08f, nowMs = 2_500L)
+        assertFalse(vad.shouldAutoSubmit(nowMs = 3_500L))
+        assertTrue(vad.shouldAutoSubmit(nowMs = 4_000L))
+        // Triggers once per utterance
+        assertFalse(vad.shouldAutoSubmit(nowMs = 4_500L))
+    }
+
+    @Test
+    fun hudTelemetryTracker_computesHitRatioAndRamUsage() {
+        com.example.domain.vector.HudTelemetryTracker.resetForTest()
+        com.example.domain.vector.HudTelemetryTracker.recordCacheLookup(isHit = true, nowMs = 100L)
+        com.example.domain.vector.HudTelemetryTracker.recordCacheLookup(isHit = false, nowMs = 200L)
+        com.example.domain.vector.HudTelemetryTracker.recordCacheLookup(isHit = true, nowMs = 300L)
+        com.example.domain.vector.HudTelemetryTracker.recordCacheLookup(isHit = false, nowMs = 400L)
+        com.example.domain.vector.HudTelemetryTracker.recordEngineExecution(55L, "Local FTS5")
+
+        val snap = com.example.domain.vector.HudTelemetryTracker.state.value
+        assertEquals(4, snap.cacheLookups)
+        assertEquals(2, snap.cacheHits)
+        assertEquals(50, snap.cacheHitPercent)
+        assertEquals(55L, snap.lastLatencyMs)
+        assertTrue(com.example.domain.vector.HudTelemetryTracker.approxUsedRamMb() >= 0)
+    }
+
+    @Test
+    fun aegisVaultManager_encryptsAndDecryptsWithPasswordAndRejectsWrongPassword() {
+        val original = """{"format":"aegis_vault_v1","articles":[{"title":"Room FTS5"}]}""".toByteArray(Charsets.UTF_8)
+        val encrypted = com.example.domain.security.AegisVaultManager.encryptWithPassword(original, "clave-segura-2026")
+        assertTrue(encrypted.size > original.size)
+
+        val decrypted = com.example.domain.security.AegisVaultManager.decryptWithPassword(encrypted, "clave-segura-2026")
+        assertEquals(String(original, Charsets.UTF_8), String(decrypted, Charsets.UTF_8))
+
+        var failed = false
+        try {
+            com.example.domain.security.AegisVaultManager.decryptWithPassword(encrypted, "clave-incorrecta")
+        } catch (_: Exception) {
+            failed = true
+        }
+        assertTrue("Wrong password must fail authenticated AES-256-GCM decryption", failed)
+    }
+
+    @Test
+    fun thermalGuard_throttlesOnLowBatteryUnpluggedOrModerateThermalStatus() {
+        val lowBatUnplugged = com.example.domain.perf.ThermalGuard.evaluateValues(
+            batteryPercent = 18,
+            isCharging = false,
+            thermalStatusCode = android.os.PowerManager.THERMAL_STATUS_NONE
+        )
+        assertTrue(lowBatUnplugged.shouldThrottleBackground)
+        assertTrue(lowBatUnplugged.shouldReduceAnimations)
+
+        val lowBatCharging = com.example.domain.perf.ThermalGuard.evaluateValues(
+            batteryPercent = 18,
+            isCharging = true,
+            thermalStatusCode = android.os.PowerManager.THERMAL_STATUS_NONE
+        )
+        assertFalse(lowBatCharging.shouldThrottleBackground)
+
+        val moderateHeat = com.example.domain.perf.ThermalGuard.evaluateValues(
+            batteryPercent = 85,
+            isCharging = false,
+            thermalStatusCode = android.os.PowerManager.THERMAL_STATUS_MODERATE
+        )
+        assertTrue(moderateHeat.shouldThrottleBackground)
+        assertEquals("Moderado", moderateHeat.thermalLabel)
+
+        val optimal = com.example.domain.perf.ThermalGuard.evaluateValues(
+            batteryPercent = 85,
+            isCharging = false,
+            thermalStatusCode = android.os.PowerManager.THERMAL_STATUS_NONE
+        )
+        assertFalse(optimal.shouldThrottleBackground)
+        assertEquals("Óptimo", optimal.thermalLabel)
+    }
+
+    @Test
+    fun macrosEngine_includesThreeEditablePresetsAndTtsSanitizesMarkdown() {
+        val defaults = com.example.domain.macros.MacrosEngine.defaultMacros()
+        val names = defaults.map { it.name }
+        assertTrue(names.contains("Briefing Matutino"))
+        assertTrue(names.contains("Modo Enfoque Offline"))
+        assertTrue(names.contains("Auditoría Rápida"))
+
+        val speech = com.example.domain.voice.AegisVoiceSynthesizer.sanitizeForSpeech(
+            "**Hola** mundo, revisa `Room` en https://example.com/docs"
+        )
+        assertFalse(speech.contains("**"))
+        assertFalse(speech.contains("`"))
+        assertFalse(speech.contains("https://"))
+        assertTrue(speech.contains("enlace web"))
+    }
 }
-
-

@@ -52,15 +52,21 @@ class EvolutionEngine(
         mutex.withLock {
             val now = System.currentTimeMillis()
             val current = evolutionDao.getStateOnce() ?: EvolutionStateEntity(updatedAtMs = now)
-            val prevStage = EvolutionStage.forLevel(current.level)
+            val prevLevel = current.level.coerceAtLeast(1)
+            val prevRank = EvolutionStage.forLevel(prevLevel)
             val nextXp = (current.xpTotal + event.xpDelta).coerceAtLeast(0)
-            val nextStage = EvolutionStage.forXp(nextXp)
-            val leveledUp = nextStage.level > prevStage.level
+            val nextLevel = EvolutionStage.levelForXp(nextXp)
+            val nextRank = EvolutionStage.forLevel(nextLevel)
+            val nextLabel = EvolutionStage.formatLabel(nextLevel)
+            val leveledUp = nextLevel > prevLevel
+            val rankedUp = nextRank.rankOrder > prevRank.rankOrder
 
             val logEntries = decodeLog(current.evolutionLogJson).toMutableList()
             val entryText = buildString {
-                if (leveledUp) {
-                    append("EVOLUCIÓN → ${nextStage.stageName} · ")
+                if (rankedUp) {
+                    append("ASCENSO DE RANGO → $nextLabel · ")
+                } else if (leveledUp) {
+                    append("EVOLUCIÓN → $nextLabel · ")
                 }
                 append(event.label)
                 if (customDetail.isNotBlank()) {
@@ -74,8 +80,8 @@ class EvolutionEngine(
                         timestampMs = now,
                         eventLabel = entryText.take(140),
                         xpDelta = event.xpDelta,
-                        newLevel = nextStage.level,
-                        stageName = nextStage.stageName
+                        newLevel = nextLevel,
+                        stageName = nextLabel
                     )
                 )
             }
@@ -84,8 +90,8 @@ class EvolutionEngine(
             val updated = current.copy(
                 id = 1,
                 xpTotal = nextXp,
-                level = nextStage.level,
-                stageName = nextStage.stageName,
+                level = nextLevel,
+                stageName = nextLabel,
                 knowledgeCreated = current.knowledgeCreated + if (event == XpEvent.KNOWLEDGE_CREATED) 1 else 0,
                 knowledgeMerged = current.knowledgeMerged + if (event == XpEvent.KNOWLEDGE_MERGED) 1 else 0,
                 offlineHits = current.offlineHits + if (event == XpEvent.OFFLINE_HIT) 1 else 0,
@@ -100,9 +106,9 @@ class EvolutionEngine(
 
             if (leveledUp) {
                 LevelUpEvent(
-                    previousLevel = prevStage.level,
-                    newLevel = nextStage.level,
-                    newStageName = nextStage.stageName,
+                    previousLevel = prevLevel,
+                    newLevel = nextLevel,
+                    newStageName = nextLabel,
                     xpTotal = nextXp,
                     timestampMs = now
                 )
@@ -146,7 +152,8 @@ class EvolutionEngine(
             val incomingXp = obj.optInt("xpTotal", 0).coerceAtLeast(0)
             // Non-destructive: keep the higher XP milestone so restoring never downgrades progress
             val mergedXp = maxOf(current.xpTotal, incomingXp)
-            val stage = EvolutionStage.forXp(mergedXp)
+            val level = EvolutionStage.levelForXp(mergedXp)
+            val label = EvolutionStage.formatLabel(level)
             val incomingLogArr = obj.optJSONArray("evolutionLog") ?: JSONArray()
             val incomingLog = (0 until incomingLogArr.length()).mapNotNull { i ->
                 val e = incomingLogArr.optJSONObject(i) ?: return@mapNotNull null
@@ -155,7 +162,7 @@ class EvolutionEngine(
                     eventLabel = e.optString("ev").ifBlank { return@mapNotNull null },
                     xpDelta = e.optInt("xp", 0),
                     newLevel = e.optInt("lv", 1),
-                    stageName = e.optString("st", EvolutionStage.NUCLEO.stageName)
+                    stageName = e.optString("st", EvolutionStage.formatLabel(1))
                 )
             }
             val mergedLog = (decodeLog(current.evolutionLogJson) + incomingLog)
@@ -167,8 +174,8 @@ class EvolutionEngine(
                 EvolutionStateEntity(
                     id = 1,
                     xpTotal = mergedXp,
-                    level = stage.level,
-                    stageName = stage.stageName,
+                    level = level,
+                    stageName = label,
                     knowledgeCreated = maxOf(current.knowledgeCreated, obj.optInt("knowledgeCreated", 0)),
                     knowledgeMerged = maxOf(current.knowledgeMerged, obj.optInt("knowledgeMerged", 0)),
                     offlineHits = maxOf(current.offlineHits, obj.optInt("offlineHits", 0)),
@@ -212,18 +219,19 @@ class EvolutionEngine(
                         eventLabel = o.optString("ev").ifBlank { return@mapNotNull null },
                         xpDelta = o.optInt("xp", 0),
                         newLevel = o.optInt("lv", 1),
-                        stageName = o.optString("st", EvolutionStage.NUCLEO.stageName)
+                        stageName = o.optString("st", EvolutionStage.formatLabel(1))
                     )
                 }
             }.getOrDefault(emptyList())
         }
 
         fun EvolutionStateEntity.toUi(): EvolutionStateUi {
-            val stage = EvolutionStage.forXp(xpTotal)
+            val resolvedLevel = EvolutionStage.levelForXp(xpTotal)
+            val resolvedLabel = EvolutionStage.formatLabel(resolvedLevel)
             return EvolutionStateUi(
                 xpTotal = xpTotal,
-                level = stage.level,
-                stageName = stage.stageName,
+                level = resolvedLevel,
+                stageName = resolvedLabel,
                 knowledgeCreated = knowledgeCreated,
                 knowledgeMerged = knowledgeMerged,
                 offlineHits = offlineHits,

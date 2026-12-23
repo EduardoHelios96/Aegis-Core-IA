@@ -16,6 +16,7 @@ import com.example.data.model.LearnedCardSummary
 import com.example.data.model.LocalUtilityCardSummary
 import com.example.data.model.PendingCustomToolProposal
 import com.example.data.model.PendingPermissionChange
+import com.example.data.model.PendingPhoneAction
 import com.example.data.model.PendingWriteAction
 import com.example.data.model.PermissionMode
 import com.example.data.model.PlanStep
@@ -23,18 +24,24 @@ import com.example.data.model.PlanStepStatus
 import com.example.data.model.EpisodicMemoryUi
 import com.example.data.model.QueryEngineMode
 import com.example.data.model.RagTelemetry
+import com.example.domain.ai.CircuitState
+import com.example.domain.ai.EngineCircuitBreaker
 import com.example.domain.ai.GeminiEngine
 import com.example.domain.ai.GeminiErrorDiagnostics
 import com.example.domain.connectors.ConnectorsManager
 import com.example.domain.device.DeviceActionKind
 import com.example.domain.device.DeviceActionRequest
 import com.example.domain.device.DeviceControlBridge
+import com.example.domain.device.PhoneActionExecutionResult
+import com.example.domain.device.PhoneActionRequest
 import com.example.domain.knowledge.CompressionUtil
 import com.example.domain.memory.EpisodicCommandRequest
 import com.example.domain.memory.EpisodicMemoryEngine
 import com.example.domain.security.SafetyEngine
 import com.example.domain.tools.LocalToolRequest
 import com.example.domain.tools.ToolForgeEngine
+import com.example.domain.vector.HudTelemetryTracker
+import com.example.domain.vector.SemanticResponseCache
 import com.example.domain.web.PublicKnowledgeClient
 import com.example.domain.web.WebKnowledgeResult
 import java.util.UUID
@@ -60,6 +67,7 @@ data class AgentResponseEnvelope(
     val pendingPermissionChange: PendingPermissionChange? = null,
     val harvestProgress: HarvestProgressSummary? = null,
     val pendingToolProposal: PendingCustomToolProposal? = null,
+    val pendingPhoneAction: PendingPhoneAction? = null,
     val ragTelemetry: RagTelemetry? = null,
     val openLiveModeRequested: Boolean = false,
     val alreadyInsertedInChat: Boolean = false
@@ -102,7 +110,18 @@ class AgentOrchestrator(
         saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean = { false },
         runAutonomousEvolution: suspend () -> AgentResponseEnvelope = {
             AgentResponseEnvelope("Auto-evolución no configurada.", "Auto-Evolución", compactSocial = true)
-        }
+        },
+        executePhoneAction: suspend (PhoneActionRequest) -> PhoneActionExecutionResult = {
+            PhoneActionExecutionResult(
+                allowed = false,
+                executed = false,
+                message = "Ejecutor de acciones del teléfono no configurado.",
+                badge = "No disponible"
+            )
+        },
+        getRecentConversationHistory: suspend () -> String = { "" },
+        semanticCache: SemanticResponseCache? = null,
+        circuitBreaker: EngineCircuitBreaker? = null
     ): AgentResponseEnvelope {
         // 1) Guardrails check runs BEFORE any routing or external execution
         val safety = safetyEngine.evaluateInput(
@@ -245,39 +264,72 @@ class AgentOrchestrator(
                     target = "Live Mode",
                     rawCommand = rawInput
                 )
-                val res = deviceControlBridge.execute(
-                    request = req,
-                    accessibilityPermissionEnabled = accessibilityPermissionEnabled
-                )
-                val openLive = req.kind == DeviceActionKind.OPEN_LIVE_MODE && res.allowed
-                AgentResponseEnvelope(
-                    content = res.message,
-                    engineBadge = if (res.allowed) res.simulatedNotice else "Permiso Bloqueado",
-                    planSteps = if (req.kind == DeviceActionKind.OPEN_LIVE_MODE) emptyList() else listOf(
-                        PlanStep(
-                            index = 1,
-                            title = "Verificar permiso de Accesibilidad",
-                            toolUsed = "DeviceControlBridge",
-                            status = if (res.allowed) PlanStepStatus.COMPLETED else PlanStepStatus.BLOCKED,
-                            detail = res.simulatedNotice
-                        )
-                    ),
-                    safetyFlags = safety.flags,
-                    isSecurityBlocked = !res.allowed,
-                    compactSocial = openLive,
-                    openLiveModeRequested = openLive,
-                    inlineAction = when {
-                        !res.allowed -> ChatInlineAction(
-                            type = InlineActionType.OPEN_TAB_SECURITY,
-                            label = "Activar en Seguridad"
-                        )
-                        openLive -> ChatInlineAction(
-                            type = InlineActionType.OPEN_LIVE_MODE,
-                            label = "Abrir Modo Live"
-                        )
-                        else -> null
-                    }
-                )
+                val phoneReq = req.phoneAction
+                if (phoneReq != null) {
+                    val exec = executePhoneAction(phoneReq)
+                    AgentResponseEnvelope(
+                        content = exec.message,
+                        engineBadge = exec.badge,
+                        planSteps = listOf(
+                            PlanStep(
+                                index = 1,
+                                title = "Validar permiso «Permitir acciones del teléfono» y Constitución",
+                                toolUsed = "PhoneActionExecutor",
+                                status = when {
+                                    !exec.allowed -> PlanStepStatus.BLOCKED
+                                    exec.pendingConfirmation != null -> PlanStepStatus.AWAITING_APPROVAL
+                                    exec.executed -> PlanStepStatus.COMPLETED
+                                    else -> PlanStepStatus.BLOCKED
+                                },
+                                detail = exec.badge
+                            )
+                        ),
+                        safetyFlags = safety.flags,
+                        isSecurityBlocked = !exec.allowed,
+                        pendingPhoneAction = exec.pendingConfirmation,
+                        compactSocial = exec.executed && exec.pendingConfirmation == null,
+                        inlineAction = if (!exec.allowed) {
+                            ChatInlineAction(
+                                type = InlineActionType.OPEN_TAB_SECURITY,
+                                label = "Activar en Seguridad"
+                            )
+                        } else null
+                    )
+                } else {
+                    val res = deviceControlBridge.execute(
+                        request = req,
+                        accessibilityPermissionEnabled = accessibilityPermissionEnabled
+                    )
+                    val openLive = req.kind == DeviceActionKind.OPEN_LIVE_MODE && res.allowed
+                    AgentResponseEnvelope(
+                        content = res.message,
+                        engineBadge = if (res.allowed) res.simulatedNotice else "Permiso Bloqueado",
+                        planSteps = if (req.kind == DeviceActionKind.OPEN_LIVE_MODE) emptyList() else listOf(
+                            PlanStep(
+                                index = 1,
+                                title = "Verificar permiso de Accesibilidad",
+                                toolUsed = "DeviceControlBridge",
+                                status = if (res.allowed) PlanStepStatus.COMPLETED else PlanStepStatus.BLOCKED,
+                                detail = res.simulatedNotice
+                            )
+                        ),
+                        safetyFlags = safety.flags,
+                        isSecurityBlocked = !res.allowed,
+                        compactSocial = openLive,
+                        openLiveModeRequested = openLive,
+                        inlineAction = when {
+                            !res.allowed -> ChatInlineAction(
+                                type = InlineActionType.OPEN_TAB_SECURITY,
+                                label = "Activar en Seguridad"
+                            )
+                            openLive -> ChatInlineAction(
+                                type = InlineActionType.OPEN_LIVE_MODE,
+                                label = "Abrir Modo Live"
+                            )
+                            else -> null
+                        }
+                    )
+                }
             }
 
             IntentType.LEARN_KNOWLEDGE -> handleLearnKnowledge(
@@ -293,7 +345,8 @@ class AgentOrchestrator(
                 applyModeCommand = applyModeCommand,
                 learnFromSource = learnFromSource,
                 publicKnowledgeClient = publicKnowledgeClient,
-                saveWebKnowledge = saveWebKnowledge
+                saveWebKnowledge = saveWebKnowledge,
+                circuitBreaker = circuitBreaker
             )
 
             IntentType.HARVEST_KNOWLEDGE -> handleHarvestKnowledge(
@@ -348,7 +401,11 @@ class AgentOrchestrator(
             )
 
             IntentType.ENCYCLOPEDIA_QUERY -> {
-                val matchedCustomTool = findCustomToolByQuery(routed.cleanQuery.ifBlank { rawInput })
+                val matchedCustomTool = if (routed.needsConversationMemory) {
+                    null
+                } else {
+                    findCustomToolByQuery(routed.cleanQuery.ifBlank { rawInput })
+                }
                 if (matchedCustomTool != null && !routed.asksForRelated) {
                     val resultCard = ToolForgeEngine.execute(matchedCustomTool, emptyMap())
                     AgentResponseEnvelope(
@@ -360,10 +417,13 @@ class AgentOrchestrator(
                     )
                 } else {
                     val memories = getEpisodicMemories()
+                    val recentHistory = getRecentConversationHistory()
                     handleEncyclopediaQuery(
                         query = routed.cleanQuery.ifBlank { safety.sanitizedText },
                         sanitizedText = safety.sanitizedText,
                         asksForRelated = routed.asksForRelated,
+                        needsConversationMemory = routed.needsConversationMemory,
+                        conversationHistoryContext = recentHistory,
                         currentMode = initialMode,
                         queryEngineMode = queryEngineMode,
                         hasNetworkConnection = hasNetworkConnection,
@@ -377,7 +437,9 @@ class AgentOrchestrator(
                         searchOfflineKnowledge = searchOfflineKnowledge,
                         autoCacheAnswer = autoCacheAnswer,
                         publicKnowledgeClient = publicKnowledgeClient,
-                        saveWebKnowledge = saveWebKnowledge
+                        saveWebKnowledge = saveWebKnowledge,
+                        semanticCache = semanticCache,
+                        circuitBreaker = circuitBreaker
                     )
                 }
             }
@@ -558,7 +620,8 @@ class AgentOrchestrator(
         applyModeCommand: (ModeCommand) -> Pair<Boolean, String>,
         learnFromSource: suspend (String) -> Result<LearnedCardSummary>,
         publicKnowledgeClient: PublicKnowledgeClient?,
-        saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean
+        saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean,
+        circuitBreaker: EngineCircuitBreaker? = null
     ): AgentResponseEnvelope {
         val steps = mutableListOf<PlanStep>()
         var mode = getCurrentMode()
@@ -673,12 +736,52 @@ class AgentOrchestrator(
             )
         }
 
+        // Circuit Breaker check before dispatching online learning to Gemini
+        if (circuitBreaker != null && !circuitBreaker.allowRequest()) {
+            val snap = circuitBreaker.snapshot()
+            HudTelemetryTracker.recordCircuitState(
+                state = snap.state,
+                remainingSec = snap.remainingOpenSeconds,
+                notice = "Gemini en pausa (${snap.remainingOpenSeconds}s) → respaldo automático"
+            )
+            if (!isUrl && hasNetworkConnection && publicKnowledgeClient != null) {
+                val wiki = publicKnowledgeClient.fetchWikipediaSummary(target)
+                if (wiki != null) {
+                    val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(wiki) else false
+                    return buildWebEnvelope(
+                        result = wiki,
+                        badgeOverride = "RESPALDO · WIKIPEDIA",
+                        latencyMs = latencyMs,
+                        savedOffline = saved,
+                        safetyFlags = safetyFlags + "Circuito abierto (${snap.remainingOpenSeconds}s)",
+                        extraSteps = listOf(
+                            PlanStep(1, "Disyuntor Gemini abierto (${snap.remainingOpenSeconds}s)", "EngineCircuitBreaker", PlanStepStatus.BLOCKED, "Fallback automático"),
+                            PlanStep(2, "Respaldo Wikipedia REST", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, wiki.sourceLabel)
+                        )
+                    )
+                }
+            }
+            return AgentResponseEnvelope(
+                content = "Gemini Online está en pausa tras fallos repetidos (**${snap.remainingOpenSeconds}s** restantes). Puedes guardar «$target» en la cola Online o cambiar a Wikipedia/DuckDuckGo.",
+                engineBadge = "RESPALDO · CIRCUITO ABIERTO",
+                safetyFlags = safetyFlags + "Disyuntor abierto (${snap.remainingOpenSeconds}s)",
+                secondaryActions = listOf(
+                    ChatInlineAction(InlineActionType.QUEUE_FOR_ONLINE, "Guardar en cola Online", "LEARN|$target")
+                )
+            )
+        }
+
         // Execute real online learning:
         // - URL -> FileReaderEngine.fetchUrlContent() -> GeminiEngine summary -> Deflater + Room v5
         // - Plain text -> direct GeminiEngine summary (skips URL reader) -> Deflater + Room v5
         val result = learnFromSource(target)
+        val learnLatencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
         return result.fold(
             onSuccess = { card ->
+                circuitBreaker?.recordSuccess()
+                HudTelemetryTracker.recordCircuitState(CircuitState.CLOSED, 0L, null)
+                HudTelemetryTracker.recordEngineExecution(learnLatencyMs, card.engineUsed)
                 steps.add(
                     PlanStep(
                         index = steps.size + 1,
@@ -713,6 +816,17 @@ class AgentOrchestrator(
             },
             onFailure = { err ->
                 val reason = GeminiErrorDiagnostics.format(err)
+                if (circuitBreaker != null && EngineCircuitBreaker.isTripWorthyError(reason)) {
+                    circuitBreaker.recordFailure(reason)
+                    val snap = circuitBreaker.snapshot()
+                    HudTelemetryTracker.recordCircuitState(
+                        state = snap.state,
+                        remainingSec = snap.remainingOpenSeconds,
+                        notice = if (snap.state == CircuitState.OPEN) {
+                            "Gemini en pausa (${snap.remainingOpenSeconds}s) → respaldo automático"
+                        } else null
+                    )
+                }
                 steps.add(
                     PlanStep(
                         index = steps.size + 1,
@@ -860,16 +974,25 @@ class AgentOrchestrator(
             )
         }
 
-        val bullets = readResult.itemsRead.joinToString("\n• ", prefix = "• ")
+        val modeTag = if (readResult.isRealData) "local real" else "simulador local"
+        val bodyContent = if (readResult.itemsRead.isEmpty()) {
+            readResult.message
+        } else {
+            val bullets = readResult.itemsRead.joinToString("\n• ", prefix = "• ")
+            "${readResult.message}\n\n$bullets"
+        }
         return AgentResponseEnvelope(
-            content = "Lectura completada en **${connector.displayName}** (simulador local):\n\n$bullets",
-            engineBadge = "${connector.displayName} · Lectura",
+            content = bodyContent,
+            engineBadge = if (readResult.isRealData) "${connector.displayName} · Real Local" else "${connector.displayName} · Lectura",
             planSteps = listOf(
                 PlanStep(1, "Validar permiso ${perm.displayName}", "ConnectorsManager", PlanStepStatus.COMPLETED, "Lectura autorizada"),
-                PlanStep(2, "Leer elementos en sandbox local", connector.displayName, PlanStepStatus.COMPLETED, "${readResult.itemsRead.size} elemento(s)")
+                PlanStep(2, "Leer elementos ($modeTag)", connector.displayName, PlanStepStatus.COMPLETED, "${readResult.itemsRead.size} elemento(s)")
             ),
             safetyFlags = safetyFlags,
-            defaultPlanExpanded = false
+            defaultPlanExpanded = false,
+            inlineAction = if (!readResult.isRealData && connector == ConnectorType.WHATSAPP) {
+                ChatInlineAction(InlineActionType.OPEN_TAB_CONNECTORS, "Activar lectura real")
+            } else null
         )
     }
 
@@ -877,6 +1000,8 @@ class AgentOrchestrator(
         query: String,
         sanitizedText: String,
         asksForRelated: Boolean,
+        needsConversationMemory: Boolean = false,
+        conversationHistoryContext: String = "",
         currentMode: ExecutionMode,
         queryEngineMode: QueryEngineMode,
         hasNetworkConnection: Boolean,
@@ -890,7 +1015,9 @@ class AgentOrchestrator(
         searchOfflineKnowledge: suspend (String) -> List<KnowledgeArticleUi>,
         autoCacheAnswer: suspend (String, String, String) -> Boolean,
         publicKnowledgeClient: PublicKnowledgeClient?,
-        saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean
+        saveWebKnowledge: suspend (WebKnowledgeResult) -> Boolean,
+        semanticCache: SemanticResponseCache? = null,
+        circuitBreaker: EngineCircuitBreaker? = null
     ): AgentResponseEnvelope {
         val startNanos = System.nanoTime()
         val isAirGapped = currentMode == ExecutionMode.AIR_GAPPED
@@ -926,10 +1053,22 @@ class AgentOrchestrator(
             }
         }
 
-        val rawMatches = searchOfflineKnowledge(query)
+        val rawMatches = if (needsConversationMemory) emptyList() else searchOfflineKnowledge(query)
         val top = rawMatches.firstOrNull()
-        val hasStrongMatch = top != null && top.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD
-        val episodicContext = EpisodicMemoryEngine.formatRelevantContext(episodicMemories, query)
+        val hasStrongMatch = !needsConversationMemory &&
+            top != null &&
+            top.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD
+        val twinTags = episodicMemories
+            .firstOrNull { it.id == -1L }
+            ?.factText
+            ?.let { CompressionUtil.tokenize(it).toSet() }
+            .orEmpty()
+        val episodicContext = EpisodicMemoryEngine.formatRelevantContext(
+            memories = episodicMemories,
+            prompt = query,
+            userTwinTags = twinTags,
+            maxChars = (maxContextChars / 6).coerceIn(360, 820)
+        )
         val wantsShort = EpisodicMemoryEngine.prefersShortAnswers(episodicMemories)
         val safeChunkLimit = maxRagChunks.coerceIn(1, 10)
 
@@ -951,6 +1090,7 @@ class AgentOrchestrator(
         fun buildLocalHitEnvelope(): AgentResponseEnvelope? {
             if (!hasStrongMatch || top == null) return null
             val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            HudTelemetryTracker.recordEngineExecution(latencyMs, "Local FTS5")
             val answerText = if (wantsShort && top.summary.isNotBlank()) top.summary else top.fullText
             val body = buildString {
                 append("**${top.title}** (${top.category.displayName})\n")
@@ -986,6 +1126,23 @@ class AgentOrchestrator(
                     snippet = top.fullText.take(240),
                     indexedAtMs = top.createdAtMs
                 )
+            )
+        }
+
+        // 0.5) Referential conversational follow-up when offline/Air-Gapped/no network
+        if (needsConversationMemory &&
+            (effectiveEngine == QueryEngineMode.OFFLINE || isAirGapped || !hasNetworkConnection)
+        ) {
+            val localSummary = if (conversationHistoryContext.isBlank()) {
+                "Aún no tengo mensajes previos en esta conversación para resumir o ampliar. Dime sobre qué tema quieres trabajar."
+            } else {
+                "Aquí tienes el contexto reciente de nuestra conversación:\n\n$conversationHistoryContext"
+            }
+            return AgentResponseEnvelope(
+                content = localSummary,
+                engineBadge = "MEMORIA DE CHAT",
+                safetyFlags = safetyFlags + "Contexto reciente (3–5 turnos)",
+                compactSocial = true
             )
         }
 
@@ -1065,6 +1222,104 @@ class AgentOrchestrator(
             )
         }
 
+        // 3.5) Vector Retrieval & Semantic Cache check (cosine >= 0.88) BEFORE dispatching to Gemini Online
+        if (!needsConversationMemory && semanticCache != null) {
+            val cacheHit = runCatching { semanticCache.lookup(sanitizedText) }.getOrNull()
+            if (cacheHit != null) {
+                val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                HudTelemetryTracker.recordEngineExecution(latencyMs, "Caché Semántica")
+                val simPct = (cacheHit.similarity * 100f).roundToInt().coerceIn(88, 100)
+                return AgentResponseEnvelope(
+                    content = cacheHit.responseText,
+                    engineBadge = "CACHÉ SEMÁNTICA · $simPct%",
+                    planSteps = listOf(
+                        PlanStep(
+                            index = 1,
+                            title = "Lookup en caché vectorial local",
+                            toolUsed = "SemanticResponseCache",
+                            status = PlanStepStatus.COMPLETED,
+                            detail = "Similitud coseno ${String.format("%.2f", cacheHit.similarity)} (≥0.88) · Hit #${cacheHit.hitCount}"
+                        )
+                    ),
+                    safetyFlags = safetyFlags + "Caché semántica (cuota/batería ahorradas)",
+                    defaultPlanExpanded = false,
+                    ragTelemetry = RagTelemetry(
+                        confidencePercent = simPct,
+                        sourceLabel = "Caché Semántica (${cacheHit.engineBadge})",
+                        engineTag = "VECTOR CACHE",
+                        latencyMs = latencyMs,
+                        snippet = cacheHit.responseText.take(220),
+                        indexedAtMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+
+        // 3.75) Circuit Breaker check: if Gemini failed 3 times consecutively, bypass cloud for 60s
+        if (circuitBreaker != null && !circuitBreaker.allowRequest()) {
+            val snap = circuitBreaker.snapshot()
+            HudTelemetryTracker.recordCircuitState(
+                state = snap.state,
+                remainingSec = snap.remainingOpenSeconds,
+                notice = "Gemini en pausa (${snap.remainingOpenSeconds}s) → respaldo automático"
+            )
+            // Try local exact hit first
+            buildLocalHitEnvelope()?.let { localEnv ->
+                return localEnv.copy(
+                    engineBadge = "RESPALDO LOCAL (CIRCUITO)",
+                    safetyFlags = localEnv.safetyFlags + "Disyuntor abierto (${snap.remainingOpenSeconds}s)"
+                )
+            }
+            // Then try free public engines without blocking UI on a dead Gemini endpoint
+            if (publicKnowledgeClient != null && hasNetworkConnection) {
+                val wiki = publicKnowledgeClient.fetchWikipediaSummary(trimmedQuery)
+                if (wiki != null) {
+                    val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                    HudTelemetryTracker.recordEngineExecution(latencyMs, "Wikipedia (CB)")
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(wiki) else false
+                    return buildWebEnvelope(
+                        result = wiki,
+                        badgeOverride = "RESPALDO · WIKIPEDIA",
+                        latencyMs = latencyMs,
+                        savedOffline = saved,
+                        safetyFlags = safetyFlags + "Circuito abierto (${snap.remainingOpenSeconds}s)",
+                        extraSteps = listOf(
+                            PlanStep(1, "Disyuntor Gemini abierto (${snap.remainingOpenSeconds}s)", "EngineCircuitBreaker", PlanStepStatus.BLOCKED, "Fallback automático sin espera"),
+                            PlanStep(2, "Respaldo Wikipedia REST", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, wiki.sourceLabel)
+                        )
+                    )
+                }
+                val ddg = publicKnowledgeClient.fetchDuckDuckGoAnswer(trimmedQuery)
+                if (ddg != null) {
+                    val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                    HudTelemetryTracker.recordEngineExecution(latencyMs, "DuckDuckGo (CB)")
+                    val saved = if (!pauseBackgroundLearning) saveWebKnowledge(ddg) else false
+                    return buildWebEnvelope(
+                        result = ddg,
+                        badgeOverride = "RESPALDO · DUCKDUCKGO",
+                        latencyMs = latencyMs,
+                        savedOffline = saved,
+                        safetyFlags = safetyFlags + "Circuito abierto (${snap.remainingOpenSeconds}s)",
+                        extraSteps = listOf(
+                            PlanStep(1, "Disyuntor Gemini abierto (${snap.remainingOpenSeconds}s)", "EngineCircuitBreaker", PlanStepStatus.BLOCKED, "Fallback automático sin espera"),
+                            PlanStep(2, "Respaldo DuckDuckGo API", "PublicKnowledgeClient", PlanStepStatus.COMPLETED, ddg.sourceLabel)
+                        )
+                    )
+                }
+            }
+            val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            HudTelemetryTracker.recordEngineExecution(latencyMs, "Circuito OPEN")
+            return AgentResponseEnvelope(
+                content = "Gemini Online está temporalmente en pausa tras fallos repetidos (**${snap.remainingOpenSeconds}s** restantes). No encontré coincidencia exacta en local ni en Wikipedia/DuckDuckGo para «$trimmedQuery».",
+                engineBadge = "RESPALDO · CIRCUITO ABIERTO",
+                safetyFlags = safetyFlags + "Disyuntor abierto (${snap.remainingOpenSeconds}s)",
+                compactSocial = false,
+                secondaryActions = listOf(
+                    ChatInlineAction(InlineActionType.QUEUE_FOR_ONLINE, "Guardar en cola Online", "QUERY|$query")
+                )
+            )
+        }
+
         val localContext = scopedMatches.joinToString("\n") { art ->
             "- ${art.title} (${art.category.displayName}): ${art.fullText}"
         }
@@ -1073,11 +1328,18 @@ class AgentOrchestrator(
                 sanitizedPrompt = sanitizedText,
                 localRagContext = localContext,
                 episodicMemoryContext = episodicContext,
+                conversationHistoryContext = conversationHistoryContext,
                 maxOutputTokens = maxOutputTokens,
                 maxContextChars = maxContextChars
             )
             val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
-            val cachedOffline = if (autoCacheOnlineAnswers && !pauseBackgroundLearning && reply.length >= 40) {
+            circuitBreaker?.recordSuccess()
+            HudTelemetryTracker.recordCircuitState(CircuitState.CLOSED, 0L, null)
+            HudTelemetryTracker.recordEngineExecution(latencyMs, engineLabel)
+            if (!needsConversationMemory && semanticCache != null && reply.length >= 30) {
+                runCatching { semanticCache.store(sanitizedText, reply, engineLabel) }
+            }
+            val cachedOffline = if (autoCacheOnlineAnswers && !pauseBackgroundLearning && !needsConversationMemory && reply.length >= 40) {
                 autoCacheAnswer(query, reply, engineLabel)
             } else false
             val finalFlags = when {
@@ -1118,12 +1380,24 @@ class AgentOrchestrator(
             throw e
         } catch (e: Exception) {
             val errorText = GeminiErrorDiagnostics.format(e)
+            if (circuitBreaker != null && EngineCircuitBreaker.isTripWorthyError(errorText)) {
+                circuitBreaker.recordFailure(errorText)
+                val snap = circuitBreaker.snapshot()
+                HudTelemetryTracker.recordCircuitState(
+                    state = snap.state,
+                    remainingSec = snap.remainingOpenSeconds,
+                    notice = if (snap.state == CircuitState.OPEN) {
+                        "Gemini en pausa (${snap.remainingOpenSeconds}s) → respaldo automático"
+                    } else null
+                )
+            }
 
             // AUTO mode graceful zero-key fallback chain: Wikipedia -> DuckDuckGo
             if (effectiveEngine == QueryEngineMode.AUTO && publicKnowledgeClient != null) {
                 val wiki = publicKnowledgeClient.fetchWikipediaSummary(trimmedQuery)
                 if (wiki != null) {
                     val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                    HudTelemetryTracker.recordEngineExecution(latencyMs, "Wikipedia (FB)")
                     val saved = if (!pauseBackgroundLearning) saveWebKnowledge(wiki) else false
                     return buildWebEnvelope(
                         result = wiki,
@@ -1321,6 +1595,7 @@ class AgentOrchestrator(
         safetyFlags: List<String>,
         extraSteps: List<PlanStep>
     ): AgentResponseEnvelope {
+        HudTelemetryTracker.recordEngineExecution(latencyMs, badgeOverride)
         val steps = extraSteps + PlanStep(
             index = extraSteps.size + 1,
             title = "Guardado comprimido en Room",

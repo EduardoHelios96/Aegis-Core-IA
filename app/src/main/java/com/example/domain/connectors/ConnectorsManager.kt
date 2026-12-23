@@ -4,17 +4,25 @@ import com.example.data.local.AuditLogDao
 import com.example.data.local.AuditLogEntity
 import com.example.data.local.ConnectorConfigEntity
 import com.example.data.local.ConnectorDao
+import com.example.data.local.WhatsAppMessageDao
 import com.example.data.model.AuditDecision
 import com.example.data.model.AuditOperation
 import com.example.data.model.ConnectorType
 import com.example.data.model.PermissionMode
+import com.example.domain.security.CryptoAuditChain
+import com.example.domain.security.CryptoChainVerification
 import com.example.domain.security.SafetyEngine
+import com.example.service.WhatsAppNotificationListener
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class ConnectorExecutionResult(
     val allowed: Boolean,
     val message: String,
     val itemsRead: List<String> = emptyList(),
-    val auditReason: String
+    val auditReason: String,
+    val isRealData: Boolean = false
 )
 
 /**
@@ -63,7 +71,10 @@ private class DriveSandboxAdapter : ConnectorAdapter {
 class ConnectorsManager(
     private val connectorDao: ConnectorDao,
     private val auditLogDao: AuditLogDao,
-    private val safetyEngine: SafetyEngine
+    private val safetyEngine: SafetyEngine,
+    private val whatsAppMessageDao: WhatsAppMessageDao? = null,
+    private val isWhatsAppListenerEnabled: () -> Boolean = { false },
+    private val cryptoAuditChain: CryptoAuditChain? = null
 ) {
     private val adapters: Map<ConnectorType, ConnectorAdapter> = mapOf(
         ConnectorType.WHATSAPP to WhatsAppSandboxAdapter(),
@@ -197,6 +208,47 @@ class ConnectorsManager(
             )
         }
 
+        val dao = whatsAppMessageDao
+        if (type == ConnectorType.WHATSAPP && dao != null && isWhatsAppListenerEnabled()) {
+            val todayStart = WhatsAppNotificationListener.startOfTodayMs()
+            val realMessages = dao.getSinceOnce(todayStart, limit = 25)
+            val formatter = SimpleDateFormat("HH:mm", Locale("es", "ES"))
+            val items = realMessages.map { msg ->
+                val time = formatter.format(Date(msg.timestampMs))
+                val label = if (msg.chatTitle.equals(msg.sender, ignoreCase = true) || msg.chatTitle.isBlank()) {
+                    msg.sender
+                } else {
+                    "${msg.chatTitle} (${msg.sender})"
+                }
+                "[$time] $label: «${msg.body}»"
+            }
+            connectorDao.upsert(
+                config.copy(
+                    readCount = config.readCount + 1,
+                    lastSyncMs = System.currentTimeMillis()
+                )
+            )
+            logAudit(
+                service = type.displayName,
+                operation = AuditOperation.READ,
+                decision = AuditDecision.ALLOWED,
+                reason = "Lectura real local (${mode.displayName})",
+                detail = "${items.size} notificación(es) de WhatsApp leídas hoy desde Room local."
+            )
+            val summaryMsg = if (items.isEmpty()) {
+                "Acceso real a notificaciones de WhatsApp ACTIVO, pero no hay mensajes nuevos capturados hoy en Room."
+            } else {
+                "Lectura real de WhatsApp completada (${items.size} mensaje(s) de hoy en almacenamiento local)."
+            }
+            return ConnectorExecutionResult(
+                allowed = true,
+                message = summaryMsg,
+                itemsRead = items,
+                auditReason = "Permitido · Real local (${mode.displayName})",
+                isRealData = true
+            )
+        }
+
         val items = adapters.getValue(type).readSandboxPreview(query)
         connectorDao.upsert(
             config.copy(
@@ -211,11 +263,17 @@ class ConnectorsManager(
             reason = "Lectura autorizada (${mode.displayName})",
             detail = "${items.size} registro(s) leídos en sandbox local."
         )
+        val sandboxNote = if (type == ConnectorType.WHATSAPP && dao != null && !isWhatsAppListenerEnabled()) {
+            "Lectura en simulador local (activa «Acceso a notificaciones» en Conectores para leer WhatsApp real)."
+        } else {
+            "Lectura completada en ${type.displayName} (simulador local seguro)."
+        }
         return ConnectorExecutionResult(
             allowed = true,
-            message = "Lectura completada en ${type.displayName} (simulador local seguro).",
+            message = sandboxNote,
             itemsRead = items,
-            auditReason = "Permitido (${mode.displayName})"
+            auditReason = "Permitido (${mode.displayName})",
+            isRealData = false
         )
     }
 
@@ -314,6 +372,10 @@ class ConnectorsManager(
         return true to "Autorizado para solicitar confirmación HITL."
     }
 
+    suspend fun verifyCryptoChain(): CryptoChainVerification? {
+        return cryptoAuditChain?.verifyAll()
+    }
+
     suspend fun logAudit(
         service: String,
         operation: AuditOperation,
@@ -321,9 +383,10 @@ class ConnectorsManager(
         reason: String,
         detail: String
     ) {
+        val now = System.currentTimeMillis()
         auditLogDao.insert(
             AuditLogEntity(
-                timestampMs = System.currentTimeMillis(),
+                timestampMs = now,
                 service = service,
                 operation = operation.name,
                 decision = decision.name,
@@ -331,6 +394,16 @@ class ConnectorsManager(
                 detail = detail
             )
         )
+        runCatching {
+            cryptoAuditChain?.append(
+                timestampMs = now,
+                service = service,
+                operation = operation.name,
+                decision = decision.name,
+                reason = reason,
+                detail = detail
+            )
+        }
     }
 
     private suspend fun blockWithAudit(

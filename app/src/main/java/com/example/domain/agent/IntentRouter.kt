@@ -2,8 +2,11 @@ package com.example.domain.agent
 
 import com.example.data.model.ConnectorType
 import com.example.data.model.IntentType
+import com.example.data.model.PhoneActionKind
 import com.example.domain.device.DeviceActionKind
 import com.example.domain.device.DeviceActionRequest
+import com.example.domain.device.PhoneActionExecutor
+import com.example.domain.device.PhoneActionRequest
 import com.example.domain.knowledge.CompressionUtil
 import com.example.domain.memory.EpisodicCommandRequest
 import com.example.domain.memory.EpisodicMemoryEngine
@@ -37,7 +40,8 @@ data class RoutedIntent(
     val cleanQuery: String = "",
     val asksForRelated: Boolean = false,
     val isUrl: Boolean = false,
-    val sourceUrl: String? = null
+    val sourceUrl: String? = null,
+    val needsConversationMemory: Boolean = false
 )
 
 /**
@@ -63,8 +67,19 @@ object IntentRouter {
         "adios", "chao", "hasta luego", "nos vemos", "bye", "goodbye", "hasta pronto"
     )
 
+    private val identityNameRegex = Regex(
+        "\\b(como te llamas|cual es tu nombre|tu nombre|quien eres|que eres|quien te creo|como te dicen)\\b"
+    )
+
+    private val conversationalFollowUpRegex = Regex(
+        "(?i)^(dame\\s+(el|un)\\s+resumen|resumelo|resumeme(\\s+eso|\\s+lo\\s+anterior)?|hazme\\s+un\\s+resumen|" +
+            "explicalo\\s+(mejor|mas\\s+claro|simple|paso\\s+a\\s+paso)|explicame\\s+(mejor|eso|mas)|" +
+            "mas\\s+detalles|amplia(\\s+eso)?|profundiza(\\s+en\\s+eso)?|y\\s+eso|que\\s+dijiste|" +
+            "repitelo|repite\\s+eso|sigue|continua|dime\\s+mas|sobre\\s+eso|lo\\s+anterior)\\??$"
+    )
+
     private val identityPatterns = listOf(
-        Regex("^(quien eres|que eres|que puedes hacer|ayuda|help|como funcionas)\\??$")
+        Regex("^(que puedes hacer|que sabes hacer|ayuda|help|como funcionas)\\??$")
     )
 
     private val airGapOnRegex = Regex("\\b(activa|activar|pon|habilita|enciende)\\b.*\\bair[\\s-]?gap(ped)?\\b")
@@ -147,12 +162,28 @@ object IntentRouter {
                 socialReply = "¡Hasta pronto! Tu memoria local y los guardrails siguen activos y seguros."
             )
         }
+        if (identityNameRegex.containsMatchIn(norm) && norm.split(" ").size <= 7) {
+            return RoutedIntent(
+                type = IntentType.GREETING_SOCIAL,
+                socialReply = "Soy **Aegis Core**, tu asistente personal inteligente y evolutivo. Funciono en modo híbrido: **Room FTS5** offline (con compresión Deflater), motores web públicos y **Gemini Online** cuando lo autorizas."
+            )
+        }
 
         // 1.5) Fuzzy Capabilities & Help detection (catches "dime Todo lo que puedes haver por mi", "ayuda", etc.)
         if (FuzzyIntentRouter.isCapabilitiesQuery(norm) || identityPatterns.any { it.containsMatchIn(norm) }) {
             return RoutedIntent(
                 type = IntentType.HELP_CAPABILITIES,
                 cleanQuery = trimmed
+            )
+        }
+
+        // 1.6) Short referential follow-ups ("dame el resumen", "resúmelo", "explícalo mejor")
+        // -> bypass random FTS5 hits and inject recent chat history into the prompt.
+        if (conversationalFollowUpRegex.matches(norm)) {
+            return RoutedIntent(
+                type = IntentType.ENCYCLOPEDIA_QUERY,
+                cleanQuery = trimmed,
+                needsConversationMemory = true
             )
         }
 
@@ -174,7 +205,23 @@ object IntentRouter {
             )
         }
 
-        // 2) Device Control commands (open app, tap button, swipe, back, volume, brightness)
+        // 2) Device Control & Explicit Safe Phone Actions (torch, alarm, timer, settings, dial/SMS/email prep, volume, apps)
+        PhoneActionExecutor.detectCommand(trimmed, norm)?.let { phoneReq ->
+            val mappedKind = when (phoneReq.kind) {
+                PhoneActionKind.OPEN_APP -> DeviceActionKind.OPEN_APP
+                PhoneActionKind.ADJUST_VOLUME -> DeviceActionKind.ADJUST_VOLUME
+                else -> DeviceActionKind.OPEN_APP
+            }
+            return RoutedIntent(
+                type = IntentType.DEVICE_CONTROL,
+                deviceAction = DeviceActionRequest(
+                    kind = mappedKind,
+                    target = phoneReq.target,
+                    rawCommand = trimmed,
+                    phoneAction = phoneReq
+                )
+            )
+        }
         if (backRegex.containsMatchIn(norm)) {
             return RoutedIntent(
                 type = IntentType.DEVICE_CONTROL,
@@ -196,7 +243,12 @@ object IntentRouter {
             }
             return RoutedIntent(
                 type = IntentType.DEVICE_CONTROL,
-                deviceAction = DeviceActionRequest(DeviceActionKind.ADJUST_VOLUME, dir, trimmed)
+                deviceAction = DeviceActionRequest(
+                    kind = DeviceActionKind.ADJUST_VOLUME,
+                    target = dir,
+                    rawCommand = trimmed,
+                    phoneAction = PhoneActionRequest(PhoneActionKind.ADJUST_VOLUME, dir, trimmed)
+                )
             )
         }
         if (brightnessRegex.containsMatchIn(norm)) {
@@ -217,10 +269,12 @@ object IntentRouter {
         }
         openAppRegex.find(norm)?.let { m ->
             val targetApp = m.groupValues[1].trim()
+            val excludedTargets = setOf("notas", "mis notas", "cerebro", "conectores", "seguridad", "modo live", "el modo live", "live", "macros", "glosario")
             val knownAppLabels = mapOf(
                 "whatsapp" to "WhatsApp",
                 "gmail" to "Gmail",
                 "youtube" to "YouTube",
+                "spotify" to "Spotify",
                 "camara" to "Cámara",
                 "ajustes" to "Ajustes",
                 "configuracion" to "Configuración",
@@ -228,6 +282,7 @@ object IntentRouter {
                 "drive" to "Google Drive",
                 "chrome" to "Chrome",
                 "mapas" to "Mapas",
+                "maps" to "Maps",
                 "mapa" to "Mapas",
                 "galeria" to "Galería",
                 "telefono" to "Teléfono"
@@ -236,7 +291,29 @@ object IntentRouter {
             if (matchedEntry != null) {
                 return RoutedIntent(
                     type = IntentType.DEVICE_CONTROL,
-                    deviceAction = DeviceActionRequest(DeviceActionKind.OPEN_APP, matchedEntry.value, trimmed)
+                    deviceAction = DeviceActionRequest(
+                        kind = DeviceActionKind.OPEN_APP,
+                        target = matchedEntry.value,
+                        rawCommand = trimmed,
+                        phoneAction = PhoneActionRequest(PhoneActionKind.OPEN_APP, matchedEntry.value, trimmed)
+                    )
+                )
+            }
+            if (targetApp.isNotBlank() &&
+                targetApp !in excludedTargets &&
+                !targetApp.contains("archivo") &&
+                !targetApp.contains("url") &&
+                (norm.startsWith("abre la app") || norm.startsWith("abre la aplicacion") || targetApp.split(" ").size <= 2)
+            ) {
+                val pretty = targetApp.replaceFirstChar { it.uppercase() }
+                return RoutedIntent(
+                    type = IntentType.DEVICE_CONTROL,
+                    deviceAction = DeviceActionRequest(
+                        kind = DeviceActionKind.OPEN_APP,
+                        target = pretty,
+                        rawCommand = trimmed,
+                        phoneAction = PhoneActionRequest(PhoneActionKind.OPEN_APP, pretty, trimmed)
+                    )
                 )
             }
         }

@@ -17,7 +17,8 @@ enum class DeviceActionKind(val displayName: String) {
 data class DeviceActionRequest(
     val kind: DeviceActionKind,
     val target: String,
-    val rawCommand: String
+    val rawCommand: String,
+    val phoneAction: PhoneActionRequest? = null
 )
 
 data class DeviceActionResult(

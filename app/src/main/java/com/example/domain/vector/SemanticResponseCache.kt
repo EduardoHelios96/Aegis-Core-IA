@@ -1,0 +1,225 @@
+package com.example.domain.vector
+
+import com.example.data.local.SemanticCacheDao
+import com.example.data.local.SemanticCacheEntryEntity
+import com.example.domain.knowledge.CompressionUtil
+import java.security.MessageDigest
+
+data class SemanticCacheHit(
+    val responseText: String,
+    val engineBadge: String,
+    val similarity: Float,
+    val hitCount: Int,
+    val entryId: Long
+)
+
+/**
+ * Vector Retrieval & Semantic Response Cache (`cosineSimilarity >= 0.88`).
+ *
+ * - Evaluates semantic similarity against cached local embeddings BEFORE dispatching
+ *   requests to Gemini Online.
+ * - Uses a fast in-memory LRU buffer (64 entries) backed persistently by Room
+ *   (`semantic_response_cache`) to conserve API quota, battery, and mobile data.
+ */
+class SemanticResponseCache(
+    private val cacheDao: SemanticCacheDao? = null,
+    private val vectorEngine: HybridVectorEngine? = null,
+    private val similarityThreshold: Float = SIMILARITY_THRESHOLD,
+    private val ttlMs: Long = DEFAULT_TTL_MS
+) {
+    private data class MemoryCacheItem(
+        val id: Long,
+        val normalizedQuery: String,
+        val responseText: String,
+        val engineBadge: String,
+        val modelId: String,
+        val vector: FloatArray,
+        var hitCount: Int,
+        var lastHitAtMs: Long,
+        val expiresAtMs: Long
+    )
+
+    private val memoryLru = LinkedHashMap<String, MemoryCacheItem>(64, 0.75f, true)
+    private var hydratedFromDb = false
+
+    @Synchronized
+    private fun putMemoryLru(key: String, item: MemoryCacheItem) {
+        memoryLru[key] = item
+        while (memoryLru.size > MAX_MEMORY_ENTRIES) {
+            val eldestKey = memoryLru.entries.firstOrNull()?.key ?: break
+            memoryLru.remove(eldestKey)
+        }
+    }
+
+    suspend fun lookup(
+        rawQuery: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): SemanticCacheHit? {
+        val normQuery = CompressionUtil.normalizeText(rawQuery).trim()
+        if (normQuery.length < MIN_QUERY_LEN) return null
+
+        val modelId = vectorEngine?.activeModelId ?: HybridVectorEngine.HASH_MODEL_ID
+        val queryVec = vectorEngine?.embedText(normQuery)
+            ?: HybridVectorEngine.computeHashedEmbedding(normQuery)
+        if (queryVec.all { it == 0f }) return null
+
+        // Hydrate memory LRU lazily from Room once per session
+        val dao = cacheDao
+        if (!hydratedFromDb && dao != null) {
+            hydratedFromDb = true
+            runCatching {
+                dao.deleteExpired(nowMs)
+                dao.getActiveOnce(modelId = modelId, nowMs = nowMs, limit = MAX_MEMORY_ENTRIES)
+                    .forEach { entity ->
+                        val vec = HybridVectorEngine.decodeVectorBase64(entity.vectorBase64)
+                        if (vec.isNotEmpty()) {
+                            putMemoryLru(
+                                entity.queryHash,
+                                MemoryCacheItem(
+                                    id = entity.id,
+                                    normalizedQuery = entity.normalizedQuery,
+                                    responseText = entity.responseText,
+                                    engineBadge = entity.engineBadge,
+                                    modelId = entity.modelId,
+                                    vector = vec,
+                                    hitCount = entity.hitCount,
+                                    lastHitAtMs = entity.lastHitAtMs,
+                                    expiresAtMs = entity.expiresAtMs
+                                )
+                            )
+                        }
+                    }
+            }
+        }
+
+        val hit = findBestInMemory(
+            queryVec = queryVec,
+            modelId = modelId,
+            nowMs = nowMs
+        )
+        if (hit == null) {
+            HudTelemetryTracker.recordCacheLookup(isHit = false, nowMs = nowMs)
+            return null
+        }
+
+        HudTelemetryTracker.recordCacheLookup(isHit = true, nowMs = nowMs)
+        if (dao != null && hit.entryId > 0L) {
+            runCatching { dao.recordHit(hit.entryId, nowMs) }
+        }
+        return hit
+    }
+
+    suspend fun store(
+        rawQuery: String,
+        responseText: String,
+        engineBadge: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val normQuery = CompressionUtil.normalizeText(rawQuery).trim()
+        val cleanResp = responseText.trim()
+        if (normQuery.length < MIN_QUERY_LEN || cleanResp.length < MIN_RESPONSE_LEN) return false
+
+        val modelId = vectorEngine?.activeModelId ?: HybridVectorEngine.HASH_MODEL_ID
+        val vec = vectorEngine?.embedText(normQuery)
+            ?: HybridVectorEngine.computeHashedEmbedding(normQuery)
+        if (vec.all { it == 0f }) return false
+
+        val hash = sha256Hex("$modelId|$normQuery").take(32)
+        val expiresAt = if (ttlMs > 0L) nowMs + ttlMs else 0L
+
+        var insertedId = 0L
+        val dao = cacheDao
+        if (dao != null) {
+            insertedId = runCatching {
+                val entity = SemanticCacheEntryEntity(
+                    queryHash = hash,
+                    normalizedQuery = normQuery.take(300),
+                    responseText = cleanResp.take(6000),
+                    engineBadge = engineBadge,
+                    modelId = modelId,
+                    vectorBase64 = HybridVectorEngine.encodeVectorBase64(vec),
+                    dimension = vec.size,
+                    hitCount = 0,
+                    createdAtMs = nowMs,
+                    lastHitAtMs = nowMs,
+                    expiresAtMs = expiresAt
+                )
+                val id = dao.upsert(entity)
+                dao.deleteExpired(nowMs)
+                dao.pruneExcess(MAX_DB_ENTRIES)
+                id
+            }.getOrDefault(0L)
+        }
+
+        putMemoryLru(
+            hash,
+            MemoryCacheItem(
+                id = insertedId,
+                normalizedQuery = normQuery.take(300),
+                responseText = cleanResp.take(6000),
+                engineBadge = engineBadge,
+                modelId = modelId,
+                vector = vec,
+                hitCount = 0,
+                lastHitAtMs = nowMs,
+                expiresAtMs = expiresAt
+            )
+        )
+        return true
+    }
+
+    @Synchronized
+    fun clearMemory() {
+        memoryLru.clear()
+        hydratedFromDb = false
+    }
+
+    @Synchronized
+    private fun findBestInMemory(
+        queryVec: FloatArray,
+        modelId: String,
+        nowMs: Long
+    ): SemanticCacheHit? {
+        var bestKey: String? = null
+        var bestItem: MemoryCacheItem? = null
+        var bestSim = -1f
+
+        for ((key, item) in memoryLru.entries) {
+            if (item.modelId != modelId) continue
+            if (item.expiresAtMs in 1..nowMs) continue
+            val sim = HybridVectorEngine.cosineSimilarity(queryVec, item.vector)
+            if (sim > bestSim) {
+                bestSim = sim
+                bestKey = key
+                bestItem = item
+            }
+        }
+
+        if (bestItem == null || bestKey == null || bestSim < similarityThreshold) return null
+        bestItem.hitCount += 1
+        bestItem.lastHitAtMs = nowMs
+        // Access in LinkedHashMap to refresh LRU order
+        memoryLru[bestKey]
+        return SemanticCacheHit(
+            responseText = bestItem.responseText,
+            engineBadge = bestItem.engineBadge,
+            similarity = bestSim,
+            hitCount = bestItem.hitCount,
+            entryId = bestItem.id
+        )
+    }
+
+    companion object {
+        const val SIMILARITY_THRESHOLD: Float = 0.88f
+        private const val MAX_MEMORY_ENTRIES = 64
+        private const val MAX_DB_ENTRIES = 120
+        private const val MIN_QUERY_LEN = 6
+        private const val MIN_RESPONSE_LEN = 30
+        private const val DEFAULT_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+
+        private fun sha256Hex(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+    }
+}

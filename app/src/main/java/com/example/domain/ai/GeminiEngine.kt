@@ -188,6 +188,77 @@ class GeminiEngineException(
     cause: Throwable? = null
 ) : RuntimeException(diagnosticMessage, cause)
 
+/**
+ * Strips Markdown code fences (```json ... ```) and extracts the first balanced JSON object
+ * before parsing with org.json.JSONObject, preventing crashes from formatting noise.
+ */
+object GeminiJsonSanitizer {
+    fun cleanJsonPayload(raw: String): String {
+        val withoutFences = raw.trim()
+            .replace(Regex("(?is)^```(?:json)?\\s*"), "")
+            .replace(Regex("(?is)\\s*```$"), "")
+            .trim()
+        val start = withoutFences.indexOf('{')
+        if (start < 0) return withoutFences
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until withoutFences.length) {
+            val ch = withoutFences[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && inString) {
+                escaped = true
+                continue
+            }
+            if (ch == '"') {
+                inString = !inString
+                continue
+            }
+            if (!inString) {
+                if (ch == '{') depth++
+                else if (ch == '}') {
+                    depth--
+                    if (depth == 0) {
+                        return withoutFences.substring(start, i + 1).trim()
+                    }
+                }
+            }
+        }
+        return withoutFences.substring(start).trim()
+    }
+
+    fun buildDegradedKnowledge(
+        rawText: String,
+        sourceOrTopic: String,
+        preferredCategory: KnowledgeCategory?,
+        engineLabel: String
+    ): SynthesizedKnowledge {
+        val cleanText = rawText
+            .replace(Regex("(?is)```(?:json)?"), "")
+            .replace(Regex("```"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { "Síntesis parcial de $sourceOrTopic." }
+        val safeTitle = sourceOrTopic
+            .replace(Regex("^https?://"), "")
+            .substringBefore(" — ")
+            .trim()
+            .take(80)
+            .ifBlank { "Apunte guardado" }
+        return SynthesizedKnowledge(
+            title = safeTitle,
+            category = preferredCategory ?: KnowledgeCategory.TECNOLOGIA,
+            summary = cleanText.take(220),
+            body = cleanText.take(3600),
+            tags = listOf("online", "modo-degradado"),
+            engineUsed = "$engineLabel · Texto"
+        )
+    }
+}
+
 class GeminiEngine {
 
     private val knowledgeSchema = Schema.obj(
@@ -473,6 +544,7 @@ class GeminiEngine {
         sanitizedPrompt: String,
         localRagContext: String,
         episodicMemoryContext: String = "",
+        conversationHistoryContext: String = "",
         maxOutputTokens: Int = 2048,
         maxContextChars: Int = 6000
     ): Pair<String, String> {
@@ -481,6 +553,11 @@ class GeminiEngine {
         val fullPrompt = buildString {
             appendLine("Consulta del usuario (ya filtrada y con PII enmascarado):")
             appendLine(sanitizedPrompt)
+            if (conversationHistoryContext.isNotBlank()) {
+                appendLine()
+                appendLine("Historial reciente de esta conversación (úsalo para resolver referencias como 'resúmelo', 'explícalo mejor' o 'dame el resumen'):")
+                appendLine(conversationHistoryContext.take((safeContextCap / 2).coerceAtLeast(600)))
+            }
             if (episodicMemoryContext.isNotBlank()) {
                 appendLine()
                 appendLine("Preferencias y memoria episódica del usuario (respétalas al responder):")
@@ -545,25 +622,74 @@ class GeminiEngine {
             if (rawJson.isBlank()) {
                 throw IllegalStateException("El modelo no devolvió JSON para la fuente solicitada.")
             }
-            val json = JSONObject(rawJson)
-            val tagsArray = json.optJSONArray("tags")
-            val tags = if (tagsArray != null) {
-                (0 until tagsArray.length())
-                    .map { tagsArray.optString(it).lowercase().trim() }
-                    .filter { it.isNotBlank() }
-            } else {
-                emptyList()
-            }
+            val cleaned = GeminiJsonSanitizer.cleanJsonPayload(rawJson)
+            val parsed = runCatching {
+                parseSynthesizedKnowledgeJson(cleaned, sourceOrTopic, preferredCategory, engineLabel)
+            }.getOrNull()
+            if (parsed != null) return@runWithFallback parsed
 
-            SynthesizedKnowledge(
-                title = json.getString("title").trim(),
-                category = KnowledgeCategory.fromString(json.optString("category", "TECNOLOGIA")),
-                summary = json.getString("summary").trim(),
-                body = json.getString("body").trim(),
-                tags = tags.ifEmpty { listOf("online", "indexado") },
-                engineUsed = engineLabel
-            )
+            // Automatic single retry asking for a shorter, strictly valid JSON synthesis on truncation/EOF
+            val shortPrompt = buildString {
+                appendLine("Reintento compacto. Responde SOLO con un objeto JSON válido (sin texto extra ni markdown).")
+                appendLine("Claves obligatorias: title, category (CIENCIA|HISTORIA|DERECHO|TECNOLOGIA|SALUD|IDIOMAS), summary (1 frase), body (máximo 80 palabras), tags (3 palabras clave).")
+                appendLine("Tema: $sourceOrTopic")
+                if (extractedContent.isNotBlank()) {
+                    appendLine("Extracto: ${extractedContent.take(1200)}")
+                }
+            }
+            val retryBuffer = StringBuilder()
+            runCatching {
+                model.generateContentStream(shortPrompt).collect { chunk ->
+                    retryBuffer.append(chunk.text.orEmpty())
+                }
+            }
+            val retryRaw = retryBuffer.toString()
+            val retryCleaned = GeminiJsonSanitizer.cleanJsonPayload(retryRaw)
+            runCatching {
+                parseSynthesizedKnowledgeJson(retryCleaned, sourceOrTopic, preferredCategory, engineLabel)
+            }.getOrElse {
+                Log.w(TAG, "JSON malformado/truncado tras reintento; guardando en modo degradado de texto plano.")
+                GeminiJsonSanitizer.buildDegradedKnowledge(
+                    rawText = retryRaw.ifBlank { rawJson },
+                    sourceOrTopic = sourceOrTopic,
+                    preferredCategory = preferredCategory,
+                    engineLabel = engineLabel
+                )
+            }
         }
+    }
+
+    private fun parseSynthesizedKnowledgeJson(
+        cleanedJson: String,
+        sourceOrTopic: String,
+        preferredCategory: KnowledgeCategory?,
+        engineLabel: String
+    ): SynthesizedKnowledge {
+        val json = JSONObject(cleanedJson)
+        val tagsArray = json.optJSONArray("tags")
+        val tags = if (tagsArray != null) {
+            (0 until tagsArray.length())
+                .map { tagsArray.optString(it).lowercase().trim() }
+                .filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
+        val title = json.optString("title").trim().ifBlank { sourceOrTopic.take(80) }
+        val summary = json.optString("summary").trim()
+        val body = json.optString("body").trim()
+        if (body.isBlank() && summary.isBlank()) {
+            throw org.json.JSONException("JSON truncado sin campo body/summary.")
+        }
+        return SynthesizedKnowledge(
+            title = title,
+            category = KnowledgeCategory.fromString(
+                json.optString("category", preferredCategory?.name ?: "TECNOLOGIA")
+            ),
+            summary = summary.ifBlank { body.take(200) },
+            body = body.ifBlank { summary },
+            tags = tags.ifEmpty { listOf("online", "indexado") },
+            engineUsed = engineLabel
+        )
     }
 
     suspend fun planHarvestSubtopics(
@@ -588,7 +714,9 @@ class GeminiEngine {
             if (rawJson.isBlank()) {
                 throw IllegalStateException("No se pudo planificar la lista de subtemas (respuesta JSON vacía).")
             }
-            val json = JSONObject(rawJson)
+            val cleaned = GeminiJsonSanitizer.cleanJsonPayload(rawJson)
+            val json = runCatching { JSONObject(cleaned) }.getOrNull()
+                ?: return@runWithFallback KnowledgeCategory.TECNOLOGIA to listOf(topicOrCategory)
             val cat = KnowledgeCategory.fromString(json.optString("category", "TECNOLOGIA"))
             val arr = json.optJSONArray("subtopics")
             val items = if (arr != null) {
@@ -627,7 +755,8 @@ class GeminiEngine {
             if (rawJson.isBlank()) {
                 throw IllegalStateException("El modelo no devolvió la definición JSON de la herramienta.")
             }
-            val json = JSONObject(rawJson)
+            val cleaned = GeminiJsonSanitizer.cleanJsonPayload(rawJson)
+            val json = JSONObject(cleaned)
             val inputsArr = json.optJSONArray("inputs")
             val inputs = if (inputsArr != null) {
                 (0 until inputsArr.length()).mapNotNull { idx ->

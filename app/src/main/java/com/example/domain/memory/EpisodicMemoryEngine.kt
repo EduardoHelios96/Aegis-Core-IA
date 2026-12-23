@@ -135,19 +135,17 @@ object EpisodicMemoryEngine {
     fun formatRelevantContext(
         memories: List<EpisodicMemoryUi>,
         prompt: String,
-        maxItems: Int = 6
+        maxItems: Int = 6,
+        userTwinTags: Set<String> = emptySet(),
+        maxChars: Int = 680
     ): String {
-        if (memories.isEmpty()) return ""
-        val qTokens = CompressionUtil.tokenize(prompt).toSet()
-        val ranked = memories.sortedByDescending { mem ->
-            val prefBoost = if (mem.category == EpisodicCategory.PREFERENCIA) 3.0 else 0.0
-            val profileBoost = if (mem.category == EpisodicCategory.PERFIL) 2.0 else 0.0
-            val mTokens = CompressionUtil.tokenize("${mem.keyLabel} ${mem.factText}")
-            val overlap = mTokens.count { it in qTokens } * 2.5
-            prefBoost + profileBoost + overlap
-        }.take(maxItems)
-
-        return ranked.joinToString("\n") { "- [${it.category.displayName}] ${it.factText}" }
+        return EpisodicMemoryGraph.buildAdaptiveContext(
+            memories = memories,
+            prompt = prompt,
+            userTwinTags = userTwinTags,
+            maxItems = maxItems,
+            maxChars = maxChars
+        ).promptText
     }
 
     fun prefersShortAnswers(memories: List<EpisodicMemoryUi>): Boolean {

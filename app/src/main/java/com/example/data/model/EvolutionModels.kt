@@ -1,65 +1,147 @@
 package com.example.data.model
 
 /**
- * Cognitive evolution stages (Digimon-inspired progression) for Aegis Core.
- * Each stage unlocks subtle geometric upgrades in the animated HUD orb.
+ * Visual cognitive evolution ranks (no fixed Nv. 5 cap) for Aegis Core.
+ * Continuous sublevels advance via exponential XP: XP required for next level = 100 * level^2.
+ * Beyond level 100, the companion ascends in Prestige tiers inside Singularidad.
  */
 enum class EvolutionStage(
+    val rankOrder: Int,
     val level: Int,
     val title: String,
-    val stageName: String,
-    val minXp: Int,
+    val minLevel: Int,
+    val maxLevel: Int?,
     val geometryHint: String
 ) {
-    NUCLEO(
+    INICIADO(
+        rankOrder = 1,
         level = 1,
-        title = "Núcleo",
-        stageName = "Nv. 1 Núcleo",
-        minXp = 0,
+        title = "Iniciado",
+        minLevel = 1,
+        maxLevel = 2,
         geometryHint = "Hexágono base y 2 arcos concéntricos"
     ),
-    COGNITIVO(
-        level = 2,
-        title = "Cognitivo",
-        stageName = "Nv. 2 Cognitivo",
-        minXp = 100,
-        geometryHint = "Anillo orbital dual y nodos sinápticos"
-    ),
     ANALISTA(
+        rankOrder = 2,
         level = 3,
         title = "Analista",
-        stageName = "Nv. 3 Analista",
-        minXp = 250,
-        geometryHint = "Retícula octagonal y pulso armónico"
+        minLevel = 3,
+        maxLevel = 4,
+        geometryHint = "Anillo orbital dual y nodos sinápticos"
     ),
     TACTICO(
-        level = 4,
+        rankOrder = 3,
+        level = 5,
         title = "Táctico",
-        stageName = "Nv. 4 Táctico",
-        minXp = 500,
+        minLevel = 5,
+        maxLevel = 7,
+        geometryHint = "Retícula octagonal y pulso armónico"
+    ),
+    ESTRATEGA(
+        rankOrder = 4,
+        level = 8,
+        title = "Estratega",
+        minLevel = 8,
+        maxLevel = 12,
+        geometryHint = "Corona cuádruple y enlaces de fase"
+    ),
+    ARQUITECTO(
+        rankOrder = 5,
+        level = 13,
+        title = "Arquitecto",
+        minLevel = 13,
+        maxLevel = 20,
         geometryHint = "Estrella geométrica y triple corona orbital"
     ),
     SOBERANO(
-        level = 5,
+        rankOrder = 6,
+        level = 21,
         title = "Soberano",
-        stageName = "Nv. 5 Soberano",
-        minXp = 900,
+        minLevel = 21,
+        maxLevel = 35,
         geometryHint = "Núcleo soberano con corona sináptica completa"
+    ),
+    SINGULARIDAD(
+        rankOrder = 7,
+        level = 36,
+        title = "Singularidad",
+        minLevel = 36,
+        maxLevel = null,
+        geometryHint = "Celosía cuántica de singularidad y prestigio continuo"
     );
 
+    val stageName: String
+        get() = formatLabel(minLevel)
+
+    val minXp: Long
+        get() = xpThresholdForLevel(minLevel)
+
     companion object {
-        fun forXp(xpTotal: Int): EvolutionStage {
-            val safeXp = xpTotal.coerceAtLeast(0)
-            return entries.lastOrNull { safeXp >= it.minXp } ?: NUCLEO
+        const val LEVELS_PER_PRESTIGE = 100
+
+        /**
+         * Cumulative XP threshold required to reach [level] (level 1 starts at 0 XP).
+         * Uses exact exponential curve: XP requerida = 100 * (nivel - 1)^2, so reaching
+         * Nv. 2 requires 100 XP, Nv. 3 = 400 XP, Nv. 4 = 900 XP, Nv. 5 = 1,600 XP, etc.
+         */
+        fun xpThresholdForLevel(level: Int): Long {
+            val safe = level.coerceAtLeast(1)
+            val prev = (safe - 1).toLong()
+            return 100L * prev * prev
+        }
+
+        /**
+         * Exact prompt formula for next-level milestone: 100 * level^2.
+         */
+        fun xpRequiredForNextLevel(currentLevel: Int): Long {
+            val safe = currentLevel.coerceAtLeast(1).toLong()
+            return 100L * safe * safe
+        }
+
+        /**
+         * Resolves continuous unbounded level from total XP without a fixed Nv. 5 cap.
+         */
+        fun levelForXp(xpTotal: Int): Int {
+            val safeXp = xpTotal.coerceAtLeast(0).toLong()
+            var level = kotlin.math.sqrt(safeXp.toDouble() / 100.0).toInt() + 1
+            while (xpThresholdForLevel(level + 1) <= safeXp) level++
+            while (level > 1 && xpThresholdForLevel(level) > safeXp) level--
+            return level.coerceAtLeast(1)
+        }
+
+        fun prestigeForLevel(level: Int): Int {
+            val safe = level.coerceAtLeast(1)
+            return ((safe - 1) / LEVELS_PER_PRESTIGE)
+        }
+
+        fun sublevelInPrestige(level: Int): Int {
+            val safe = level.coerceAtLeast(1)
+            return ((safe - 1) % LEVELS_PER_PRESTIGE) + 1
         }
 
         fun forLevel(level: Int): EvolutionStage {
-            return entries.firstOrNull { it.level == level }
-                ?: if (level > SOBERANO.level) SOBERANO else NUCLEO
+            val safe = level.coerceAtLeast(1)
+            return entries.lastOrNull { safe >= it.minLevel } ?: INICIADO
+        }
+
+        fun forXp(xpTotal: Int): EvolutionStage {
+            return forLevel(levelForXp(xpTotal))
         }
 
         fun nextAfter(stage: EvolutionStage): EvolutionStage? {
-            return entries.firstOrNull { it.level == stage.level + 1 }
+            return entries.firstOrNull { it.rankOrder == stage.rankOrder + 1 }
+        }
+
+        fun formatLabel(level: Int): String {
+            val safe = level.coerceAtLeast(1)
+            val rank = forLevel(safe)
+            val prestige = prestigeForLevel(safe)
+            val sub = sublevelInPrestige(safe)
+            return if (prestige > 0) {
+                "P$prestige · Nv. $sub ${rank.title}"
+            } else {
+                "Nv. $safe ${rank.title}"
+            }
         }
     }
 }
@@ -85,7 +167,7 @@ data class EvolutionLogEntry(
 data class EvolutionStateUi(
     val xpTotal: Int = 0,
     val level: Int = 1,
-    val stageName: String = EvolutionStage.NUCLEO.stageName,
+    val stageName: String = EvolutionStage.formatLabel(1),
     val knowledgeCreated: Int = 0,
     val knowledgeMerged: Int = 0,
     val offlineHits: Int = 0,
@@ -98,13 +180,20 @@ data class EvolutionStateUi(
 ) {
     val stage: EvolutionStage get() = EvolutionStage.forLevel(level)
     val nextStage: EvolutionStage? get() = EvolutionStage.nextAfter(stage)
-    val xpIntoStage: Int get() = (xpTotal - stage.minXp).coerceAtLeast(0)
-    val xpSpanForNext: Int
-        get() = nextStage?.let { (it.minXp - stage.minXp).coerceAtLeast(1) } ?: 1
+    val prestige: Int get() = EvolutionStage.prestigeForLevel(level)
+    val sublevel: Int get() = EvolutionStage.sublevelInPrestige(level)
+    val currentLevelBaseXp: Long get() = EvolutionStage.xpThresholdForLevel(level)
+    val nextLevelTargetXp: Long get() = EvolutionStage.xpRequiredForNextLevel(level)
+    val xpIntoCurrentLevel: Long get() = (xpTotal.toLong() - currentLevelBaseXp).coerceAtLeast(0L)
+    val xpSpanForNextLevel: Long get() = (nextLevelTargetXp - currentLevelBaseXp).coerceAtLeast(1L)
     val progressFraction: Float
-        get() = if (nextStage == null) 1f else (xpIntoStage.toFloat() / xpSpanForNext.toFloat()).coerceIn(0f, 1f)
+        get() = (xpIntoCurrentLevel.toFloat() / xpSpanForNextLevel.toFloat()).coerceIn(0f, 1f)
+    val xpRemainingForNextLevel: Long
+        get() = (nextLevelTargetXp - xpTotal.toLong()).coerceAtLeast(0L)
     val xpRemainingForNext: Int
-        get() = nextStage?.let { (it.minXp - xpTotal).coerceAtLeast(0) } ?: 0
+        get() = nextStage?.let { (it.minXp - xpTotal.toLong()).coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() }
+            ?: xpRemainingForNextLevel.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    val displayRankLabel: String get() = EvolutionStage.formatLabel(level)
 }
 
 enum class ResponseStylePref(val label: String, val promptHint: String) {

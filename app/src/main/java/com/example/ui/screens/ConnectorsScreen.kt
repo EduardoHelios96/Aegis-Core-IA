@@ -32,6 +32,8 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -43,19 +45,34 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.AegisDatabase
+import com.example.domain.security.CryptoAuditChain
+import com.example.domain.security.CryptoChainVerification
+import com.example.service.WhatsAppNotificationListener
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.example.data.model.AuditDecision
 import com.example.data.model.AuditLogUi
 import com.example.data.model.ConnectorStateUi
@@ -95,6 +112,36 @@ fun ConnectorsScreen(
     onTestRead: (ConnectorType) -> Unit,
     onTestWrite: (ConnectorType) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var waListenerEnabled by remember { mutableStateOf(WhatsAppNotificationListener.isEnabled(context)) }
+    val cryptoChain = remember(context) {
+        CryptoAuditChain(AegisDatabase.getInstance(context).cryptoAuditDao())
+    }
+    var chainStatus by remember { mutableStateOf<CryptoChainVerification?>(null) }
+    val recentWaMessages by remember(context) {
+        AegisDatabase.getInstance(context).whatsAppMessageDao().observeRecent(limit = 60)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val waTodayCount = remember(recentWaMessages) {
+        val start = WhatsAppNotificationListener.startOfTodayMs()
+        recentWaMessages.count { it.timestampMs >= start }
+    }
+
+    LaunchedEffect(auditLogs.size) {
+        chainStatus = withContext(Dispatchers.IO) { cryptoChain.verifyAll() }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                waListenerEnabled = WhatsAppNotificationListener.isEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var auditFilter by remember { mutableStateOf(AuditFilter.ALL) }
     val filteredLogs = remember(auditLogs, auditFilter) {
         when (auditFilter) {
@@ -172,11 +219,83 @@ fun ConnectorsScreen(
             items(connectors, key = { it.type.name }) { connector ->
                 ConnectorCard(
                     state = connector,
+                    waListenerEnabled = waListenerEnabled,
+                    waTodayCount = waTodayCount,
+                    onOpenWaListenerSettings = { WhatsAppNotificationListener.openSettings(context) },
                     onToggleConnected = { onToggleConnected(connector.type, it) },
                     onChangePermission = { onChangePermission(connector.type, it) },
                     onTestRead = { onTestRead(connector.type) },
                     onTestWrite = { onTestWrite(connector.type) }
                 )
+            }
+
+            // Cryptographic Audit Chain Verification Card
+            item {
+                val status = chainStatus
+                val isOk = status?.isValid != false
+                val accent = if (isOk) NeuralEmerald else ThreatCrimson
+                AegisCard(borderColor = accent.copy(alpha = 0.45f)) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Auditoría Criptográfica SHA-256",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = TextPrimary
+                                )
+                            }
+                            StatusPill(
+                                label = if (isOk) "INTACTA" else "ALTERADA",
+                                accent = accent
+                            )
+                        }
+                        Text(
+                            text = status?.summary ?: "Verificando cadena de hashes…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        if (status != null) {
+                            Text(
+                                text = "Tip: ${status.tipHash.take(16)}…${status.tipHash.takeLast(8)} · Bloques: ${status.totalEntries}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AegisCyan
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    chainStatus = withContext(Dispatchers.IO) { cryptoChain.verifyAll() }
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("verify_crypto_chain_button"),
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = "Verificar cadena SHA-256",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accent
+                            )
+                        }
+                    }
+                }
             }
 
             // Audit Log header
@@ -250,6 +369,9 @@ fun ConnectorsScreen(
 @Composable
 private fun ConnectorCard(
     state: ConnectorStateUi,
+    waListenerEnabled: Boolean,
+    waTodayCount: Int,
+    onOpenWaListenerSettings: () -> Unit,
     onToggleConnected: (Boolean) -> Unit,
     onChangePermission: (PermissionMode) -> Unit,
     onTestRead: () -> Unit,
@@ -384,6 +506,81 @@ private fun ConnectorCard(
                                     maxLines = 1
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            if (state.type == ConnectorType.WHATSAPP) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (waListenerEnabled) NeuralEmerald.copy(alpha = 0.08f) else GuardAmber.copy(alpha = 0.08f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (waListenerEnabled) NeuralEmerald.copy(alpha = 0.35f) else GuardAmber.copy(alpha = 0.35f)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.NotificationsActive,
+                                    contentDescription = null,
+                                    tint = if (waListenerEnabled) NeuralEmerald else GuardAmber,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (waListenerEnabled) {
+                                        "Acceso a notificaciones: ACTIVO"
+                                    } else {
+                                        "Acceso a notificaciones: NO HABILITADO"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (waListenerEnabled) NeuralEmerald else GuardAmber,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            Text(
+                                text = "Hoy: $waTodayCount",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextPrimary
+                            )
+                        }
+                        Text(
+                            text = "Lee notificaciones entrantes de WhatsApp y WhatsApp Business estrictamente en Room local.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                        OutlinedButton(
+                            onClick = onOpenWaListenerSettings,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("whatsapp_listener_settings_button"),
+                            border = BorderStroke(
+                                1.dp,
+                                if (waListenerEnabled) NeuralEmerald.copy(alpha = 0.5f) else AegisCyan.copy(alpha = 0.6f)
+                            )
+                        ) {
+                            Text(
+                                text = if (waListenerEnabled) {
+                                    "Gestionar acceso en Ajustes"
+                                } else {
+                                    "Activar lectura real (Ajustes)"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (waListenerEnabled) NeuralEmerald else AegisCyan
+                            )
                         }
                     }
                 }

@@ -23,6 +23,10 @@ object CompressionUtil {
         "para", "con", "no", "una", "su", "al", "lo", "como", "mas", "pero", "sus", "le",
         "ya", "o", "este", "si", "porque", "esta", "entre", "cuando", "muy", "sin", "sobre",
         "es", "son", "me", "mi", "tu", "te", "qué", "cómo", "cuál", "cuáles", "dónde",
+        "que", "cual", "cuales", "como", "donde", "quien", "quienes", "cuanto", "cuanta",
+        "cuantos", "cuantas", "nombre", "llamas", "llamo", "eres", "soy", "dices", "dijiste",
+        "resumen", "resumelo", "resumeme", "resumir", "explicalo", "explicar", "mejor",
+        "detalles", "detalle", "anterior", "antes", "ultimo", "ultima", "mas", "menos",
         "todo", "todos", "toda", "todas", "algo", "nada", "unos", "unas", "ese", "esa",
         "eso", "esto", "estos", "estas", "aqui", "alli", "alla", "hay", "fue", "era",
         "ser", "estar", "esta", "estan", "tener", "tiene", "tienen", "hacer", "hace",
@@ -166,6 +170,47 @@ object CompressionUtil {
         // Coverage factor rewards docs matching most meaningful query terms
         val coverage = matchedQueryTerms.toDouble() / qTokens.size.toDouble()
         return if (matchedQueryTerms == 0) 0.0 else score * (0.45 + 0.55 * coverage)
+    }
+
+    /**
+     * Prevents spurious single-word FTS5 hits: requires at least 2 distinct relevant query
+     * tokens matching the article, OR a strong direct title match when the query is 1 token
+     * (or explicitly matches the article title word-boundary).
+     */
+    fun hasMinimumLocalMatch(
+        query: String,
+        title: String,
+        tagsCsv: String,
+        indexTokens: String,
+        summary: String,
+        score: Double
+    ): Boolean {
+        if (score < MIN_RELEVANCE_THRESHOLD) return false
+        val qTokens = tokenize(query).distinct()
+        if (qTokens.isEmpty()) return false
+
+        val titleNorm = normalizeText(title)
+        val tagsNorm = normalizeText(tagsCsv)
+        val summaryNorm = normalizeText(summary)
+        val docTokens = indexTokens.split(" ").filter { it.isNotBlank() }
+
+        var matchedCount = 0
+        var titleMatchedCount = 0
+        for (qt in qTokens) {
+            val inTitle = phraseContainsWord(titleNorm, qt)
+            val inTags = phraseContainsWord(tagsNorm, qt)
+            val inSummary = phraseContainsWord(summaryNorm, qt)
+            val inBody = docTokens.any { tokensMatch(qt, it) }
+            if (inTitle) titleMatchedCount++
+            if (inTitle || inTags || inSummary || inBody) matchedCount++
+        }
+
+        if (matchedCount >= 2) return true
+        // Single-token queries must match the title directly (strong exact title match)
+        if (qTokens.size == 1 && titleMatchedCount >= 1) return true
+        // Multi-token queries with only 1 match require an unambiguous strong title hit
+        val normalizedQuery = normalizeText(query).trim()
+        return normalizedQuery.length >= 4 && titleNorm.contains(normalizedQuery)
     }
 
     const val MIN_RELEVANCE_THRESHOLD: Double = 2.6

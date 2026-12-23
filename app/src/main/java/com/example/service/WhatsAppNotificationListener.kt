@@ -1,0 +1,183 @@
+package com.example.service
+
+import android.app.Notification
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import com.example.data.local.AegisDatabase
+import com.example.data.local.WhatsAppMessageEntity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.security.MessageDigest
+import java.util.Calendar
+
+/**
+ * Real local-only WhatsApp / WhatsApp Business Notification Listener.
+ * Captures incoming message notifications strictly on-device into Room (`whatsapp_messages`).
+ * Never transmits notification contents to external servers automatically.
+ */
+class WhatsAppNotificationListener : NotificationListenerService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var lastPruneMs: Long = 0L
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        val statusBar = sbn ?: return
+        val pkg = statusBar.packageName ?: return
+        if (pkg !in SUPPORTED_PACKAGES) return
+
+        val notification = statusBar.notification ?: return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+        val extras = notification.extras ?: return
+        val parsed = extractMessageFromExtras(extras) ?: return
+
+        val timestamp = statusBar.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val dedupKey = buildDedupKey(
+            packageName = pkg,
+            chatTitle = parsed.chatTitle,
+            sender = parsed.sender,
+            body = parsed.body,
+            timestampMs = timestamp
+        )
+
+        val entity = WhatsAppMessageEntity(
+            sender = parsed.sender.take(120),
+            chatTitle = parsed.chatTitle.take(140),
+            body = parsed.body.take(1200),
+            packageName = pkg,
+            timestampMs = timestamp,
+            dedupKey = dedupKey
+        )
+
+        serviceScope.launch {
+            runCatching {
+                val dao = AegisDatabase.getInstance(applicationContext).whatsAppMessageDao()
+                dao.insertIgnore(entity)
+                val now = System.currentTimeMillis()
+                if (now - lastPruneMs >= PRUNE_INTERVAL_MS) {
+                    lastPruneMs = now
+                    dao.pruneOlderThan(now - RETENTION_MS)
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private data class ParsedWhatsAppMessage(
+        val sender: String,
+        val chatTitle: String,
+        val body: String
+    )
+
+    private fun extractMessageFromExtras(extras: Bundle): ParsedWhatsAppMessage? {
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        val plainText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+
+        // Prefer the latest entry from MessagingStyle bundles when available
+        val messagesArray = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+                ?.mapNotNull { it as? Bundle }
+                ?.toTypedArray()
+        }
+
+        if (!messagesArray.isNullOrEmpty()) {
+            val latest = messagesArray.lastOrNull()
+            val msgText = latest?.getCharSequence("text")?.toString()?.trim().orEmpty()
+            val msgSender = latest?.getCharSequence("sender")?.toString()?.trim().orEmpty()
+            if (isUsefulBody(msgText)) {
+                val chat = convTitle.ifBlank { rawTitle }.ifBlank { "WhatsApp" }
+                val sender = msgSender.ifBlank { rawTitle }.ifBlank { chat }
+                return ParsedWhatsAppMessage(sender = sender, chatTitle = chat, body = msgText)
+            }
+        }
+
+        val body = bigText.ifBlank { plainText }
+        if (!isUsefulBody(body)) return null
+
+        val chat = convTitle.ifBlank { rawTitle }.ifBlank { "WhatsApp" }
+        val sender = rawTitle.ifBlank { chat }
+        return ParsedWhatsAppMessage(sender = sender, chatTitle = chat, body = body)
+    }
+
+    companion object {
+        val SUPPORTED_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
+        private const val RETENTION_MS = 7L * 24L * 60L * 60L * 1000L
+        private const val PRUNE_INTERVAL_MS = 60L * 60L * 1000L
+
+        private val ignoredSummaryRegex = Regex(
+            "(?i)^(\\d+\\s+(new\\s+)?messages?|\\d+\\s+mensajes?(\\s+nuevos?)?|" +
+                "checking for new messages.*|buscando nuevos mensajes.*|" +
+                "whatsapp web.*|llamada\\s+.*|incoming\\s+(voice|video)\\s+call.*|" +
+                "ongoing\\s+(voice|video)\\s+call.*|backup\\s+in\\s+progress.*|" +
+                "copia\\s+de\\s+seguridad.*|mensaje\\s+eliminado|this\\s+message\\s+was\\s+deleted)$"
+        )
+
+        fun isUsefulBody(body: String): Boolean {
+            val clean = body.trim()
+            if (clean.length < 2) return false
+            return !ignoredSummaryRegex.matches(clean)
+        }
+
+        fun buildDedupKey(
+            packageName: String,
+            chatTitle: String,
+            sender: String,
+            body: String,
+            timestampMs: Long
+        ): String {
+            // Bucket into 15-second windows to deduplicate Android notification re-posts cleanly
+            val bucket = timestampMs / 15_000L
+            val raw = "$packageName|${chatTitle.lowercase().trim()}|${sender.lowercase().trim()}|${body.lowercase().trim()}|$bucket"
+            val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }.take(32)
+        }
+
+        fun startOfTodayMs(): Long {
+            val cal = Calendar.getInstance()
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            return cal.timeInMillis
+        }
+
+        fun isEnabled(context: Context): Boolean {
+            val flat = Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            ) ?: return false
+            val target = ComponentName(context, WhatsAppNotificationListener::class.java).flattenToString()
+            return flat.split(':').any { entry ->
+                entry.equals(target, ignoreCase = true) ||
+                    entry.contains(WhatsAppNotificationListener::class.java.name)
+            }
+        }
+
+        fun openSettings(context: Context) {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+        }
+    }
+}

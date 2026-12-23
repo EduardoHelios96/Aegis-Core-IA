@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
@@ -162,7 +163,11 @@ fun ExecutionPlanCard(
         color = accent.copy(alpha = 0.06f),
         border = BorderStroke(0.8.dp, accent.copy(alpha = 0.28f))
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .animateContentSize()
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

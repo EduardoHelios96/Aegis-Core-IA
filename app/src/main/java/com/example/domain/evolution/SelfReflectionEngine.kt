@@ -78,11 +78,13 @@ class SelfReflectionEngine(
             it.content.contains("No encontré una coincidencia", ignoreCase = true) ||
                 it.content.contains("sin coincidencias", ignoreCase = true)
         }
-        val duplicateCandidates = findMergeCandidates(articles)
-        val existingPendingTitles = proposalDao.getAllOnce()
+        val allProposals = proposalDao.getAllOnce()
+        val existingPendingTitles = allProposals
             .filter { it.status == ProposalStatus.PENDING.name }
             .map { it.title.lowercase() }
             .toSet()
+        val excludedMergePairs = extractExcludedMergePairs(allProposals, synapseDao.getAllOnce())
+        val duplicateCandidates = findMergeCandidates(articles, excludedPairs = excludedMergePairs)
 
         val createdProposals = mutableListOf<EvolutionProposalEntity>()
 
@@ -126,18 +128,20 @@ class SelfReflectionEngine(
             }
         }
 
-        // Proposal 2: Near-duplicate knowledge merge opportunity
+        // Proposal 2: Near-duplicate knowledge merge opportunity (strictly idempotent per pair)
         if (duplicateCandidates.isNotEmpty() && existingPendingTitles.none { it.contains("consolidar") }) {
             val samplePair = duplicateCandidates.first()
+            val pairKey = synapseId(samplePair.first.id, samplePair.second.id)
             val payload = JSONObject()
                 .put("target", "MERGE_HINT")
                 .put("articleA", samplePair.first.id)
                 .put("articleB", samplePair.second.id)
+                .put("pairKey", pairKey)
             createdProposals.add(
                 EvolutionProposalEntity(
-                    id = "prop_merge_${now}_3",
-                    title = "Consolidar ${duplicateCandidates.size} pares de fichas similares",
-                    rationale = "Ejemplo detectado: «${samplePair.first.title}» y «${samplePair.second.title}» comparten alta similitud léxica. Al aprobar se elevará su vínculo sináptico y se marcará revisión.",
+                    id = "prop_merge_${pairKey}_$now",
+                    title = "Consolidar «${samplePair.first.title.take(36)}»",
+                    rationale = "Fusión real entre «${samplePair.first.title}» y «${samplePair.second.title}» (${duplicateCandidates.size} par(es) pendiente(s)). Al aprobar se combinará el texto único, se archivará la copia secundaria y se incrementará el contador de fusiones.",
                     kind = ProposalKind.MERGE_KNOWLEDGE.name,
                     payloadJson = payload.toString(),
                     status = ProposalStatus.PENDING.name,
@@ -265,13 +269,73 @@ class SelfReflectionEngine(
                 val idB = payload.optLong("articleB", -1L)
                 if (idA > 0 && idB > 0 && idA != idB) {
                     val synId = synapseId(idA, idB)
-                    val prev = synapseDao.getForArticle(idA).firstOrNull { it.id == synId }
-                    snapshotJson = JSONObject()
-                        .put("target", "SYNAPSE")
-                        .put("id", synId)
-                        .put("hadPrevious", prev != null)
-                        .put("strength", prev?.strength?.toDouble() ?: 0.0)
-                        .toString()
+                    val prevSyn = synapseDao.getForArticle(idA).firstOrNull { it.id == synId }
+                    val artA = knowledgeDao.getById(idA)
+                    val artB = knowledgeDao.getById(idB)
+
+                    if (artA != null && artB != null && artA.mergedIntoId == 0L && artB.mergedIntoId == 0L) {
+                        val primary = if (artA.originalBytes >= artB.originalBytes || artA.isSeed) artA else artB
+                        val secondary = if (primary.id == artA.id) artB else artA
+
+                        val snapObj = JSONObject()
+                            .put("target", "MERGE_ARTICLES")
+                            .put("synId", synId)
+                            .put("hadPreviousSyn", prevSyn != null)
+                            .put("prevStrength", prevSyn?.strength?.toDouble() ?: 0.0)
+                            .put("primaryId", primary.id)
+                            .put("primaryCompressed", primary.compressedPayloadBase64)
+                            .put("primarySummary", primary.summary)
+                            .put("primaryTags", primary.tagsCsv)
+                            .put("primaryTokens", primary.searchTokens)
+                            .put("primaryOrigBytes", primary.originalBytes)
+                            .put("primaryCompBytes", primary.compressedBytes)
+                            .put("primaryRatio", primary.compressionRatioPercent)
+                            .put("primaryVersion", primary.version)
+                            .put("primaryReviewed", primary.reviewed)
+                            .put("secondaryId", secondary.id)
+                            .put("secondaryMergedInto", secondary.mergedIntoId)
+                            .put("secondaryReviewed", secondary.reviewed)
+                        snapshotJson = snapObj.toString()
+
+                        val primaryBody = CompressionUtil.decompress(primary.compressedPayloadBase64).trim()
+                        val secondaryBody = CompressionUtil.decompress(secondary.compressedPayloadBase64).trim()
+                        val mergedBody = mergeUniqueParagraphs(primaryBody, secondaryBody, secondary.title)
+                        val bundle = CompressionUtil.compress(mergedBody)
+                        val mergedTags = (primary.tagsCsv.split(",") + secondary.tagsCsv.split(",") + listOf("fusionada"))
+                            .map { it.trim().lowercase() }
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                            .take(12)
+                        val mergedTokens = CompressionUtil.buildIndexString(primary.title, primary.summary, mergedBody, mergedTags)
+                        knowledgeDao.update(
+                            primary.copy(
+                                compressedPayloadBase64 = bundle.base64Data,
+                                originalBytes = bundle.originalBytes,
+                                compressedBytes = bundle.compressedBytes,
+                                compressionRatioPercent = bundle.ratioPercent,
+                                tagsCsv = mergedTags.joinToString(","),
+                                searchTokens = mergedTokens,
+                                version = primary.version + 1,
+                                confidenceScore = maxOf(primary.confidenceScore, secondary.confidenceScore, 0.88f).coerceAtMost(0.99f),
+                                reviewed = true,
+                                updatedAtMs = now
+                            )
+                        )
+                        knowledgeDao.update(
+                            secondary.copy(
+                                mergedIntoId = primary.id,
+                                reviewed = true,
+                                updatedAtMs = now
+                            )
+                        )
+                    } else {
+                        snapshotJson = JSONObject()
+                            .put("target", "SYNAPSE")
+                            .put("id", synId)
+                            .put("hadPrevious", prevSyn != null)
+                            .put("strength", prevSyn?.strength?.toDouble() ?: 0.0)
+                            .toString()
+                    }
                     synapseDao.upsertAll(
                         listOf(
                             KnowledgeSynapseEntity(
@@ -279,7 +343,7 @@ class SelfReflectionEngine(
                                 sourceArticleId = minOf(idA, idB),
                                 targetArticleId = maxOf(idA, idB),
                                 strength = 0.96f,
-                                reasonLabel = "Vínculo aprobado",
+                                reasonLabel = "Fusión aprobada",
                                 updatedAtMs = now
                             )
                         )
@@ -347,6 +411,46 @@ class SelfReflectionEngine(
                     val prevConf = o.optDouble("conf", 0.7).toFloat()
                     val art = knowledgeDao.getById(id) ?: continue
                     knowledgeDao.update(art.copy(confidenceScore = prevConf, updatedAtMs = System.currentTimeMillis()))
+                }
+            }
+            "MERGE_ARTICLES" -> {
+                val primaryId = snap.optLong("primaryId", -1L)
+                val secondaryId = snap.optLong("secondaryId", -1L)
+                if (primaryId > 0) {
+                    knowledgeDao.getById(primaryId)?.let { art ->
+                        knowledgeDao.update(
+                            art.copy(
+                                compressedPayloadBase64 = snap.optString("primaryCompressed", art.compressedPayloadBase64),
+                                summary = snap.optString("primarySummary", art.summary),
+                                tagsCsv = snap.optString("primaryTags", art.tagsCsv),
+                                searchTokens = snap.optString("primaryTokens", art.searchTokens),
+                                originalBytes = snap.optInt("primaryOrigBytes", art.originalBytes),
+                                compressedBytes = snap.optInt("primaryCompBytes", art.compressedBytes),
+                                compressionRatioPercent = snap.optInt("primaryRatio", art.compressionRatioPercent),
+                                version = snap.optInt("primaryVersion", art.version),
+                                reviewed = snap.optBoolean("primaryReviewed", false),
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+                if (secondaryId > 0) {
+                    knowledgeDao.getById(secondaryId)?.let { art ->
+                        knowledgeDao.update(
+                            art.copy(
+                                mergedIntoId = snap.optLong("secondaryMergedInto", 0L),
+                                reviewed = snap.optBoolean("secondaryReviewed", false),
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+                val synId = snap.optString("synId")
+                if (snap.optBoolean("hadPreviousSyn", false) && synId.isNotBlank()) {
+                    val prevStrength = snap.optDouble("prevStrength", 0.5).toFloat()
+                    synapseDao.getAllOnce().firstOrNull { it.id == synId }?.let { existing ->
+                        synapseDao.upsertAll(listOf(existing.copy(strength = prevStrength)))
+                    }
                 }
             }
             "SYNAPSE" -> {
@@ -531,21 +635,82 @@ class SelfReflectionEngine(
                 }
         }
 
+        fun extractExcludedMergePairs(
+            proposals: List<EvolutionProposalEntity>,
+            synapses: List<KnowledgeSynapseEntity>,
+            strongSynapseThreshold: Float = 0.85f
+        ): Set<String> {
+            val excluded = mutableSetOf<String>()
+            proposals.forEach { prop ->
+                if (prop.kind == ProposalKind.MERGE_KNOWLEDGE.name &&
+                    (prop.status == ProposalStatus.APPROVED.name ||
+                        prop.status == ProposalStatus.REJECTED.name ||
+                        prop.status == ProposalStatus.PENDING.name)
+                ) {
+                    val (a, b) = runCatching {
+                        val obj = JSONObject(prop.payloadJson)
+                        obj.optLong("articleA", -1L) to obj.optLong("articleB", -1L)
+                    }.getOrElse {
+                        val aMatch = Regex("\"articleA\"\\s*:\\s*(\\d+)").find(prop.payloadJson)
+                        val bMatch = Regex("\"articleB\"\\s*:\\s*(\\d+)").find(prop.payloadJson)
+                        (aMatch?.groupValues?.get(1)?.toLongOrNull() ?: -1L) to
+                            (bMatch?.groupValues?.get(1)?.toLongOrNull() ?: -1L)
+                    }
+                    if (a > 0 && b > 0 && a != b) {
+                        excluded.add(synapseId(a, b))
+                    }
+                }
+            }
+            synapses.forEach { syn ->
+                if (syn.strength >= strongSynapseThreshold ||
+                    syn.reasonLabel.contains("aprobado", ignoreCase = true) ||
+                    syn.reasonLabel.contains("fusión", ignoreCase = true)
+                ) {
+                    excluded.add(synapseId(syn.sourceArticleId, syn.targetArticleId))
+                }
+            }
+            return excluded
+        }
+
+        fun mergeUniqueParagraphs(primaryBody: String, secondaryBody: String, secondaryTitle: String): String {
+            val primaryLines = primaryBody.lines().map { it.trim() }.filter { it.isNotBlank() }
+            val existingNorm = primaryLines.map { CompressionUtil.normalizeText(it) }.toSet()
+            val extra = secondaryBody.lines()
+                .map { it.trim() }
+                .filter { line ->
+                    line.length >= 16 && CompressionUtil.normalizeText(line) !in existingNorm
+                }
+            return if (extra.isEmpty()) {
+                primaryBody
+            } else {
+                buildString {
+                    append(primaryBody.trim())
+                    appendLine()
+                    appendLine()
+                    appendLine("— Fusionado desde «$secondaryTitle»:")
+                    extra.forEach { appendLine(it) }
+                }.trim()
+            }
+        }
+
         fun findMergeCandidates(
-            articles: List<KnowledgeArticleEntity>
+            articles: List<KnowledgeArticleEntity>,
+            excludedPairs: Set<String> = emptySet()
         ): List<Pair<KnowledgeArticleEntity, KnowledgeArticleEntity>> {
             val out = mutableListOf<Pair<KnowledgeArticleEntity, KnowledgeArticleEntity>>()
-            val sample = articles.take(100)
-            for (i in 0 until sample.size) {
-                val tA = CompressionUtil.tokenize(sample[i].title).toSet()
+            val active = articles.filter { it.mergedIntoId == 0L && !it.reviewed }.take(100)
+            for (i in 0 until active.size) {
+                val tA = CompressionUtil.tokenize(active[i].title).toSet()
                 if (tA.size < 2) continue
-                for (j in i + 1 until sample.size) {
-                    val tB = CompressionUtil.tokenize(sample[j].title).toSet()
+                for (j in i + 1 until active.size) {
+                    val pairKey = synapseId(active[i].id, active[j].id)
+                    if (pairKey in excludedPairs) continue
+                    val tB = CompressionUtil.tokenize(active[j].title).toSet()
                     if (tB.size < 2) continue
                     val inter = tA.intersect(tB).size.toDouble()
                     val union = tA.union(tB).size.toDouble()
                     if (union > 0.0 && inter / union >= 0.55) {
-                        out.add(sample[i] to sample[j])
+                        out.add(active[i] to active[j])
                         if (out.size >= 5) return out
                     }
                 }
