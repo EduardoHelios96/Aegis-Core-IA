@@ -583,8 +583,7 @@ fun KnowledgeScreen(
                                                 overflow = TextOverflow.Ellipsis,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = NeuralEmerald,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1
+                                                fontWeight = FontWeight.SemiBold
                                             )
                                             Text(
                                                 text = mem.factText,
