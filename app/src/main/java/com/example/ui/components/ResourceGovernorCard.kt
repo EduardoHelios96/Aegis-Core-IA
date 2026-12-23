@@ -137,7 +137,7 @@ fun ResourceGovernorCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ResourceProfile.entries.forEach { profile ->
-                    val selected = savedConfig.profile == profile
+                    val isSelected = savedConfig.profile == profile
                     val accent = when (profile) {
                         ResourceProfile.ECO -> NeuralEmerald
                         ResourceProfile.BALANCED -> AegisCyan
@@ -149,13 +149,13 @@ fun ResourceGovernorCard(
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(12.dp))
                             .clickable(role = Role.RadioButton) { onSelectProfile(profile) }
-                            .semantics { selected = selected }
+                            .semantics { selected = isSelected }
                             .testTag("resource_profile_${profile.name.lowercase()}"),
                         shape = RoundedCornerShape(12.dp),
-                        color = if (selected) accent.copy(alpha = 0.20f) else GraphiteElevated,
+                        color = if (isSelected) accent.copy(alpha = 0.20f) else GraphiteElevated,
                         border = BorderStroke(
                             1.dp,
-                            if (selected) accent.copy(alpha = 0.85f) else StructuralBorder
+                            if (isSelected) accent.copy(alpha = 0.85f) else StructuralBorder
                         )
                     ) {
                         Row(
@@ -167,15 +167,15 @@ fun ResourceGovernorCard(
                                 Icon(
                                     imageVector = Icons.Rounded.Bolt,
                                     contentDescription = null,
-                                    tint = if (selected) accent else TextSecondary,
+                                    tint = if (isSelected) accent else TextSecondary,
                                     modifier = Modifier.size(14.dp)
                                 )
                             }
                             Text(
                                 text = profile.label,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (selected) accent else TextSecondary,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) accent else TextSecondary,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1
                             )
                         }

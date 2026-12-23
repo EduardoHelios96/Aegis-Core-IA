@@ -525,20 +525,20 @@ private fun ConnectorCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     PermissionMode.entries.forEach { mode ->
-                        val selected = state.permissionMode == mode
+                        val isSelected = state.permissionMode == mode
                         Surface(
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable(role = Role.RadioButton) { onChangePermission(mode) }
-                                .semantics { selected = selected }
+                                .semantics { selected = isSelected }
                                 .testTag("perm_${state.type.name.lowercase()}_${mode.name.lowercase()}"),
                             shape = RoundedCornerShape(10.dp),
-                            color = if (selected) permAccent.copy(alpha = 0.2f) else GraphiteElevated,
+                            color = if (isSelected) permAccent.copy(alpha = 0.2f) else GraphiteElevated,
                             border = BorderStroke(
                                 1.dp,
-                                if (selected) permAccent else StructuralBorder
+                                if (isSelected) permAccent else StructuralBorder
                             )
                         ) {
                             Box(
@@ -548,8 +548,8 @@ private fun ConnectorCard(
                                 Text(
                                     text = mode.shortLabel,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) permAccent else TextSecondary,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isSelected) permAccent else TextSecondary,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                                     maxLines = 1
                                 )
                             }
