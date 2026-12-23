@@ -32,10 +32,13 @@ object BackgroundEvolutionScheduler {
         }
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(if (config.onlyOnWifi) NetworkType.UNMETERED else NetworkType.CONNECTED)
-            .setRequiresBatteryNotLow(config.pauseOnLowBattery)
+            // Batería no baja SIEMPRE, aunque la preferencia pauseOnLowBattery
+            // esté en OFF: la evolución en segundo plano nunca debe drenar el móvil.
+            .setRequiresBatteryNotLow(true)
             .build()
 
-        val interval = config.intervalHours.coerceIn(6L, 24L)
+        // Intervalo periódico mínimo de 12 h (antes 6 h) para limitar consumo.
+        val interval = config.intervalHours.coerceIn(12L, 24L)
         val periodic = PeriodicWorkRequestBuilder<AutonomousEvolutionWorker>(interval, TimeUnit.HOURS)
             .setConstraints(constraints)
             .setInitialDelay(15L, TimeUnit.MINUTES)
@@ -56,9 +59,10 @@ object BackgroundEvolutionScheduler {
         )
     }
 
-    fun enqueueImmediate(context: Context, onlyOnWifi: Boolean = false) {
+    fun enqueueImmediate(context: Context, onlyOnWifi: Boolean = true) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(if (onlyOnWifi) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(true)
             .build()
 
         val request = OneTimeWorkRequestBuilder<AutonomousEvolutionWorker>()

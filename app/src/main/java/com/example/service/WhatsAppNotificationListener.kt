@@ -11,6 +11,8 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.example.data.local.AegisDatabase
 import com.example.data.local.WhatsAppMessageEntity
+import com.example.data.model.ConnectorType
+import com.example.data.model.PermissionMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -23,6 +25,11 @@ import java.util.Calendar
  * Real local-only WhatsApp / WhatsApp Business Notification Listener.
  * Captures incoming message notifications strictly on-device into Room (`whatsapp_messages`).
  * Never transmits notification contents to external servers automatically.
+ *
+ * Capture is fail-closed: nothing is stored while Air-Gap mode is active or
+ * while the WhatsApp connector is disconnected / has no read permission,
+ * even if the system notification access is still granted. Revoking the
+ * system access itself is only possible in Android Settings.
  */
 class WhatsAppNotificationListener : NotificationListenerService() {
 
@@ -35,6 +42,9 @@ class WhatsAppNotificationListener : NotificationListenerService() {
         val statusBar = sbn ?: return
         val pkg = statusBar.packageName ?: return
         if (pkg !in SUPPORTED_PACKAGES) return
+
+        // Air-Gap: do not even parse notification contents.
+        if (isAirGapped()) return
 
         val notification = statusBar.notification ?: return
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
@@ -62,7 +72,17 @@ class WhatsAppNotificationListener : NotificationListenerService() {
 
         serviceScope.launch {
             runCatching {
-                val dao = AegisDatabase.getInstance(applicationContext).whatsAppMessageDao()
+                // Re-check at insert time: the user may have enabled Air-Gap or
+                // disconnected WhatsApp between posting and this coroutine.
+                if (isAirGapped()) return@runCatching
+                val db = AegisDatabase.getInstance(applicationContext)
+                val config = db.connectorDao().getByKey(ConnectorType.WHATSAPP.name)
+                val captureAllowed = config != null &&
+                    config.isConnected &&
+                    PermissionMode.fromString(config.permissionMode).allowsRead()
+                if (!captureAllowed) return@runCatching
+
+                val dao = db.whatsAppMessageDao()
                 dao.insertIgnore(entity)
                 val now = System.currentTimeMillis()
                 if (now - lastPruneMs >= PRUNE_INTERVAL_MS) {
@@ -77,6 +97,13 @@ class WhatsAppNotificationListener : NotificationListenerService() {
         serviceScope.cancel()
         super.onDestroy()
     }
+
+    private fun isAirGapped(): Boolean =
+        runCatching {
+            applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AIR_GAPPED, false)
+        }.getOrDefault(true) // fail closed if prefs cannot be read
 
     private data class ParsedWhatsAppMessage(
         val sender: String,
@@ -121,6 +148,10 @@ class WhatsAppNotificationListener : NotificationListenerService() {
 
     companion object {
         val SUPPORTED_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
+
+        // Must match PreferencesManager (its constants are private there).
+        private const val PREFS_NAME = "aegis_core_prefs"
+        private const val KEY_AIR_GAPPED = "air_gapped_mode"
         private const val RETENTION_MS = 7L * 24L * 60L * 60L * 1000L
         private const val PRUNE_INTERVAL_MS = 60L * 60L * 1000L
 

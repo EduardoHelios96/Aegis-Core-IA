@@ -833,11 +833,11 @@ class AgentOrchestrator(
                         title = if (isUrl) "Descarga o síntesis de URL fallida" else "Generación técnica en Gemini fallida",
                         toolUsed = if (isUrl) "FileReaderEngine / GeminiEngine" else "GeminiEngine",
                         status = PlanStepStatus.BLOCKED,
-                        detail = reason.take(160)
+                        detail = reason
                     )
                 )
                 AgentResponseEnvelope(
-                    content = "No pude completar el aprendizaje de «$target».\nMotivo técnico: $reason",
+                    content = "No pude completar el aprendizaje de «$target» ahora mismo. Prueba de nuevo en unos minutos o guárdalo en la cola Online.",
                     engineBadge = mode.badgeLabel,
                     planSteps = steps,
                     safetyFlags = safetyFlags,
@@ -935,8 +935,8 @@ class AgentOrchestrator(
                 actionId = UUID.randomUUID().toString(),
                 connector = connector,
                 target = when (connector) {
-                    ConnectorType.WHATSAPP -> "Chat seleccionado (simulador)"
-                    ConnectorType.GMAIL -> "Destinatario en borrador (simulador)"
+                    ConnectorType.WHATSAPP -> "Chat seleccionado"
+                    ConnectorType.GMAIL -> "Destinatario en borrador"
                     ConnectorType.DRIVE -> "/AegisCore/nota_generada.md"
                 },
                 summary = "Escritura solicitada en ${connector.displayName}",
@@ -974,7 +974,7 @@ class AgentOrchestrator(
             )
         }
 
-        val modeTag = if (readResult.isRealData) "local real" else "simulador local"
+        val modeTag = if (readResult.isRealData) "local real" else "sin conexión real"
         val bodyContent = if (readResult.itemsRead.isEmpty()) {
             readResult.message
         } else {
@@ -1083,7 +1083,10 @@ class AgentOrchestrator(
             } else emptyList()
             listOf(top) + secondary
         } else {
-            emptyList()
+            // No strong match: still pass up to 3 best candidates as context for Gemini
+            // synthesis (marked low-confidence in localContext below). They are never
+            // shown as a literal local hit: buildLocalHitEnvelope() requires a strong match.
+            rawMatches.take(minOf(3, safeChunkLimit))
         }
 
         // Helper to build local Room v5 response
@@ -1193,9 +1196,14 @@ class AgentOrchestrator(
             )
         }
 
-        // 3) AUTO mode: Local Room FIRST -> Gemini Online -> Wikipedia -> DuckDuckGo
+        // 3) AUTO mode: literal local ficha only for short/direct queries with a strong
+        // match (saves data/battery); elaborate queries go to Gemini synthesis with the
+        // fichas as context. Without network, behaviour is unchanged (literal or notice).
         if (effectiveEngine == QueryEngineMode.AUTO) {
-            buildLocalHitEnvelope()?.let { return it }
+            val queryTokenCount = trimmedQuery.split(Regex("\\s+")).count { it.isNotBlank() }
+            if (!hasNetworkConnection || (hasStrongMatch && queryTokenCount <= 6)) {
+                buildLocalHitEnvelope()?.let { return it }
+            }
             if (!hasNetworkConnection) {
                 return AgentResponseEnvelope(
                     content = "No hay coincidencia exacta en tu índice local y ahora mismo el dispositivo no tiene conexión a internet.",
@@ -1222,8 +1230,16 @@ class AgentOrchestrator(
             )
         }
 
+        // Temporal/personal queries must never be served from (or stored in) the semantic
+        // cache: their correct answer changes with the day, the shift or the message.
+        val temporalOrPersonalRegex = Regex(
+            "(?i)(?<!\\p{L})(hoy|mañana|ayer|trabajo|turno|mensaje|envia|envía|hora|fecha)(?!\\p{L})"
+        )
+        val isTemporalOrPersonalQuery = temporalOrPersonalRegex.containsMatchIn(query) ||
+            temporalOrPersonalRegex.containsMatchIn(sanitizedText)
+
         // 3.5) Vector Retrieval & Semantic Cache check (cosine >= 0.88) BEFORE dispatching to Gemini Online
-        if (!needsConversationMemory && semanticCache != null) {
+        if (!needsConversationMemory && !isTemporalOrPersonalQuery && semanticCache != null) {
             val cacheHit = runCatching { semanticCache.lookup(sanitizedText) }.getOrNull()
             if (cacheHit != null) {
                 val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
@@ -1321,7 +1337,13 @@ class AgentOrchestrator(
         }
 
         val localContext = scopedMatches.joinToString("\n") { art ->
-            "- ${art.title} (${art.category.displayName}): ${art.fullText}"
+            if (art.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD) {
+                "- ${art.title} (${art.category.displayName}): ${art.fullText.take(1800)}"
+            } else {
+                // Weak candidate: summary only, explicitly flagged so Gemini verifies it.
+                val excerpt = art.summary.ifBlank { art.fullText }.take(450)
+                "- ${art.title} (${art.category.displayName}) [confianza baja, verificar]: $excerpt"
+            }
         }
         return try {
             val (reply, engineLabel) = geminiEngine.answerWithContext(
@@ -1336,7 +1358,7 @@ class AgentOrchestrator(
             circuitBreaker?.recordSuccess()
             HudTelemetryTracker.recordCircuitState(CircuitState.CLOSED, 0L, null)
             HudTelemetryTracker.recordEngineExecution(latencyMs, engineLabel)
-            if (!needsConversationMemory && semanticCache != null && reply.length >= 30) {
+            if (!needsConversationMemory && !isTemporalOrPersonalQuery && semanticCache != null && reply.length >= 30) {
                 runCatching { semanticCache.store(sanitizedText, reply, engineLabel) }
             }
             val cachedOffline = if (autoCacheOnlineAnswers && !pauseBackgroundLearning && !needsConversationMemory && reply.length >= 40) {
@@ -1348,13 +1370,13 @@ class AgentOrchestrator(
                     safetyFlags + "Auto-guardado en pausa (ECO/PiP)"
                 else -> safetyFlags
             }
-            val confidence = if (top != null) (68 + (top.relevanceScore * 4.5)).roundToInt().coerceIn(72, 98) else 82
+            val confidence = if (hasStrongMatch && top != null) (68 + (top.relevanceScore * 4.5)).roundToInt().coerceIn(72, 98) else 68
             AgentResponseEnvelope(
                 content = reply,
                 engineBadge = engineLabel,
                 planSteps = if (scopedMatches.isNotEmpty()) {
                     listOf(
-                        PlanStep(1, "Búsqueda local BM25", "Room RAG", PlanStepStatus.COMPLETED, "${scopedMatches.size} coincidencia(s) relevante(s)"),
+                        PlanStep(1, "Búsqueda local BM25", "Room RAG", PlanStepStatus.COMPLETED, if (hasStrongMatch) "${scopedMatches.size} coincidencia(s) relevante(s)" else "${scopedMatches.size} candidata(s) de confianza baja como contexto"),
                         PlanStep(2, "Síntesis con modelo online", engineLabel, PlanStepStatus.COMPLETED, "Motor activo: ${effectiveEngine.label}")
                     )
                 } else if (effectiveEngine == QueryEngineMode.AUTO) {
@@ -1363,16 +1385,20 @@ class AgentOrchestrator(
                         PlanStep(2, "Síntesis con Gemini Online", engineLabel, PlanStepStatus.COMPLETED, "Resuelto por Gemini")
                     )
                 } else emptyList(),
-                sourcesCited = scopedMatches.map { it.title },
+                // Only strong matches count as cited sources; weak candidates are
+                // unverified context and must not be presented as sources.
+                sourcesCited = scopedMatches
+                    .filter { it.relevanceScore >= CompressionUtil.MIN_RELEVANCE_THRESHOLD }
+                    .map { it.title },
                 safetyFlags = finalFlags,
                 compactSocial = scopedMatches.isEmpty() && !cachedOffline,
                 defaultPlanExpanded = false,
                 ragTelemetry = RagTelemetry(
                     confidencePercent = confidence,
-                    sourceLabel = top?.let { "${it.category.displayName} · ${it.title}" } ?: "Síntesis en vivo",
+                    sourceLabel = if (hasStrongMatch) top?.let { "${it.category.displayName} · ${it.title}" } ?: "Síntesis en vivo" else "Síntesis en vivo (contexto de confianza baja)",
                     engineTag = "GEMINI ONLINE",
                     latencyMs = latencyMs,
-                    snippet = top?.summary?.ifBlank { top.fullText.take(220) } ?: reply.take(200),
+                    snippet = if (hasStrongMatch) top?.summary?.ifBlank { top.fullText.take(220) } ?: reply.take(200) else reply.take(200),
                     indexedAtMs = top?.createdAtMs ?: System.currentTimeMillis()
                 )
             )
@@ -1435,8 +1461,11 @@ class AgentOrchestrator(
             if (hasStrongMatch && top != null) {
                 val conf = (48 + (top.relevanceScore * 8.0)).roundToInt().coerceIn(50, 96)
                 AgentResponseEnvelope(
-                    content = "No pude contactar a Gemini ($errorText), pero encontré esta coincidencia exacta en tu índice offline:\n\n**${top.title}**\n${top.fullText}",
+                    content = "No pude contactar con Gemini ahora mismo, pero encontré esto en tu índice offline:\n\n**${top.title}**\n${top.fullText}",
                     engineBadge = "Offline (Respaldo)",
+                    planSteps = listOf(
+                        PlanStep(1, "Gemini Online no disponible", "GeminiEngine", PlanStepStatus.BLOCKED, errorText)
+                    ),
                     sourcesCited = listOf(top.title),
                     safetyFlags = safetyFlags,
                     ragTelemetry = RagTelemetry(
@@ -1451,11 +1480,14 @@ class AgentOrchestrator(
             } else {
                 AgentResponseEnvelope(
                     content = if (effectiveEngine == QueryEngineMode.AUTO) {
-                        "Gemini falló ($errorText) y tampoco encontré resultados públicos en Wikipedia ni DuckDuckGo para «$trimmedQuery»."
+                        "No pude obtener respuesta ahora mismo para «$trimmedQuery». Prueba de nuevo en unos minutos."
                     } else {
-                        "Error en Gemini Online: $errorText"
+                        "No pude contactar con Gemini ahora mismo. Prueba de nuevo en unos minutos."
                     },
                     engineBadge = ExecutionMode.ONLINE_NO_NETWORK.badgeLabel,
+                    planSteps = listOf(
+                        PlanStep(1, "Gemini Online no disponible", "GeminiEngine", PlanStepStatus.BLOCKED, errorText)
+                    ),
                     safetyFlags = safetyFlags,
                     compactSocial = false,
                     secondaryActions = listOf(

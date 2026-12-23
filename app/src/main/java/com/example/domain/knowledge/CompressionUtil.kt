@@ -17,6 +17,9 @@ data class CompressedBundle(
 )
 
 object CompressionUtil {
+    // Nota: "nombre", "resumen", "online", "offline", "modo" y "buscar" NO son
+    // stopwords a propósito: son términos reales de consulta ("modo offline",
+    // "buscar resumen", "cuál es tu nombre") y filtrarlos dañaba el ranking.
     private val spanishStopWords = setOf(
         // Spanish function words
         "de", "la", "que", "el", "en", "y", "a", "los", "del", "se", "las", "por", "un",
@@ -24,17 +27,17 @@ object CompressionUtil {
         "ya", "o", "este", "si", "porque", "esta", "entre", "cuando", "muy", "sin", "sobre",
         "es", "son", "me", "mi", "tu", "te", "qué", "cómo", "cuál", "cuáles", "dónde",
         "que", "cual", "cuales", "como", "donde", "quien", "quienes", "cuanto", "cuanta",
-        "cuantos", "cuantas", "nombre", "llamas", "llamo", "eres", "soy", "dices", "dijiste",
-        "resumen", "resumelo", "resumeme", "resumir", "explicalo", "explicar", "mejor",
+        "cuantos", "cuantas", "llamas", "llamo", "eres", "soy", "dices", "dijiste",
+        "resumelo", "resumeme", "resumir", "explicalo", "explicar", "mejor",
         "detalles", "detalle", "anterior", "antes", "ultimo", "ultima", "mas", "menos",
         "todo", "todos", "toda", "todas", "algo", "nada", "unos", "unas", "ese", "esa",
         "eso", "esto", "estos", "estas", "aqui", "alli", "alla", "hay", "fue", "era",
         "ser", "estar", "esta", "estan", "tener", "tiene", "tienen", "hacer", "hace",
         "puede", "puedes", "puedo", "quiero", "necesito", "dime", "dame", "muestra",
         "muestrame", "explica", "explicame", "habla", "hablame", "acerca", "buscame",
-        "busca", "buscar", "encuentra", "encontrar", "aprende", "aprender", "indexa",
+        "busca", "encuentra", "encontrar", "aprende", "aprender", "indexa",
         "indexar", "activa", "activar", "desactiva", "desactivar", "pasa", "pasar",
-        "modo", "online", "offline", "internet", "ve", "ir", "hola", "hey", "buenas",
+        "internet", "ve", "ir", "hola", "hey", "buenas",
         "buenos", "dias", "tardes", "noches", "gracias", "adios", "chao", "favor",
         // English common stopwords
         "the", "is", "are", "was", "were", "and", "or", "of", "to", "in", "for", "on",

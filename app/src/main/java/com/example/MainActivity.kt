@@ -1,6 +1,5 @@
 package com.example
 
-import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -61,7 +60,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.AppTab
@@ -336,37 +334,16 @@ private fun AegisCoreApp(
         }
     }
 
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
+
+    val triggerCameraSafe = {
+        viewModel.toggleCameraHud {
+            // TakePicturePreview delega en la app de cámara del sistema:
+            // no necesita permiso CAMERA propio.
             try {
                 cameraPreviewLauncher.launch(null)
             } catch (_: Exception) {
                 viewModel.stopCameraHud()
-                viewModel.showNotice("Cámara no disponible en este emulador.")
-            }
-        } else {
-            viewModel.stopCameraHud()
-            viewModel.showNotice("Permiso de cámara del sistema denegado.")
-        }
-    }
-
-    val triggerCameraSafe = {
-        viewModel.toggleCameraHud {
-            val hasSysPerm = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
-            if (hasSysPerm) {
-                try {
-                    cameraPreviewLauncher.launch(null)
-                } catch (_: Exception) {
-                    viewModel.stopCameraHud()
-                    viewModel.showNotice("Cámara no disponible en este emulador.")
-                }
-            } else {
-                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                viewModel.showNotice("Cámara no disponible en este dispositivo.")
             }
         }
     }

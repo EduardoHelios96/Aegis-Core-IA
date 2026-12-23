@@ -1,6 +1,6 @@
 {
-  "seedVersion": 3,
-  "description": "Paquete offline para Aegis Core v3: 30 fichas técnicas originales más 28 fichas nuevas en español de conversación, trabajo part-time, privacidad, familia, fitness y vida práctica.",
+  "seedVersion": 4,
+  "description": "Paquete offline para Aegis Core v4: 58 fichas anteriores más 12 fichas nuevas en español de uso de herramientas del agente (notas, correcciones, memoria, modos, permisos, acciones del teléfono y trabajos).",
   "articles": [
     {
       "id": "seed_prompt_pctrf",
@@ -1055,6 +1055,247 @@
         "matiz",
         "formal",
         "natural"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_notas_tareas",
+      "title": "Aegis: notas y tareas por chat",
+      "category": "TECNOLOGIA",
+      "summary": "Guardar notas y tareas hablando por el chat, verlas, completarlas y borrarlas sin salir de Aegis.",
+      "body": "Cuándo usarlo: para apuntar algo rápido sin abrir otra app; queda guardado en el teléfono y funciona sin internet. Frase exacta: «guarda una nota: comprar pilas», «añade una tarea: llamar a mamá», «mis notas», «completa la tarea 1» o «borra la nota 2». Qué no hace: no pone alarmas ni avisa a una hora (eso es una alarma o un evento), y no comparte la nota con nadie. Permiso necesario: ninguno; es memoria local de la app.",
+      "keywords": [
+        "notas",
+        "tareas",
+        "anota",
+        "apunta",
+        "recordatorio",
+        "pendientes",
+        "guardar nota",
+        "telefono",
+        "teléfono"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_corregirme",
+      "title": "Aegis: corregirme y que no repita el error",
+      "category": "IDIOMAS",
+      "summary": "Si Aegis se equivoca, dilo con el dato correcto y lo guarda como corrección prioritaria.",
+      "body": "Cuándo usarlo: cuando una respuesta tenga un dato mal sobre ti, tu trabajo o tus preferencias. Frase exacta: «corrección: mi turno es el sábado a las 12», «te equivocas, es el domingo» o «en realidad, trabajo de noche». Qué no hace: no discute ni se justifica; guarda la corrección, limpia la caché de respuestas y no repite el dato anterior. Si solo dices «te equivocas», te pide el dato correcto. Permiso necesario: ninguno.",
+      "keywords": [
+        "correccion",
+        "corrección",
+        "corregirme",
+        "te equivocas",
+        "error",
+        "en realidad",
+        "dato correcto",
+        "memoria"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_memoria_episodica",
+      "title": "Aegis: memoria episódica, recordar y olvidar",
+      "category": "TECNOLOGIA",
+      "summary": "Recuerdos personales guardados en el teléfono: guardar, consultar la lista y borrar uno concreto.",
+      "body": "Cuándo usarlo: para datos estables que quieres que Aegis tenga presentes, como tu estilo de respuesta o tu ciudad. Frase exacta: «recuerda que prefiero respuestas cortas», «¿qué recuerdas de mí?» y «olvida que vivo en esa ciudad» o «borra el recuerdo 2». Qué no hace: no guarda contraseñas ni datos sensibles que el guardrail bloquee, y no sube tus recuerdos a la nube. Permiso necesario: ninguno; puedes editarlos o borrarlos en Cerebro.",
+      "keywords": [
+        "memoria episodica",
+        "memoria episódica",
+        "recuerda que",
+        "recuerdos",
+        "olvidar",
+        "preferencias",
+        "perfil",
+        "cerebro"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_modos_offline_auto_airgap",
+      "title": "Aegis: modos offline, auto y air-gap",
+      "category": "TECNOLOGIA",
+      "summary": "Offline responde solo con lo guardado, Auto puede salir a internet y Air-Gap bloquea toda salida.",
+      "body": "Cuándo usarlo: Offline para ahorrar datos y batería; Auto cuando quieres que busque o aprenda algo nuevo; Air-Gap para aislamiento total. Frase exacta: «activa el modo offline», «activa el modo online» o «activa el air-gap» (y «desactiva el air-gap» para salir). Qué no hace: en Offline o Air-Gap no busca en internet ni inventa lo que no tiene guardado; lo dice claramente. Permiso necesario: ninguno para cambiar de modo; salir de Air-Gap es decisión tuya.",
+      "keywords": [
+        "modo offline",
+        "modo online",
+        "air-gap",
+        "air gap",
+        "sin conexion",
+        "sin conexión",
+        "auto",
+        "aislado",
+        "datos moviles",
+        "datos móviles"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_aprender_tema",
+      "title": "Aegis: aprender un tema y guardarlo offline",
+      "category": "TECNOLOGIA",
+      "summary": "Pedir que busque un tema, lo comprima en una ficha y lo deje disponible sin internet.",
+      "body": "Cuándo usarlo: cuando un tema se repite y quieres consultarlo luego sin gastar datos. Frase exacta: «aprende sobre la fotosíntesis» o «busca y aprende sobre primeros auxilios»; también puedes pasar un enlace. Qué no hace: en Offline o Air-Gap no puede aprender temas nuevos, y una ficha aprendida no sustituye contrastar fuentes si el dato es importante. Permiso necesario: conexión a internet (mejor wifi) y modo no offline.",
+      "keywords": [
+        "aprender",
+        "aprende sobre",
+        "indexar",
+        "ficha",
+        "guardar tema",
+        "fotosintesis",
+        "fotosíntesis",
+        "offline",
+        "wifi"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_calculadora_conversor",
+      "title": "Aegis: calculadora y conversor sin internet",
+      "category": "CIENCIA",
+      "summary": "Cuentas, porcentajes y conversión de unidades al momento, sin conexión ni datos móviles.",
+      "body": "Cuándo usarlo: para cuentas rápidas de trabajo, compras o medidas. Frase exacta: «calcula 15% de 240», «cuánto es 3*7», o «convierte 10 km a millas». Qué no hace: las monedas usan valores de referencia guardados, no el tipo de cambio en vivo; para dinero importante confirma el cambio actual antes de decidir. Permiso necesario: ninguno.",
+      "keywords": [
+        "calculadora",
+        "calcular",
+        "porcentaje",
+        "conversor",
+        "convertir",
+        "unidades",
+        "cuanto es",
+        "cuánto es",
+        "kilometros",
+        "kilómetros"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_permisos_chat_bloquear",
+      "title": "Aegis: permisos por chat y bloquear todo",
+      "category": "TECNOLOGIA",
+      "summary": "Ver qué puede tocar Aegis, cambiar un permiso hablando y cerrar todo de golpe si algo no cuadra.",
+      "body": "Cuándo usarlo: para revisar accesos sin entrar en ajustes, o ante cualquier duda de privacidad. Frase exacta: «muestra mis permisos», «pon WhatsApp en solo lectura» o «bloquea todo». Qué no hace: ampliar un permiso nunca es silencioso, pide tu confirmación en una tarjeta; bloquear, en cambio, se aplica al momento. No concede por sí solo permisos del sistema Android. Permiso necesario: tu confirmación para ampliar; ninguno para bloquear.",
+      "keywords": [
+        "permisos",
+        "bloquea todo",
+        "solo lectura",
+        "privacidad",
+        "seguridad",
+        "confirmacion",
+        "confirmación",
+        "accesos"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_acciones_telefono_confirmacion",
+      "title": "Aegis: acciones del teléfono con confirmación",
+      "category": "TECNOLOGIA",
+      "summary": "Linterna, alarmas, temporizador, ajustes y preparar llamadas o mensajes, siempre con tu visto bueno.",
+      "body": "Cuándo usarlo: para acciones rápidas del móvil sin buscar la app. Frase exacta: «enciende la linterna», «pon una alarma a las 7», «pon un temporizador de 10 minutos» o «llama a ese número». Qué no hace: no llama ni envía SMS o correos por su cuenta; abre la app del sistema con el borrador para que revises y pulses tú. La tarjeta de confirmación caduca a los 30 minutos. Permiso necesario: interruptor de acciones del teléfono activado y Air-Gap apagado.",
+      "keywords": [
+        "acciones del telefono",
+        "acciones del teléfono",
+        "linterna",
+        "alarma",
+        "temporizador",
+        "confirmacion",
+        "confirmación",
+        "llamar",
+        "sms"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_calendario_contactos_compartir",
+      "title": "Aegis: calendario, contactos y compartir",
+      "category": "TECNOLOGIA",
+      "summary": "Preparar eventos y textos para compartir abriendo la app del sistema, sin enviar nada a escondidas.",
+      "body": "Cuándo usarlo: para dejar un turno en el calendario o pasar un texto a otra app. Frase exacta: «crea un evento mañana a las 12: turno de trabajo» o «comparte este texto: llego a las 12». Qué no hace: no escribe a tus contactos ni crea el evento sin que lo revises en la app del sistema; si una acción no está disponible, lo dice y no finge que la hizo. Permiso necesario: acciones del teléfono activadas y tu confirmación.",
+      "keywords": [
+        "calendario",
+        "evento",
+        "contactos",
+        "compartir",
+        "turno",
+        "agenda",
+        "telefono",
+        "teléfono",
+        "confirmacion",
+        "confirmación"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_estado_telefono_portapapeles",
+      "title": "Aegis: estado del teléfono y portapapeles",
+      "category": "TECNOLOGIA",
+      "summary": "Consultar batería, memoria y conexión, y copiar un texto listo para pegar donde lo necesites.",
+      "body": "Cuándo usarlo: antes de una tarea pesada, para saber si conviene cargar o esperar wifi, o para copiar una frase sin teclearla. Frase exacta: «estado del teléfono» o «copia este texto: confirmado, llego el sábado a las 12». Qué no hace: no accede a tu ubicación ni a datos que no le hayas pedido, y copiar no envía el texto a nadie. Permiso necesario: acciones del teléfono para copiar; consultar el estado no sale del móvil.",
+      "keywords": [
+        "estado del telefono",
+        "estado del teléfono",
+        "bateria",
+        "batería",
+        "portapapeles",
+        "copiar texto",
+        "memoria ram",
+        "conexion",
+        "conexión"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_evolucion_segundo_plano_wifi",
+      "title": "Aegis: evolución en segundo plano solo con wifi",
+      "category": "TECNOLOGIA",
+      "summary": "Aprendizaje automático en segundo plano pensado para no gastar datos móviles ni batería.",
+      "body": "Cuándo usarlo: si quieres que Aegis aprenda temas poco a poco sin estar pendiente. Frase exacta: «evoluciona» para un ciclo manual, o actívalo en los ajustes de aprendizaje en segundo plano. Qué no hace: por defecto solo trabaja con wifi, nunca con batería baja, y el ciclo periódico es como mínimo cada 12 horas; con Air-Gap se desactiva. Está apagado hasta que tú lo enciendes. Permiso necesario: tu activación explícita y wifi.",
+      "keywords": [
+        "evolucion",
+        "evolución",
+        "segundo plano",
+        "solo wifi",
+        "bateria",
+        "batería",
+        "aprendizaje automatico",
+        "aprendizaje automático",
+        "datos moviles",
+        "datos móviles"
+      ],
+      "sourceType": "SEED",
+      "confidenceScore": 0.95
+    },
+    {
+      "id": "seed_aegis_trabajos_confirmado_oferta",
+      "title": "Aegis: trabajos, confirmado frente a oferta",
+      "category": "DERECHO",
+      "summary": "Distinguir trabajo confirmado, oferta y sin confirmar para no dar por hecho un turno que no lo es.",
+      "body": "Cuándo usarlo: al organizar tus días de trabajo part-time. Frase exacta: «recuerda que el sábado tengo trabajo confirmado a las 12» o «anota una tarea: confirmar el turno del domingo». Qué no hace: una oferta no es un trabajo confirmado, y el silencio o un calendario vacío no confirman nada; si falta fecha, hora, lugar o pago, lo deja como sin confirmar y pregunta solo ese dato. Permiso necesario: ninguno; queda en tu memoria local.",
+      "keywords": [
+        "trabajo confirmado",
+        "oferta",
+        "turno",
+        "part-time",
+        "sin confirmar",
+        "horario",
+        "pago",
+        "confirmacion",
+        "confirmación"
       ],
       "sourceType": "SEED",
       "confidenceScore": 0.95

@@ -26,8 +26,12 @@ data class ConnectorExecutionResult(
 )
 
 /**
- * Production-ready adapter contract.
- * Replace sandbox implementations with OAuth2/Webhook REST clients once credentials are linked.
+ * Adapter contract for external connectors.
+ *
+ * There is NO real Gmail/Drive integration yet (no OAuth2 client) and WhatsApp
+ * only has real data through the on-device notification listener. Until a real
+ * account is linked, adapters MUST return empty results and an explicit
+ * "sin conexión real" message: never invent emails, files or chats.
  */
 interface ConnectorAdapter {
     val type: ConnectorType
@@ -37,35 +41,35 @@ interface ConnectorAdapter {
 
 private class WhatsAppSandboxAdapter : ConnectorAdapter {
     override val type: ConnectorType = ConnectorType.WHATSAPP
-    override suspend fun readSandboxPreview(query: String): List<String> = listOf(
-        "Simulador WhatsApp · Chat 'Equipo Campo': «Confirmado el dossier técnico offline para la salida del viernes.»",
-        "Simulador WhatsApp · Chat 'Familia': «Recordatorio: llevar batería externa cargada.»"
-    )
+
+    // No listener access = no real chats. Return empty, never invented chats.
+    override suspend fun readSandboxPreview(query: String): List<String> = emptyList()
 
     override suspend fun writeSandboxMessage(target: String, sanitizedPayload: String): String =
-        "Simulador seguro: mensaje preparado y registrado para '$target' (${sanitizedPayload.take(70)})."
+        "Sin conexión real con WhatsApp: no se envió nada a '$target'. " +
+            "Aegis no puede enviar mensajes de WhatsApp; como mucho lee notificaciones locales si activas «Acceso a notificaciones»."
 }
 
 private class GmailSandboxAdapter : ConnectorAdapter {
     override val type: ConnectorType = ConnectorType.GMAIL
-    override suspend fun readSandboxPreview(query: String): List<String> = listOf(
-        "Simulador Gmail · Asunto: 'Resumen de Arquitectura Edge AI' — Adjunto de referencia técnica (sin datos sensibles).",
-        "Simulador Gmail · Asunto: 'Checklist de Seguridad Mobile' — Revisar permisos OAuth2 y política de cifrado."
-    )
+
+    // No OAuth2 account linked = no real mail. Return empty, never invented emails.
+    override suspend fun readSandboxPreview(query: String): List<String> = emptyList()
 
     override suspend fun writeSandboxMessage(target: String, sanitizedPayload: String): String =
-        "Simulador seguro: borrador/envío validado para '$target' (${sanitizedPayload.take(70)})."
+        "Sin conexión real con Gmail: no se envió ni se guardó ningún borrador para '$target' " +
+            "porque no hay una cuenta de Google vinculada (OAuth2 no implementado)."
 }
 
 private class DriveSandboxAdapter : ConnectorAdapter {
     override val type: ConnectorType = ConnectorType.DRIVE
-    override suspend fun readSandboxPreview(query: String): List<String> = listOf(
-        "Simulador Drive · '/Notas/Plan_Offline_2026.md' — Estrategia de empaquetado RAG local comprimido.",
-        "Simulador Drive · '/Legal/Guia_RGPD_Basica.pdf' — Principios de minimización de datos."
-    )
+
+    // No OAuth2 account linked = no real files. Return empty, never invented files.
+    override suspend fun readSandboxPreview(query: String): List<String> = emptyList()
 
     override suspend fun writeSandboxMessage(target: String, sanitizedPayload: String): String =
-        "Simulador seguro: archivo actualizado en Drive '$target' (${sanitizedPayload.take(70)})."
+        "Sin conexión real con Google Drive: no se subió ni se modificó '$target' " +
+            "porque no hay una cuenta de Google vinculada (OAuth2 no implementado)."
 }
 
 class ConnectorsManager(
@@ -84,57 +88,20 @@ class ConnectorsManager(
 
     suspend fun ensureSeeded() {
         if (connectorDao.count() > 0) return
-        val now = System.currentTimeMillis()
+        // Honest initial state: nothing is connected until the user links it.
+        // No invented sync times, counters or audit history.
         connectorDao.insertAll(
-            listOf(
+            listOf(ConnectorType.WHATSAPP, ConnectorType.GMAIL, ConnectorType.DRIVE).map { type ->
                 ConnectorConfigEntity(
-                    connectorKey = ConnectorType.WHATSAPP.name,
-                    isConnected = true,
-                    permissionMode = PermissionMode.READ_ONLY.name,
-                    lastSyncMs = now - 420_000L,
-                    readCount = 2,
-                    writeCount = 0,
-                    blockedCount = 1
-                ),
-                ConnectorConfigEntity(
-                    connectorKey = ConnectorType.GMAIL.name,
-                    isConnected = true,
-                    permissionMode = PermissionMode.READ_WRITE.name,
-                    lastSyncMs = now - 180_000L,
-                    readCount = 4,
-                    writeCount = 1,
-                    blockedCount = 0
-                ),
-                ConnectorConfigEntity(
-                    connectorKey = ConnectorType.DRIVE.name,
-                    isConnected = true,
-                    permissionMode = PermissionMode.READ_ONLY.name,
-                    lastSyncMs = now - 900_000L,
-                    readCount = 3,
+                    connectorKey = type.name,
+                    isConnected = false,
+                    permissionMode = PermissionMode.NONE.name,
+                    lastSyncMs = 0L,
+                    readCount = 0,
                     writeCount = 0,
                     blockedCount = 0
                 )
-            )
-        )
-        auditLogDao.insert(
-            AuditLogEntity(
-                timestampMs = now - 360_000L,
-                service = ConnectorType.WHATSAPP.displayName,
-                operation = AuditOperation.WRITE.name,
-                decision = AuditDecision.BLOCKED.name,
-                reason = "Permiso insuficiente (Solo Lectura)",
-                detail = "Intento de envío automático bloqueado en capa de código."
-            )
-        )
-        auditLogDao.insert(
-            AuditLogEntity(
-                timestampMs = now - 180_000L,
-                service = ConnectorType.GMAIL.displayName,
-                operation = AuditOperation.READ.name,
-                decision = AuditDecision.ALLOWED.name,
-                reason = "Permiso Lectura y Escritura activo",
-                detail = "Sincronización de metadatos en simulador local OAuth2."
-            )
+            }
         )
     }
 
@@ -144,7 +111,7 @@ class ConnectorsManager(
             connectorKey = type.name,
             isConnected = false,
             permissionMode = PermissionMode.NONE.name,
-            lastSyncMs = System.currentTimeMillis(),
+            lastSyncMs = 0L,
             readCount = 0,
             writeCount = 0,
             blockedCount = 0
@@ -164,7 +131,12 @@ class ConnectorsManager(
             operation = AuditOperation.SECURITY,
             decision = if (connected) AuditDecision.ALLOWED else AuditDecision.BLOCKED,
             reason = if (connected) "Conector habilitado por el usuario" else "Conector desconectado manualmente",
-            detail = "Estado OAuth2 local actualizado (${current.permissionMode})."
+            detail = if (connected) {
+                "Marcado como conectado por el usuario (${current.permissionMode}); " +
+                    "sin cuenta real vinculada todavía (Gmail/Drive sin OAuth2; WhatsApp requiere acceso a notificaciones)."
+            } else {
+                "Desconectado por el usuario (${current.permissionMode})."
+            }
         )
     }
 
@@ -249,30 +221,42 @@ class ConnectorsManager(
             )
         }
 
+        // No real backend for this connector (Gmail/Drive have no OAuth2 account
+        // linked; WhatsApp without notification-listener access has no chats).
+        // Return empty + explicit "sin conexión real" instead of invented data.
         val items = adapters.getValue(type).readSandboxPreview(query)
+        val noRealConnectionMsg = when (type) {
+            ConnectorType.WHATSAPP ->
+                "Sin conexión real con WhatsApp: no hay acceso a notificaciones activo, " +
+                    "así que no tengo chats que leer y no voy a inventarlos. " +
+                    "Activa «Acceso a notificaciones» en Conectores si quieres lectura real local."
+            ConnectorType.GMAIL ->
+                "Sin conexión real con Gmail: no hay una cuenta de Google vinculada " +
+                    "(OAuth2 no implementado), así que no tengo correos que leer y no voy a inventarlos."
+            ConnectorType.DRIVE ->
+                "Sin conexión real con Google Drive: no hay una cuenta de Google vinculada " +
+                    "(OAuth2 no implementado), así que no tengo archivos que leer y no voy a inventarlos."
+        }
         connectorDao.upsert(
             config.copy(
-                readCount = config.readCount + 1,
+                blockedCount = config.blockedCount + 1,
                 lastSyncMs = System.currentTimeMillis()
             )
         )
         logAudit(
             service = type.displayName,
             operation = AuditOperation.READ,
-            decision = AuditDecision.ALLOWED,
-            reason = "Lectura autorizada (${mode.displayName})",
-            detail = "${items.size} registro(s) leídos en sandbox local."
+            decision = AuditDecision.BLOCKED,
+            reason = "Sin conexión real",
+            detail = "Lectura sin datos: no hay cuenta vinculada ni listener activo; no se devolvió ningún registro inventado."
         )
-        val sandboxNote = if (type == ConnectorType.WHATSAPP && dao != null && !isWhatsAppListenerEnabled()) {
-            "Lectura en simulador local (activa «Acceso a notificaciones» en Conectores para leer WhatsApp real)."
-        } else {
-            "Lectura completada en ${type.displayName} (simulador local seguro)."
-        }
         return ConnectorExecutionResult(
-            allowed = true,
-            message = sandboxNote,
+            allowed = false,
+            message = noRealConnectionMsg,
             itemsRead = items,
-            auditReason = "Permitido (${mode.displayName})",
+            // AgentOrchestrator surfaces auditReason to the user on blocked
+            // reads, so it carries the full explanation, not just a label.
+            auditReason = noRealConnectionMsg,
             isRealData = false
         )
     }
@@ -337,28 +321,28 @@ class ConnectorsManager(
             )
         }
 
+        // Even with HITL approval there is no real backend to write to
+        // (no OAuth2 account; WhatsApp sending is not possible). Say so plainly
+        // instead of reporting a simulated send as if it had happened.
         val resultMsg = adapters.getValue(type).writeSandboxMessage(target, safety.sanitizedText)
         connectorDao.upsert(
             config.copy(
-                writeCount = config.writeCount + 1,
+                blockedCount = config.blockedCount + 1,
                 lastSyncMs = System.currentTimeMillis()
             )
         )
         logAudit(
             service = type.displayName,
             operation = AuditOperation.WRITE,
-            decision = if (safety.piiCount > 0) AuditDecision.SANITIZED else AuditDecision.ALLOWED,
-            reason = if (safety.piiCount > 0) {
-                "Escritura aprobada (HITL) · ${safety.piiCount} PII ocultados"
-            } else {
-                "Escritura aprobada por usuario (HITL)"
-            },
-            detail = "Destino: '$target' · ${safety.sanitizedText.take(80)}"
+            decision = AuditDecision.BLOCKED,
+            reason = "Sin conexión real: escritura no ejecutada",
+            detail = "Destino: '$target' · Aprobado por HITL pero sin cuenta real vinculada; no se envió ni se guardó nada."
         )
         return ConnectorExecutionResult(
-            allowed = true,
+            allowed = false,
             message = resultMsg,
-            auditReason = "Aprobado por HITL (${mode.displayName})"
+            auditReason = "Sin conexión real (${mode.displayName})",
+            isRealData = false
         )
     }
 

@@ -146,7 +146,7 @@ class LocalToolsCoordinator(
                     )
                 } else {
                     AgentResponseEnvelope(
-                        content = "No pude convertir esas unidades entre sí. Soporto longitud (km, m, mi, ft), peso (kg, g, lb, oz), temperatura (°C, °F, K) y moneda base (USD, EUR, MXN, COP, ARS, CLP, PEN).",
+                        content = "No pude convertir esas unidades entre sí. Soporto longitud (km, m, mi, ft), peso (kg, g, lb, oz), temperatura (°C, °F, K) y moneda base (USD, EUR, AED/dírham, MXN, COP, ARS, CLP, PEN).",
                         engineBadge = "Conversor Offline",
                         compactSocial = true
                     )
@@ -228,6 +228,13 @@ class LocalToolsCoordinator(
         }
         val target = all[indexOneBased - 1]
         localNoteDao.deleteById(target.id)
+        connectorsManager.logAudit(
+            service = "Notas Offline",
+            operation = AuditOperation.WRITE,
+            decision = AuditDecision.ALLOWED,
+            reason = "Nota/tarea eliminada por orden explícita",
+            detail = "#$indexOneBased: ${target.content.take(60)}"
+        )
         val remaining = localNoteDao.getAllOnce()
         return AgentResponseEnvelope(
             content = "Eliminada #${indexOneBased}: «${target.content}».",
@@ -290,7 +297,8 @@ class LocalToolsCoordinator(
             "Lectura de pantalla: ${if (prefs.screenReadEnabled.value) "ON" else "OFF"}",
             "Accesibilidad/Control: ${if (prefs.accessibilityControlEnabled.value) "ON" else "OFF"}",
             "Voz 2º plano: ${if (prefs.backgroundWakeWordEnabled.value) "ON (${prefs.wakeWord.value})" else "OFF"}",
-            "Auto-generar herramientas: ${if (prefs.toolForgeEnabled.value) "ON" else "OFF"}"
+            "Auto-generar herramientas: ${if (prefs.toolForgeEnabled.value) "ON" else "OFF"}",
+            "Acciones del teléfono: ${if (prefs.phoneActionsEnabled.value) "ON" else "OFF"}"
         )
         return AgentResponseEnvelope(
             content = "Estado real actual de tus permisos locales:",
@@ -326,15 +334,17 @@ class LocalToolsCoordinator(
         prefs.setAccessibilityControlEnabled(false)
         prefs.setBackgroundWakeWordEnabled(false)
         prefs.setToolForgeEnabled(false)
+        prefs.setPhoneActionsEnabled(false)
         connectorsManager.logAudit(
             service = "Control de Permisos",
             operation = AuditOperation.SECURITY,
             decision = AuditDecision.BLOCKED,
             reason = "Bloqueo total solicitado por chat",
-            detail = "Conectores desconectados (Ninguno), sensores y ToolForge apagados."
+            detail = "Conectores desconectados (Ninguno), sensores, ToolForge y acciones del teléfono apagados."
         )
         return AgentResponseEnvelope(
-            content = "🔒 **Bloqueo total aplicado.** Desconecté WhatsApp, Gmail y Drive (**Ninguno**) y apagué Cámara, Pantalla, Accesibilidad, voz en segundo plano y Auto-generar herramientas.",
+            content = "🔒 **Bloqueo total aplicado.** Desconecté WhatsApp, Gmail y Drive (**Ninguno**) y apagué Cámara, Pantalla, Accesibilidad, voz en segundo plano, Auto-generar herramientas y **Acciones del teléfono**.\n\n" +
+                "Nota: el **acceso a notificaciones** de WhatsApp lo concede Android y solo se revoca en **Ajustes del sistema > Acceso a notificaciones**; mientras tanto, con el conector desconectado, Aegis no captura ningún mensaje.",
             engineBadge = "BLOQUEO TOTAL",
             utilityCard = LocalUtilityCardSummary(
                 toolKind = "PERMISSIONS",
@@ -343,7 +353,9 @@ class LocalToolsCoordinator(
                 subtitle = "Puedes reactivar permisos individualmente cuando lo decidas.",
                 bullets = listOf(
                     "WhatsApp / Gmail / Drive: Desconectado (Ninguno)",
-                    "Cámara / Pantalla / Accesibilidad / Voz / ToolForge: OFF"
+                    "Cámara / Pantalla / Accesibilidad / Voz / ToolForge: OFF",
+                    "Acciones del teléfono: OFF",
+                    "Acceso a notificaciones: revocar en Ajustes del sistema"
                 )
             ),
             inlineAction = ChatInlineAction(

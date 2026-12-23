@@ -108,7 +108,8 @@ data class PendingWriteAction(
     val sanitizedPayload: String,
     val piiRedactedCount: Int,
     val resolved: Boolean = false,
-    val approved: Boolean = false
+    val approved: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis()
 )
 
 enum class PhoneActionKind(val displayName: String) {
@@ -120,7 +121,13 @@ enum class PhoneActionKind(val displayName: String) {
     ADJUST_VOLUME("Volumen"),
     PREPARE_DIAL("Preparar llamada"),
     PREPARE_SMS("Preparar SMS"),
-    PREPARE_EMAIL("Preparar correo")
+    PREPARE_EMAIL("Preparar correo"),
+    DEVICE_STATUS("Estado del teléfono"),
+    COPY_CLIPBOARD("Copiar texto"),
+    SHARE_TEXT("Compartir texto"),
+    OPEN_URL("Abrir enlace"),
+    OPEN_MAPS("Abrir mapas"),
+    CREATE_CALENDAR_EVENT("Crear evento")
 }
 
 data class PendingPhoneAction(
@@ -132,7 +139,8 @@ data class PendingPhoneAction(
     val summary: String,
     val warning: String,
     val resolved: Boolean = false,
-    val approved: Boolean = false
+    val approved: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis()
 )
 
 enum class MessageSender {
@@ -247,7 +255,8 @@ data class PendingPermissionChange(
     val summary: String,
     val warning: String,
     val resolved: Boolean = false,
-    val approved: Boolean = false
+    val approved: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis()
 )
 
 data class LearnedCardSummary(
@@ -325,7 +334,8 @@ data class PendingCustomToolProposal(
     val proposalId: String,
     val tool: CustomToolDefinition,
     val resolved: Boolean = false,
-    val approved: Boolean = false
+    val approved: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis()
 )
 
 data class ChatMessageUi(
@@ -475,7 +485,8 @@ enum class EpisodicCategory(val displayName: String) {
     PREFERENCIA("Preferencia"),
     PERFIL("Perfil"),
     PROYECTO("Proyecto"),
-    CONTEXTO("Contexto");
+    CONTEXTO("Contexto"),
+    CORRECCION("Corrección");
 
     companion object {
         fun fromString(raw: String): EpisodicCategory {

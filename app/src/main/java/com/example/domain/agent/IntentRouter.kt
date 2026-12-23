@@ -125,6 +125,25 @@ object IntentRouter {
     private val volumeRegex = Regex("\\b(?:sube|baja|aumenta|reduce|silencia)\\s+(?:el\\s+)?volumen\\b")
     private val brightnessRegex = Regex("\\b(?:sube|baja|aumenta|reduce)\\s+(?:el\\s+)?brillo\\b")
 
+    // Anchored phone commands whose payload is literal text or a specific
+    // target (copy/share text, SMS/email body, calendar title, maps place).
+    // These are checked BEFORE local tools so e.g. "copia esto: bloquea todo"
+    // or "envía un sms al 612… diciendo 100 usd a eur" is never reinterpreted
+    // as a permission lock or a unit conversion. Matched on normalized text.
+    private val anchoredPhonePrefixRegex = Regex(
+        "^(?:copia(?:r)?(?:me)?\\s+(?:esto|este\\s+texto|lo\\s+siguiente|al\\s+portapapeles|en\\s+el\\s+portapapeles)\\b" +
+            "|comparte(?:r)?(?:me)?\\b" +
+            "|(?:envia|manda|redacta)\\s+(?:un\\s+)?(?:sms|email|correo)\\b" +
+            "|(?:llama|llamar|marca|marcar)\\s+(?:a|al)\\b" +
+            "|(?:crea|anade|agrega|programa|pon)\\s+(?:un\\s+|una\\s+)?(?:evento|cita)\\b" +
+            "|(?:abre|abrir|visita|entra\\s+en|ve\\s+a)\\s+https?\\b" +
+            "|busca(?:r)?\\s+en\\s+(?:el\\s+)?mapas?\\b" +
+            "|busca(?:r)?\\b.*\\ben\\s+mapas?$" +
+            "|como\\s+lleg(?:o|ar)\\s+a\\b" +
+            "|llevame\\s+a\\b" +
+            "|ruta\\s+(?:a|hasta)\\b)"
+    )
+
     fun route(rawInput: String): RoutedIntent {
         val trimmed = rawInput.trim()
         val norm = FuzzyIntentRouter.normalizeAndCorrect(trimmed)
@@ -196,6 +215,14 @@ object IntentRouter {
             )
         }
 
+        // 1.75) Anchored phone commands with literal payloads (copy/share/SMS/
+        // email/calendar/maps/link) before local tools can reinterpret them.
+        if (anchoredPhonePrefixRegex.containsMatchIn(norm)) {
+            PhoneActionExecutor.detectCommand(trimmed, norm)?.let { phoneReq ->
+                return deviceControlIntent(phoneReq, trimmed)
+            }
+        }
+
         // 1.8) 100% Offline Local Tools (Notes, Tasks, Calculator, Converter, Glossary, Chat Permissions)
         LocalToolsEngine.detectTool(trimmed, norm)?.let { toolReq ->
             return RoutedIntent(
@@ -207,20 +234,7 @@ object IntentRouter {
 
         // 2) Device Control & Explicit Safe Phone Actions (torch, alarm, timer, settings, dial/SMS/email prep, volume, apps)
         PhoneActionExecutor.detectCommand(trimmed, norm)?.let { phoneReq ->
-            val mappedKind = when (phoneReq.kind) {
-                PhoneActionKind.OPEN_APP -> DeviceActionKind.OPEN_APP
-                PhoneActionKind.ADJUST_VOLUME -> DeviceActionKind.ADJUST_VOLUME
-                else -> DeviceActionKind.OPEN_APP
-            }
-            return RoutedIntent(
-                type = IntentType.DEVICE_CONTROL,
-                deviceAction = DeviceActionRequest(
-                    kind = mappedKind,
-                    target = phoneReq.target,
-                    rawCommand = trimmed,
-                    phoneAction = phoneReq
-                )
-            )
+            return deviceControlIntent(phoneReq, trimmed)
         }
         if (backRegex.containsMatchIn(norm)) {
             return RoutedIntent(
@@ -426,6 +440,27 @@ object IntentRouter {
             type = IntentType.ENCYCLOPEDIA_QUERY,
             cleanQuery = trimmed,
             asksForRelated = relatedRequestRegex.containsMatchIn(norm)
+        )
+    }
+
+    private fun deviceControlIntent(phoneReq: PhoneActionRequest, trimmed: String): RoutedIntent {
+        // DeviceActionKind has no entries for the newer phone actions; the real
+        // kind travels in phoneAction and AgentOrchestrator executes it through
+        // PhoneActionExecutor whenever phoneAction != null, so the mapped kind
+        // is only a placeholder for those.
+        val mappedKind = when (phoneReq.kind) {
+            PhoneActionKind.OPEN_APP -> DeviceActionKind.OPEN_APP
+            PhoneActionKind.ADJUST_VOLUME -> DeviceActionKind.ADJUST_VOLUME
+            else -> DeviceActionKind.OPEN_APP
+        }
+        return RoutedIntent(
+            type = IntentType.DEVICE_CONTROL,
+            deviceAction = DeviceActionRequest(
+                kind = mappedKind,
+                target = phoneReq.target,
+                rawCommand = trimmed,
+                phoneAction = phoneReq
+            )
         )
     }
 

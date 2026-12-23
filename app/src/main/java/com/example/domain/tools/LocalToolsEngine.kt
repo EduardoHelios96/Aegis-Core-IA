@@ -93,7 +93,7 @@ object LocalToolsEngine {
         "(-?\\d+(?:[.,]\\d+)?)\\s*([+\\-])\\s*(\\d+(?:[.,]\\d+)?)\\s*%"
     )
     private val unitConvertRegex = Regex(
-        "(?:convierte|convertir|cuanto\\s+(?:es|son)|pasa(?:r)?)?\\s*(-?\\d+(?:[.,]\\d+)?)\\s*°?\\s*(km|kilometros?|m|metros?|cm|centimetros?|mm|milimetros?|mi|millas?|ft|pies?|in|pulgadas?|kg|kilos?|kilogramos?|g|gramos?|mg|miligramos?|lb|libras?|oz|onzas?|c|celsius|f|fahrenheit|k|kelvin|usd|dolares?|eur|euros?|mxn|pesos\\s+mexicanos|cop|ars|clp|pen)\\s+(?:a|en|to)\\s+°?\\s*(km|kilometros?|m|metros?|cm|centimetros?|mm|milimetros?|mi|millas?|ft|pies?|in|pulgadas?|kg|kilos?|kilogramos?|g|gramos?|mg|miligramos?|lb|libras?|oz|onzas?|c|celsius|f|fahrenheit|k|kelvin|usd|dolares?|eur|euros?|mxn|pesos\\s+mexicanos|cop|ars|clp|pen)\\b"
+        "(?:convierte|convertir|cuanto\\s+(?:es|son)|pasa(?:r)?)?\\s*(-?\\d+(?:[.,]\\d+)?)\\s*°?\\s*(km|kilometros?|m|metros?|cm|centimetros?|mm|milimetros?|mi|millas?|ft|pies?|in|pulgadas?|kg|kilos?|kilogramos?|g|gramos?|mg|miligramos?|lb|libras?|oz|onzas?|c|celsius|f|fahrenheit|k|kelvin|usd|dolares?|eur|euros?|aed|dirhams?|mxn|pesos\\s+mexicanos|cop|ars|clp|pen)\\s+(?:a|en|to)\\s+°?\\s*(km|kilometros?|m|metros?|cm|centimetros?|mm|milimetros?|mi|millas?|ft|pies?|in|pulgadas?|kg|kilos?|kilogramos?|g|gramos?|mg|miligramos?|lb|libras?|oz|onzas?|c|celsius|f|fahrenheit|k|kelvin|usd|dolares?|eur|euros?|aed|dirhams?|mxn|pesos\\s+mexicanos|cop|ars|clp|pen)\\b"
     )
     private val rawMathLeadRegex = Regex(
         "^(?:calcula(?:r)?|cuanto\\s+es|cuanto\\s+da|resuelve|resultado\\s+de)?\\s*([\\d\\s+\\-*/×÷^().,]+)$"
@@ -136,10 +136,13 @@ object LocalToolsEngine {
         GlossaryEntry("estacion de tren", "train station", "Viaje")
     )
 
-    // Static offline reference rates relative to 1 USD (explicitly labeled as approximate offline reference)
+    // Static offline reference rates relative to 1 USD (explicitly labeled as approximate
+    // offline reference, dic. 2026). AED is pegged to the USD at 3.6725 AED = 1 USD,
+    // so 1 AED = 0.2723 USD approx.
     private val currencyToUsd = mapOf(
         "usd" to 1.0,
         "eur" to 1.08,
+        "aed" to 0.2723,
         "mxn" to 0.058,
         "cop" to 0.00025,
         "ars" to 0.0010,
@@ -388,7 +391,11 @@ object LocalToolsEngine {
                 title = "Conversor Offline · Moneda Base",
                 primaryValue = "${formatNumber(result)} ${to.uppercase()}",
                 subtitle = "${formatNumber(amount)} ${from.uppercase()} → ${to.uppercase()}",
-                disclaimer = "Referencia offline aproximada; activa Online para tipo de cambio en tiempo real."
+                disclaimer = if (from == "aed" || to == "aed") {
+                    "Tasa de referencia aproximada (dic. 2026): el dírham (AED) está fijo al dólar, ≈3,6725 AED por USD. No es tipo de cambio en tiempo real."
+                } else {
+                    "Tasa de referencia offline aproximada (dic. 2026); activa Online para tipo de cambio en tiempo real."
+                }
             )
         }
 
@@ -462,6 +469,7 @@ object LocalToolsEngine {
         raw.startsWith("kelvin") || raw == "k" -> "k"
         raw.startsWith("dolar") || raw == "usd" -> "usd"
         raw.startsWith("euro") || raw == "eur" -> "eur"
+        raw.startsWith("dirham") || raw == "aed" -> "aed"
         raw.startsWith("pesos mexicanos") || raw == "mxn" -> "mxn"
         else -> raw
     }
@@ -470,7 +478,7 @@ object LocalToolsEngine {
         "c" -> "°C"
         "f" -> "°F"
         "k" -> "K"
-        "usd", "eur", "mxn", "cop", "ars", "clp", "pen" -> u.uppercase()
+        "usd", "eur", "aed", "mxn", "cop", "ars", "clp", "pen" -> u.uppercase()
         else -> u
     }
 

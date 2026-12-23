@@ -111,6 +111,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Una acción pendiente de confirmación caduca a los 30 minutos de crearse. */
+private const val PENDING_ACTION_TTL_MS: Long = 30L * 60L * 1000L
+
 data class LearnResult(
     val articleTitle: String,
     val category: String,
@@ -607,11 +610,25 @@ class AegisRepository(private val context: Context) {
                 val strongSemantic = hybrid != null && hybrid.cosineSimilarity >= 0.48f && bm25 >= 1.2
                 if (!hasLexical && !strongSemantic) return@mapNotNull null
 
-                val combinedScore = if (hybrid != null) {
+                val lexicalHybridScore = if (hybrid != null) {
                     bm25 + (hybrid.cosineSimilarity.coerceAtLeast(0f) * 2.4) + (hybrid.rrfScore * 20.0)
                 } else {
                     bm25
                 }
+                // Confianza y fuente mandan en el ranking final: así el 👍/👎
+                // (que ajusta confidenceScore) y las correcciones tienen efecto
+                // real, y un chip de conversación no gana a una ficha seed/nota.
+                val confidenceFactor =
+                    0.65 + 0.35 * entity.confidenceScore.coerceIn(0f, 1f).toDouble()
+                val sourceBoost = when (KnowledgeSourceType.fromString(entity.sourceType)) {
+                    KnowledgeSourceType.USER_NOTE -> 1.25
+                    KnowledgeSourceType.CONVERSATION -> 0.80
+                    else -> 1.0
+                }
+                // Bonus pequeño y acotado por uso previo (máx. +0.25).
+                val accessBonus = entity.accessCount.coerceIn(0, 25) * 0.01
+                val combinedScore =
+                    lexicalHybridScore * confidenceFactor * sourceBoost + accessBonus
                 entity.toUi(relevanceScore = combinedScore)
             }.sortedByDescending { it.relevanceScore }
 
@@ -640,6 +657,8 @@ class AegisRepository(private val context: Context) {
             )
         )
 
+        // Telemetría fresca (batería/RAM) antes de fijar presupuestos del turno.
+        runCatching { resourceGovernor.refreshTelemetry() }
         val resCfg = resourceGovernor.effectiveConfig.value
         val pauseBg = resourceGovernor.shouldPauseBackgroundTasks()
         val capturedArticleIds = mutableListOf<Long>()
@@ -1039,6 +1058,58 @@ class AegisRepository(private val context: Context) {
                         primaryValue = key,
                         subtitle = cmd.category.displayName,
                         bullets = listOf(safe.sanitizedText)
+                    ),
+                    inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Gestionar en Cerebro"),
+                    compactSocial = true
+                )
+            }
+
+            EpisodicCommandKind.CORRECTION -> {
+                if (cmd.factText.isBlank()) {
+                    return AgentResponseEnvelope(
+                        content = "Tienes razón, perdona. ¿Cuál es el dato correcto? Escríbelo así: *«corrección: ...»* y lo guardo para no repetir el error.",
+                        engineBadge = "Memoria Episódica",
+                        compactSocial = true
+                    )
+                }
+                val safe = safetyEngine.evaluateInput(cmd.factText, strictShield = prefs.strictPromptShield.value, redactPii = prefs.piiRedactionEnabled.value)
+                if (!safe.isAllowed) {
+                    return AgentResponseEnvelope(
+                        content = "No guardé esa corrección por seguridad: ${safe.reason}",
+                        engineBadge = "Guardrail",
+                        isSecurityBlocked = true,
+                        compactSocial = true
+                    )
+                }
+                val fact = safe.sanitizedText.trim()
+                // No duplicar la misma corrección si ya estaba guardada.
+                val existing = getAllEpisodicUiOnce().firstOrNull { mem ->
+                    mem.category == EpisodicCategory.CORRECCION &&
+                        CompressionUtil.normalizeText(mem.factText) ==
+                        CompressionUtil.normalizeText(fact)
+                }
+                val id = existing?.id ?: saveEpisodicMemory(
+                    factText = fact,
+                    category = EpisodicCategory.CORRECCION,
+                    keyLabel = "Corrección"
+                )
+                // Limpiar la caché semántica (memoria + Room) para no volver a
+                // servir la respuesta corregida en consultas parecidas.
+                runCatching { db.semanticCacheDao().clearAll() }
+                semanticResponseCache.clearMemory()
+                AgentResponseEnvelope(
+                    content = if (existing != null) {
+                        "Esa corrección ya la tenía guardada (**#${id}**): **«$fact»**. Limpié la caché de respuestas para no repetir el dato anterior."
+                    } else {
+                        "Entendido, corrijo y lo guardo (**#${id}**): **«$fact»**. No repetiré el dato anterior; limpié la caché de respuestas."
+                    },
+                    engineBadge = "Corrección guardada",
+                    utilityCard = LocalUtilityCardSummary(
+                        toolKind = "EPISODIC",
+                        title = "Corrección guardada",
+                        primaryValue = "Corrección",
+                        subtitle = EpisodicCategory.CORRECCION.displayName,
+                        bullets = listOf(fact)
                     ),
                     inlineAction = ChatInlineAction(InlineActionType.OPEN_TAB_KNOWLEDGE, "Gestionar en Cerebro"),
                     compactSocial = true
@@ -1956,14 +2027,74 @@ class AegisRepository(private val context: Context) {
         )
     }
 
+    /**
+     * Revalidación de acciones pendientes al aprobar: una tarjeta vieja no debe
+     * ejecutarse. `createdAtMs <= 0` = tarjeta anterior a que se persistiera la
+     * fecha de creación; se trata como caducada por seguridad.
+     */
+    private fun isPendingActionExpired(createdAtMs: Long): Boolean {
+        if (createdAtMs <= 0L) return true
+        return System.currentTimeMillis() - createdAtMs > PENDING_ACTION_TTL_MS
+    }
+
+    private suspend fun insertSystemChatMessage(content: String, engineBadge: String) {
+        chatDao.insert(
+            ChatMessageEntity(
+                sender = MessageSender.SYSTEM_SECURITY.name,
+                content = content,
+                engineBadge = engineBadge,
+                timestampMs = System.currentTimeMillis(),
+                planStepsJson = "",
+                sourcesCitedCsv = "",
+                pendingActionJson = "",
+                safetyFlagsCsv = "",
+                uiMetaJson = encodeUiMeta(
+                    showBadge = true,
+                    defaultPlanExpanded = false,
+                    compactSocial = true,
+                    inlineAction = null,
+                    learnedCard = null
+                )
+            )
+        )
+    }
+
     suspend fun resolveHitlAction(message: ChatMessageUi, approve: Boolean) = withContext(Dispatchers.IO) {
         val action = message.pendingAction ?: return@withContext
-        val updatedAction = action.copy(resolved = true, approved = approve)
+        if (action.resolved) {
+            insertSystemChatMessage(
+                content = "Esa acción ya fue resuelta antes; no se ejecutó de nuevo.",
+                engineBadge = "HITL · Ya resuelta"
+            )
+            return@withContext
+        }
+        val expired = approve && isPendingActionExpired(action.createdAtMs)
+        if (approve && !expired && prefs.airGappedMode.value) {
+            // No se marca resuelta: podrá aprobarse al salir de Air-Gap si no caduca.
+            connectorsManager.logAudit(
+                service = action.connector.displayName,
+                operation = AuditOperation.WRITE,
+                decision = AuditDecision.BLOCKED,
+                reason = "Air-Gap activo al aprobar escritura pendiente",
+                detail = action.summary
+            )
+            insertSystemChatMessage(
+                content = "No ejecuté la escritura en **${action.connector.displayName}**: el modo **Air-Gap** está activo. Desactívalo y vuelve a aprobarla si sigue vigente.",
+                engineBadge = "HITL Bloqueado · Air-Gap"
+            )
+            return@withContext
+        }
+        val effectiveApprove = approve && !expired
+        val updatedAction = action.copy(resolved = true, approved = effectiveApprove)
         val updatedPlan = message.planSteps.map { step ->
             if (step.status == PlanStepStatus.AWAITING_APPROVAL) {
                 step.copy(
-                    status = if (approve) PlanStepStatus.COMPLETED else PlanStepStatus.BLOCKED,
-                    detail = if (approve) "Aprobado por el usuario (HITL)" else "Cancelado por el usuario"
+                    status = if (effectiveApprove) PlanStepStatus.COMPLETED else PlanStepStatus.BLOCKED,
+                    detail = when {
+                        expired -> "Caducada sin ejecutar (más de 30 minutos)"
+                        effectiveApprove -> "Aprobado por el usuario (HITL)"
+                        else -> "Cancelado por el usuario"
+                    }
                 )
             } else {
                 step
@@ -1975,7 +2106,19 @@ class AegisRepository(private val context: Context) {
             planJson = encodePlanSteps(updatedPlan)
         )
 
-        if (approve) {
+        if (expired) {
+            connectorsManager.logAudit(
+                service = action.connector.displayName,
+                operation = AuditOperation.WRITE,
+                decision = AuditDecision.BLOCKED,
+                reason = "Acción pendiente caducada (más de 30 minutos)",
+                detail = action.summary
+            )
+            insertSystemChatMessage(
+                content = "Esa acción caducó (pasaron más de 30 minutos) y no se ejecutó. Pídemela de nuevo si la sigues necesitando.",
+                engineBadge = "HITL · Caducada"
+            )
+        } else if (effectiveApprove) {
             val result = connectorsManager.executeWrite(
                 type = action.connector,
                 target = action.target,
@@ -2037,26 +2180,73 @@ class AegisRepository(private val context: Context) {
 
     suspend fun resolvePhoneAction(message: ChatMessageUi, approve: Boolean): Result<String> = withContext(Dispatchers.IO) {
         val pending = message.pendingPhoneAction ?: return@withContext Result.failure(IllegalStateException("Sin acción pendiente."))
-        val updatedPending = pending.copy(resolved = true, approved = approve)
-        val updatedMeta = encodeUiMeta(
-            showBadge = message.showEngineBadge,
-            defaultPlanExpanded = message.defaultPlanExpanded,
-            compactSocial = message.compactSocial,
-            inlineAction = message.inlineAction,
-            learnedCard = message.learnedCard,
-            attachedFile = message.attachedFile,
-            secondaryActions = message.secondaryActions,
-            capabilitiesCard = message.capabilitiesCard,
-            utilityCard = message.utilityCard,
-            pendingPermissionChange = message.pendingPermissionChange,
-            harvestProgress = message.harvestProgress,
-            pendingToolProposal = message.pendingToolProposal,
-            pendingPhoneAction = updatedPending,
-            ragTelemetry = message.ragTelemetry,
-            userFeedback = message.userFeedback,
-            citedArticleIds = message.citedArticleIds
-        )
-        chatDao.updateUiMetaJson(message.id, updatedMeta)
+        if (pending.resolved) {
+            return@withContext Result.failure(
+                IllegalStateException("Esa acción ya fue resuelta antes; no se ejecutó de nuevo.")
+            )
+        }
+        suspend fun persistPending(updated: PendingPhoneAction) {
+            chatDao.updateUiMetaJson(
+                message.id,
+                encodeUiMeta(
+                    showBadge = message.showEngineBadge,
+                    defaultPlanExpanded = message.defaultPlanExpanded,
+                    compactSocial = message.compactSocial,
+                    inlineAction = message.inlineAction,
+                    learnedCard = message.learnedCard,
+                    attachedFile = message.attachedFile,
+                    secondaryActions = message.secondaryActions,
+                    capabilitiesCard = message.capabilitiesCard,
+                    utilityCard = message.utilityCard,
+                    pendingPermissionChange = message.pendingPermissionChange,
+                    harvestProgress = message.harvestProgress,
+                    pendingToolProposal = message.pendingToolProposal,
+                    pendingPhoneAction = updated,
+                    ragTelemetry = message.ragTelemetry,
+                    userFeedback = message.userFeedback,
+                    citedArticleIds = message.citedArticleIds
+                )
+            )
+        }
+        if (approve && isPendingActionExpired(pending.createdAtMs)) {
+            persistPending(pending.copy(resolved = true, approved = false))
+            connectorsManager.logAudit(
+                service = "Acciones Teléfono",
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Acción pendiente caducada (más de 30 minutos)",
+                detail = "${pending.kind.displayName}: ${pending.recipient}"
+            )
+            return@withContext Result.failure(
+                IllegalStateException("Esa acción caducó (pasaron más de 30 minutos) y no se ejecutó. Pídemela de nuevo si la sigues necesitando.")
+            )
+        }
+        if (approve && prefs.airGappedMode.value) {
+            // No se marca resuelta: podrá aprobarse al salir de Air-Gap si no caduca.
+            connectorsManager.logAudit(
+                service = "Acciones Teléfono",
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Air-Gap activo al aprobar acción pendiente",
+                detail = "${pending.kind.displayName}: ${pending.recipient}"
+            )
+            return@withContext Result.failure(
+                IllegalStateException("No ejecuté la acción: el modo Air-Gap está activo. Desactívalo y vuelve a aprobarla si sigue vigente.")
+            )
+        }
+        if (approve && !prefs.phoneActionsEnabled.value) {
+            connectorsManager.logAudit(
+                service = "Acciones Teléfono",
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Interruptor de acciones del teléfono en OFF al aprobar",
+                detail = "${pending.kind.displayName}: ${pending.recipient}"
+            )
+            return@withContext Result.failure(
+                IllegalStateException("No ejecuté la acción: el interruptor «Permitir acciones del teléfono» está en OFF en Seguridad. Actívalo y vuelve a aprobarla si sigue vigente.")
+            )
+        }
+        persistPending(pending.copy(resolved = true, approved = approve))
 
         if (!approve) {
             connectorsManager.logAudit(
@@ -2092,7 +2282,39 @@ class AegisRepository(private val context: Context) {
 
     suspend fun resolvePermissionChange(message: ChatMessageUi, approve: Boolean) = withContext(Dispatchers.IO) {
         val pending = message.pendingPermissionChange ?: return@withContext
-        val updatedPending = pending.copy(resolved = true, approved = approve)
+        if (pending.resolved) {
+            insertSystemChatMessage(
+                content = "Ese cambio de permiso ya fue resuelto antes; no se aplicó de nuevo.",
+                engineBadge = "Permiso · Ya resuelto"
+            )
+            return@withContext
+        }
+        // Ampliar permisos en Air-Gap no; reducirlos sí (bloquear siempre se puede).
+        val expandsPermission = if (pending.targetKind == PermissionTargetKind.CONNECTOR) {
+            pending.requestedConnectorMode != null &&
+                pending.requestedConnectorMode != PermissionMode.NONE
+        } else {
+            pending.requestedEnabled
+        }
+        if (approve && expandsPermission && prefs.airGappedMode.value &&
+            !isPendingActionExpired(pending.createdAtMs)
+        ) {
+            connectorsManager.logAudit(
+                service = pending.targetName,
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Air-Gap activo al aprobar ampliación de permiso",
+                detail = pending.summary
+            )
+            insertSystemChatMessage(
+                content = "No amplié el permiso **${pending.targetName}**: el modo **Air-Gap** está activo. Desactívalo y vuelve a aprobarlo si sigue vigente.",
+                engineBadge = "Permiso Bloqueado · Air-Gap"
+            )
+            return@withContext
+        }
+        val expired = approve && isPendingActionExpired(pending.createdAtMs)
+        val effectiveApprove = approve && !expired
+        val updatedPending = pending.copy(resolved = true, approved = effectiveApprove)
         val updatedMeta = encodeUiMeta(
             showBadge = message.showEngineBadge,
             defaultPlanExpanded = message.defaultPlanExpanded,
@@ -2103,11 +2325,28 @@ class AegisRepository(private val context: Context) {
             secondaryActions = message.secondaryActions,
             capabilitiesCard = message.capabilitiesCard,
             utilityCard = message.utilityCard,
-            pendingPermissionChange = updatedPending
+            pendingPermissionChange = updatedPending,
+            pendingToolProposal = message.pendingToolProposal,
+            pendingPhoneAction = message.pendingPhoneAction,
+            ragTelemetry = message.ragTelemetry,
+            userFeedback = message.userFeedback,
+            citedArticleIds = message.citedArticleIds
         )
         chatDao.updateUiMetaJson(message.id, updatedMeta)
 
-        if (approve) {
+        if (expired) {
+            connectorsManager.logAudit(
+                service = pending.targetName,
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Cambio de permiso caducado (más de 30 minutos)",
+                detail = pending.summary
+            )
+            insertSystemChatMessage(
+                content = "Ese cambio de permiso caducó (pasaron más de 30 minutos) y no se aplicó. Pídemelo de nuevo si lo sigues necesitando.",
+                engineBadge = "Permiso · Caducado"
+            )
+        } else if (effectiveApprove) {
             localToolsCoordinator.applyApprovedPermissionChange(pending)
             chatDao.insert(
                 ChatMessageEntity(
@@ -2160,7 +2399,14 @@ class AegisRepository(private val context: Context) {
 
     suspend fun resolveToolProposal(message: ChatMessageUi, approve: Boolean): Result<String> = withContext(Dispatchers.IO) {
         val proposal = message.pendingToolProposal ?: return@withContext Result.failure(IllegalStateException("Propuesta no encontrada."))
-        val updatedProposal = proposal.copy(resolved = true, approved = approve)
+        if (proposal.resolved) {
+            return@withContext Result.failure(
+                IllegalStateException("Esa propuesta ya fue resuelta antes; no se aplicó de nuevo.")
+            )
+        }
+        val expired = approve && isPendingActionExpired(proposal.createdAtMs)
+        val effectiveApprove = approve && !expired
+        val updatedProposal = proposal.copy(resolved = true, approved = effectiveApprove)
         val updatedMeta = encodeUiMeta(
             showBadge = message.showEngineBadge,
             defaultPlanExpanded = message.defaultPlanExpanded,
@@ -2173,10 +2419,26 @@ class AegisRepository(private val context: Context) {
             utilityCard = message.utilityCard,
             pendingPermissionChange = message.pendingPermissionChange,
             harvestProgress = message.harvestProgress,
-            pendingToolProposal = updatedProposal
+            pendingToolProposal = updatedProposal,
+            pendingPhoneAction = message.pendingPhoneAction,
+            ragTelemetry = message.ragTelemetry,
+            userFeedback = message.userFeedback,
+            citedArticleIds = message.citedArticleIds
         )
         chatDao.updateUiMetaJson(message.id, updatedMeta)
 
+        if (expired) {
+            connectorsManager.logAudit(
+                service = "ToolForge",
+                operation = AuditOperation.SECURITY,
+                decision = AuditDecision.BLOCKED,
+                reason = "Propuesta de herramienta caducada (más de 30 minutos)",
+                detail = proposal.tool.name
+            )
+            return@withContext Result.failure(
+                IllegalStateException("Esa propuesta caducó (pasaron más de 30 minutos) y no se guardó. Pídemela de nuevo si la sigues necesitando.")
+            )
+        }
         if (!approve) {
             connectorsManager.logAudit(
                 service = "ToolForge",
@@ -2872,6 +3134,7 @@ class AegisRepository(private val context: Context) {
                     .put("wa", pendingPermissionChange.warning)
                     .put("rs", pendingPermissionChange.resolved)
                     .put("ap", pendingPermissionChange.approved)
+                    .put("ca", pendingPermissionChange.createdAtMs)
             )
         }
         if (harvestProgress != null) {
@@ -2901,6 +3164,7 @@ class AegisRepository(private val context: Context) {
                     .put("id", pendingToolProposal.proposalId)
                     .put("rs", pendingToolProposal.resolved)
                     .put("ap", pendingToolProposal.approved)
+                    .put("ca", pendingToolProposal.createdAtMs)
                     .put("def", ToolForgeEngine.toJson(pendingToolProposal.tool))
             )
         }
@@ -2917,6 +3181,7 @@ class AegisRepository(private val context: Context) {
                     .put("wa", pendingPhoneAction.warning)
                     .put("rs", pendingPhoneAction.resolved)
                     .put("ap", pendingPhoneAction.approved)
+                    .put("ca", pendingPhoneAction.createdAtMs)
             )
         }
         if (ragTelemetry != null) {
@@ -3030,7 +3295,9 @@ class AegisRepository(private val context: Context) {
                     summary = ppObj.optString("su"),
                     warning = ppObj.optString("wa"),
                     resolved = ppObj.optBoolean("rs", false),
-                    approved = ppObj.optBoolean("ap", false)
+                    approved = ppObj.optBoolean("ap", false),
+                    // 0 = tarjeta antigua sin fecha: se trata como caducada.
+                    createdAtMs = ppObj.optLong("ca", 0L)
                 )
             } else null
             val hpObj = o.optJSONObject("hp")
@@ -3060,7 +3327,8 @@ class AegisRepository(private val context: Context) {
                         proposalId = tpObj.optString("id"),
                         tool = def,
                         resolved = tpObj.optBoolean("rs", false),
-                        approved = tpObj.optBoolean("ap", false)
+                        approved = tpObj.optBoolean("ap", false),
+                        createdAtMs = tpObj.optLong("ca", 0L)
                     )
                 } else null
             } else null
@@ -3091,7 +3359,8 @@ class AegisRepository(private val context: Context) {
                     summary = paObj.optString("sm"),
                     warning = paObj.optString("wa"),
                     resolved = paObj.optBoolean("rs", false),
-                    approved = paObj.optBoolean("ap", false)
+                    approved = paObj.optBoolean("ap", false),
+                    createdAtMs = paObj.optLong("ca", 0L)
                 )
             } else null
             UiMeta(
@@ -3160,6 +3429,7 @@ class AegisRepository(private val context: Context) {
             .put("pii", action.piiRedactedCount)
             .put("resolved", action.resolved)
             .put("approved", action.approved)
+            .put("createdAtMs", action.createdAtMs)
             .toString()
     }
 
@@ -3176,7 +3446,8 @@ class AegisRepository(private val context: Context) {
                 sanitizedPayload = o.getString("sanitized"),
                 piiRedactedCount = o.optInt("pii", 0),
                 resolved = o.optBoolean("resolved", false),
-                approved = o.optBoolean("approved", false)
+                approved = o.optBoolean("approved", false),
+                createdAtMs = o.optLong("createdAtMs", 0L)
             )
         }.getOrNull()
     }

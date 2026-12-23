@@ -21,7 +21,7 @@ data class BackgroundLearningConfig(
 ) {
     companion object {
         const val DEFAULT_INTERVAL_HOURS = 12L
-        val SUPPORTED_INTERVALS = listOf(6L, 12L, 24L)
+        val SUPPORTED_INTERVALS = listOf(12L, 24L)
     }
 }
 

@@ -208,7 +208,7 @@ fun ConnectorsScreen(
                         )
                         Text(
                             text = "Adaptadores OAuth2 / Webhook listos para producción sin claves incrustadas. " +
-                                "En este entorno operan sobre un simulador local seguro para validar bloqueos reales.",
+                                "Sin conexión real a esas cuentas: Aegis no inventa correos ni chats; solo lee notificaciones locales de WhatsApp si tú lo activas.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
                         )

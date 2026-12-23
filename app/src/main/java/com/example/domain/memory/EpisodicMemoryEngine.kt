@@ -7,7 +7,8 @@ import com.example.domain.knowledge.CompressionUtil
 enum class EpisodicCommandKind {
     REMEMBER,
     RECALL,
-    FORGET
+    FORGET,
+    CORRECTION
 }
 
 data class EpisodicCommandRequest(
@@ -38,12 +39,55 @@ object EpisodicMemoryEngine {
 
     private val forgetNumberRegex = Regex("^(?:el\\s+|#)?(\\d+)$")
 
+    /**
+     * Corrección explícita del usuario con el dato correcto a continuación:
+     * «te equivocas, es el sábado», «eso no es así: trabajo de noche»,
+     * «en realidad, mi turno es a las 12», «corrección: ...», «corrijo: ...».
+     * "en realidad" exige puntuación o un verbo de estado para no secuestrar
+     * frases normales que empiezan así («en realidad quiero...»).
+     */
+    private val correctionRegex = Regex(
+        "(?i)^(?:oye\\s+aegis\\s*[,:]?\\s*)?(?:no\\s*[,.:]?\\s*)?(?:" +
+            "te\\s+(?:equivocas|has\\s+equivocado|corrijo)|" +
+            "eso\\s+no\\s+es\\s+as[ií]|eso\\s+est[aá]\\s+mal|" +
+            "correcci[oó]n\\s*:|corrijo\\s*[:,]|" +
+            "en\\s+realidad\\s*[,\\-—:]|" +
+            "en\\s+realidad(?=\\s+(?:es|son|era|fue|tengo|trabajo|vivo|me\\s+llamo|mi\\s+(?:nombre|turno|trabajo|casa|ciudad)\\b))" +
+            ")\\s*[:,\\-—]?\\s*(?:que\\s+)?(.+)$"
+    )
+
+    /** Corrección sin dato («te equivocas» a secas): se pide el dato correcto. */
+    private val correctionBareRegex = Regex(
+        "(?i)^(?:oye\\s+aegis\\s*[,:]?\\s*)?(?:no\\s*[,.:]?\\s*)?" +
+            "(?:te\\s+(?:equivocas|has\\s+equivocado)|eso\\s+no\\s+es\\s+as[ií]|eso\\s+est[aá]\\s+mal)\\s*[,!.]?$"
+    )
+
     fun detectCommand(rawInput: String, normalizedInput: String): EpisodicCommandRequest? {
         val trimmed = rawInput.trim().trimEnd('?', '!', '.', ' ')
         val normClean = normalizedInput
             .replace(Regex("[^a-z0-9\\s]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+
+        // Corrección primero: manda sobre cualquier otra interpretación.
+        correctionRegex.find(trimmed)?.let { m ->
+            val fact = m.groupValues[1].trim().trimStart(',', ':', '-', '—', ' ').trimEnd('.', ' ')
+            // Una pregunta tras el disparador no es una corrección («en realidad, ¿...?»).
+            if (fact.length >= 3 && !fact.startsWith("¿")) {
+                return EpisodicCommandRequest(
+                    kind = EpisodicCommandKind.CORRECTION,
+                    factText = fact,
+                    category = EpisodicCategory.CORRECCION
+                )
+            }
+        }
+        if (correctionBareRegex.containsMatchIn(trimmed)) {
+            return EpisodicCommandRequest(
+                kind = EpisodicCommandKind.CORRECTION,
+                factText = "",
+                category = EpisodicCategory.CORRECCION
+            )
+        }
 
         if (recallRegex.containsMatchIn(normClean)) {
             return EpisodicCommandRequest(kind = EpisodicCommandKind.RECALL)
@@ -76,6 +120,8 @@ object EpisodicMemoryEngine {
     fun classifyCategory(factText: String): EpisodicCategory {
         val norm = CompressionUtil.normalizeText(factText)
         return when {
+            Regex("\\b(te equivocas|eso no es asi|correccion|corrijo)\\b")
+                .containsMatchIn(norm) -> EpisodicCategory.CORRECCION
             Regex("\\b(prefiero|me gusta|no me gusta|respuesta[s]?\\s+cortas?|conciso|breve|tono|idioma|formato|siempre|nunca\\s+uses)\\b")
                 .containsMatchIn(norm) -> EpisodicCategory.PREFERENCIA
             Regex("\\b(me llamo|soy\\s+|mi nombre|vivo en|trabajo en|estudio|tengo\\s+\\d+\\s+anos|mi ciudad|mi edad)\\b")
@@ -89,6 +135,7 @@ object EpisodicMemoryEngine {
     fun deriveKeyLabel(factText: String): String {
         val norm = CompressionUtil.normalizeText(factText)
         return when {
+            norm.contains("correccion") || norm.contains("te equivocas") || norm.contains("corrijo") -> "Corrección"
             norm.contains("respuesta") && (norm.contains("corta") || norm.contains("breve")) -> "Estilo de respuesta"
             norm.contains("me llamo") || norm.contains("mi nombre") -> "Nombre"
             norm.contains("vivo en") || norm.contains("mi ciudad") -> "Ubicación"
